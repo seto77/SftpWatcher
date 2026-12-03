@@ -176,6 +176,13 @@ public sealed class FakeRemote : ISftpSessionFactory
         var slash = name.LastIndexOf('/');
         if (slash <= 0)
         {
+            // 取得元のすぐ下の名前。取得元そのものの更新日時が変わる (STAT で見える。一覧には出ない)。
+            if (FolderClock is { } clock)
+            {
+                var now = clock();
+                _folderTimes[string.Empty] = new DateTime(now.Ticks - (now.Ticks % TimeSpan.TicksPerSecond), DateTimeKind.Utc);
+            }
+
             return;
         }
 
@@ -191,6 +198,18 @@ public sealed class FakeRemote : ISftpSessionFactory
 
     /// <summary>一覧で見せるサブフォルダの更新日時 (Root からの相対パス)。無ければ、いまの時刻。</summary>
     private readonly Dictionary<string, DateTime> _folderTimes = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// 最後の一覧で見せたサブフォルダの更新日時。フォルダの STAT は、模擬した日時が無ければ、これを返す
+    /// (本物と同じく、中が変わっていなければ、一覧と STAT で同じ日時。変化の兆しの試験で、変わっていないのに変わったと見せないため)。
+    /// </summary>
+    private readonly Dictionary<string, DateTime> _shownFolderTimes = new(StringComparer.Ordinal);
+
+    /// <summary>フォルダの STAT で返す更新日時 (Root からの相対パス。Root そのものは空)。</summary>
+    private DateTime FolderTimeOf(string key) =>
+        _folderTimes.TryGetValue(key, out var time) ? time
+        : _shownFolderTimes.TryGetValue(key, out var shown) ? shown
+        : new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
     public void SetFolderModified(string folder, DateTime modified)
     {
@@ -374,7 +393,12 @@ public sealed class FakeRemote : ISftpSessionFactory
 
         // フォルダの日時: 指定・模擬した値があればそれ。無ければ、いまの時刻 (FolderClock を設定していれば、決まった古い日時)。
         var unset = FolderClock is null ? DateTime.UtcNow : new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-        result.AddRange(subfolders.Select(name => new RemoteEntry(name, 4096, _folderTimes.TryGetValue(prefix + name, out var time) ? time : unset, FolderKind)));
+        foreach (var name in subfolders)
+        {
+            var time = _folderTimes.TryGetValue(prefix + name, out var known) ? known : unset;
+            _shownFolderTimes[prefix + name] = time;
+            result.Add(new RemoteEntry(name, 4096, time, FolderKind));
+        }
         return result;
     }
 
@@ -402,6 +426,18 @@ public sealed class FakeRemote : ISftpSessionFactory
     }
 
     public int TargetLookups { get; private set; }
+
+    /// <summary>リンクでない、普通のフォルダ (取得元を含む) の STAT の回数 (変化の兆しを見るためのもの。<see cref="TargetLookups"/> には数えない)。</summary>
+    public int FolderSignLookups { get; private set; }
+
+    /// <summary>その STAT をしたフォルダの名前 (取得元は空)。</summary>
+    public List<string> FolderSignNames { get; } = [];
+
+    /// <summary>false なら、一覧に「.」と「..」を出さない (出さないサーバーの模擬)。</summary>
+    public bool ListsDots { get; set; } = true;
+
+    /// <summary>一覧の「.」に見せる更新日時を差し替える (本当の値から、見せる値を作る。STAT と食い違うサーバーの模擬)。</summary>
+    public Func<DateTime, DateTime>? DotTime { get; set; }
 
     /// <summary>リンクの先を問い合わせた名前 (どのリンクを確かめ直したかの試験用)。</summary>
     public List<string> TargetLookupNames { get; } = [];
@@ -543,6 +579,7 @@ public sealed class FakeRemote : ISftpSessionFactory
 
             List<RemoteEntry> snapshot;
             LastListing = null;
+            DateTime dot;
             lock (remote._gate)
             {
                 remote.Listings++;
@@ -556,6 +593,7 @@ public sealed class FakeRemote : ISftpSessionFactory
                 if (remote.Root is not null)
                 {
                     snapshot = remote.ListFolder(path);
+                    dot = remote.FolderTimeOf(remote.KeyOf(path));
                 }
                 else if (remote._files.TryGetValue(remote.KeyOf(path), out var self))
                 {
@@ -567,9 +605,11 @@ public sealed class FakeRemote : ISftpSessionFactory
                     }
 
                     snapshot = [];
+                    dot = DateTime.UtcNow;
                 }
                 else
                 {
+                    dot = DateTime.UtcNow;
                     // リンクは、リンクそのものの大きさ・日時で見える (先のファイルのものではない)。
                     snapshot = [.. remote._files.Select(f => f.Value.Kind == RemoteEntryKind.Symlink
                         ? new RemoteEntry(f.Key, 21, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc), RemoteEntryKind.Symlink)
@@ -577,9 +617,14 @@ public sealed class FakeRemote : ISftpSessionFactory
                 }
             }
 
-            yield return new RemoteEntry(".", 0, DateTime.UtcNow, RemoteEntryKind.Directory);
-            yield return new RemoteEntry("..", 0, DateTime.UtcNow, RemoteEntryKind.Directory);
-            var count = 2;
+            var count = 0;
+            if (remote.ListsDots)
+            {
+                yield return new RemoteEntry(".", 0, remote.DotTime?.Invoke(dot) ?? dot, RemoteEntryKind.Directory);
+                yield return new RemoteEntry("..", 0, DateTime.UtcNow, RemoteEntryKind.Directory);
+                count = 2;
+            }
+
             foreach (var entry in remote.ListingEntries?.Invoke(snapshot) ?? snapshot)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -643,15 +688,26 @@ public sealed class FakeRemote : ISftpSessionFactory
             bool unreadable;
             lock (remote._gate)
             {
-                remote.TargetLookups++;
-                remote.TargetLookupNames.Add(name);
+                // リンクでない、普通のフォルダ (取得元を含む) への STAT は、変化の兆しを見るためのもの。リンクの先の問い合わせとは別に数える。
+                if (remote.Root is not null && !remote._folderLinks.Contains(name) && !remote._linkTargets.ContainsKey(name) && !remote._files.ContainsKey(name)
+                    && (remote._linkTargets.Count == 0 || remote.Locate(path, followLast: true) == name) && remote.IsFolderTarget(name))
+                {
+                    remote.FolderSignLookups++;
+                    remote.FolderSignNames.Add(name);
+                }
+                else
+                {
+                    remote.TargetLookups++;
+                    remote.TargetLookupNames.Add(name);
+                }
+
                 unreadable = remote._unreadableTargets.Contains(name);
                 // 先を決めていないフォルダのリンクは、これまでどおり、フォルダに見える。先を決めたリンクと、その下のパスは、先をたどる。
                 var located = remote._linkTargets.Count == 0 ? name : remote.Locate(path, followLast: true);
                 result = remote._folderLinks.Contains(name) && !remote._linkTargets.ContainsKey(name) ? new RemoteEntry(leaf, 4096, DateTime.UtcNow, RemoteEntryKind.Directory)
                     : remote._files.TryGetValue(located, out var f)
                     ? new RemoteEntry(leaf, f.Content.LongLength, f.Modified, f.Kind == RemoteEntryKind.Symlink ? RemoteEntryKind.File : f.Kind)
-                    : remote.Root is not null && remote.IsFolderTarget(located) ? new RemoteEntry(leaf, 4096, DateTime.UtcNow, RemoteEntryKind.Directory)
+                    : remote.Root is not null && remote.IsFolderTarget(located) ? new RemoteEntry(leaf, 4096, remote.FolderTimeOf(located), RemoteEntryKind.Directory)
                     : null;
                 if (remote.TargetAnswer is { } answer)
                 {

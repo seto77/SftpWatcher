@@ -432,6 +432,12 @@ public sealed record WatchOptions
     /// </summary>
     public bool SkipUnchangedFolders { get; init; } = true;
 
+    /// <summary>
+    /// 走査と走査の間に、取得元と、いちばん新しいサブフォルダの更新日時を確かめ、変わっていたら、間隔を待たずに次の走査を始める
+    /// (RemoteMonitor.EarlyScan.cs)。既定で有効。画面の設定には出していない。false は、比較の計測と試験用。
+    /// </summary>
+    public bool EarlyScanOnChange { get; init; } = true;
+
     /// <summary>上の仕組みの、時間と数 (試験で差し替える。null なら既定)。</summary>
     internal RemoteMonitor.FolderSkipTuning? FolderSkip { get; init; }
 

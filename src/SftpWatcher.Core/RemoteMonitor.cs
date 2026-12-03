@@ -975,9 +975,24 @@ internal sealed partial class RemoteMonitor
         var names = new List<ulong>();
         var batch = new List<FolderItem>();
         var rootCount = 0;
+        string? newestFolder = null;
+        var newestTime = DateTime.MinValue;
         await foreach (var entry in session.ListDirectoryAsync(_remoteDirectory, depth, cancellationToken).ConfigureAwait(false))
         {
             rootCount++;
+            if (entry.Name == ".")
+            {
+                // 取得元そのもの。更新日時を、走査と走査の間に変化の兆しを見るための、比べる元にする (RemoteMonitor.EarlyScan.cs)。
+                NoteRootSign(entry);
+            }
+
+            if (entry.Kind == RemoteEntryKind.Directory && RemoteFolders.IsFolderName(entry.Name) && (newestFolder is null || entry.LastWriteTimeUtc > newestTime))
+            {
+                // いちばん新しいサブフォルダ (いま書いている Run)。走査と走査の間に、その更新日時を確かめる (RemoteMonitor.EarlyScan.cs)。
+                newestFolder = entry.Name;
+                newestTime = entry.LastWriteTimeUtc;
+            }
+
             if (entry.Name.Contains('/') || entry.Name is "." or "..")
             {
                 // 1 つの名前に区切りが入っている (普通のサーバーでは起きない)。サブフォルダの中の名前 (相対パス) と取り違えないよう、扱わない。
@@ -995,6 +1010,7 @@ internal sealed partial class RemoteMonitor
         }
 
         walk.Note(session.LastListing, rootCount);
+        NoteNewestSign(newestFolder, newestTime);
         Enqueue();
 
         while (true)
@@ -1629,6 +1645,10 @@ internal sealed partial class RemoteMonitor
             MirrorFolders();
             LogScanSummary(normalWait, Min(normalWait, earlyWait));
 
+            // 変化の兆し (取得元・いちばん新しいサブフォルダの更新日時) を見たら、待ちを切り上げて走査する (RemoteMonitor.EarlyScan.cs)。
+            // 早めるときも、走査の終わりから、直前の走査時間の半分と 0.5 秒の大きい方は空ける。
+            var signs = ChangeSignUsable(completed, duration);
+            var nextSign = Max(ChangeSignMinimumWait, duration / 2);
             var waited = _time.GetElapsedTime(finishedAt);
             while (true)
             {
@@ -1638,7 +1658,26 @@ internal sealed partial class RemoteMonitor
                     break;
                 }
 
+                if (signs && waited >= nextSign)
+                {
+                    if (await FindChangeSignAsync(session, target - waited, cancellationToken).ConfigureAwait(false) is { } where)
+                    {
+                        _log.Debug($"{where}の更新日時が変わったので、間隔を待たずに走査します (前の走査の終わりから {DiagnosticText.Ms(waited)})。");
+                        break;
+                    }
+
+                    waited = _time.GetElapsedTime(finishedAt);
+                    nextSign = waited + ChangeSignPoll;
+                    signs = !_changeSignOff;
+                    continue;
+                }
+
                 var step = Min(target - waited, ConfirmTick);
+                if (signs)
+                {
+                    step = Min(step, Max(nextSign - waited, TimeSpan.FromMilliseconds(1)));
+                }
+
                 await Task.Delay(step, _time, cancellationToken).ConfigureAwait(false);
                 waited = _time.GetElapsedTime(finishedAt);
             }
@@ -1946,6 +1985,9 @@ internal sealed partial class RemoteMonitor
         var listingDepth = 1;
         var unknownUntracked = 0;
         var unknownDeferred = 0;
+
+        // 前の走査で控えた更新日時を捨てる (この走査の一覧で控え直す。走査と走査の間に、変化の兆しを見るため。RemoteMonitor.EarlyScan.cs)。
+        BeginChangeSigns();
 
         // 「追跡を外したフォルダ」の印の、いまの通し番号 (この後で付いた印は、この走査の終わりには消さない)。BeginFolderSkip より前に控える。
         var dirtySeq = _tracker.DirtyFolderSeq;
