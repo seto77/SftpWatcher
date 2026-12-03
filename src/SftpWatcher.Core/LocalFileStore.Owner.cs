@@ -420,7 +420,8 @@ public sealed partial class LocalFileStore
             }
 
             var filter = new FileNameFilter(pattern);
-            var names = System.IO.Directory.EnumerateFiles(root).Select(Path.GetFileName).OfType<string>().Where(filter.IsMatch).Order(StringComparer.Ordinal).ToList();
+            // サブフォルダの中の画像も数える (取得元のフォルダ構造ごと写すので)。名前は保存先からの相対パス。
+            var names = EnumerateLocalFiles(root, out _).Select(file => file.Name).Where(filter.IsMatch).Order(StringComparer.Ordinal).ToList();
             IReadOnlyList<string> examples = names.Count switch
             {
                 0 => [],

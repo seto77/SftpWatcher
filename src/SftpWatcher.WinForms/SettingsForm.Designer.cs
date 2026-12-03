@@ -523,7 +523,7 @@ partial class SettingsForm
         //
         txtRemote.Location = new Point(16, 36);
         txtRemote.Name = "txtRemote";
-        txtRemote.PlaceholderText = "例: /xustrg0/2026A8001/123456   (右の「サーバーを参照」で選べます)";
+        txtRemote.PlaceholderText = "例: /xustrg0/2026A8001   (右の「サーバーを参照」で選べます)";
         txtRemote.Size = new Size(520, 23);
         txtRemote.TabIndex = 1;
         txtRemote.TextChanged += pathInput_Changed;
@@ -1168,7 +1168,7 @@ partial class SettingsForm
         lblRemoteNote.Name = "lblRemoteNote";
         lblRemoteNote.Size = new Size(656, 15);
         lblRemoteNote.TabIndex = 90;
-        lblRemoteNote.Text = "まだ無い Run のフォルダは、直接入力してください。";
+        lblRemoteNote.Text = "サブフォルダも、フォルダ構造のまま取得します。Run のフォルダの 1 つ上も指定できます。";
         lblRemoteNote.UseMnemonic = false;
         //
         // lblLocalNote
@@ -1192,7 +1192,7 @@ partial class SettingsForm
         lblSubfolderNote.Name = "lblSubfolderNote";
         lblSubfolderNote.Size = new Size(638, 15);
         lblSubfolderNote.TabIndex = 90;
-        lblSubfolderNote.Text = "通常はチェック (Run ごとにフォルダを分け、別の Run の画像と混ぜません)。";
+        lblSubfolderNote.Text = "通常はチェック (取得元ごとにフォルダを分け、別の取得元の画像と混ぜません)。";
         lblSubfolderNote.UseMnemonic = false;
         //
         // lblFollowLinksNote

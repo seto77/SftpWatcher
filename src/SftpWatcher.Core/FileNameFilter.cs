@@ -26,11 +26,16 @@ public sealed class FileNameFilter
     /// <summary>正規化したパターン文字列。</summary>
     public string Pattern { get; }
 
+    /// <summary>
+    /// 名前が対象か。サブフォルダの中のファイル (<c>123456/data_000001.img</c> のような、取得元からの相対パス) は、
+    /// 最後の '/' より後ろ (ファイル名) だけを照合する。フォルダの名前は照合しない。
+    /// </summary>
     public bool IsMatch(string name)
     {
+        var leaf = name.AsSpan(name.LastIndexOf('/') + 1);
         foreach (var regex in _patterns)
         {
-            if (regex.IsMatch(name))
+            if (regex.IsMatch(leaf))
             {
                 return true;
             }

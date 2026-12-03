@@ -152,7 +152,7 @@ public static class SettingsRules
         var remote = s.RemotePath.Trim();
         if (remote.Length > 0 && !remote.StartsWith('/'))
         {
-            problems.Add(new(SettingsField.RemotePath, "サーバー側のフォルダは、/ で始まる場所で指定してください (例: /xustrg0/2026A8001/123456)。「サーバーを参照」で選ぶこともできます。"));
+            problems.Add(new(SettingsField.RemotePath, "サーバー側のフォルダは、/ で始まる場所で指定してください (例: /xustrg0/2026A8001)。「サーバーを参照」で選ぶこともできます。"));
         }
 
         var local = s.LocalDirectory.Trim();

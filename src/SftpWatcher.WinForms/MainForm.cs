@@ -2318,7 +2318,8 @@ public partial class MainForm : Form
                 return;
             }
 
-            _log.Info($"最新画像 {name} が保存先に見つからないので、その次に新しい {Path.GetFileName(next)} を開きます。");
+            // サブフォルダの中の画像もあるので、ファイル名だけでなく場所ごと出す (どの Run の画像かが分かるように)。
+            _log.Info($"最新画像 {name} が保存先に見つからないので、その次に新しい {next} を開きます。");
             path = next;
             UpdateStatus();
         }

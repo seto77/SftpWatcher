@@ -85,7 +85,8 @@ public sealed class OpenLatestTests : IDisposable
             Wait(form, form.OpenLatestImageAsync(), "最新画像を開く (動かした後)");
             AssertOpened(Assert.Single(started), Path.Combine(local, "det_0001.img"));
             form.Tick();
-            Assert.Contains("最新画像 det_0002.img が保存先に見つからないので、その次に新しい det_0001.img を開きます。", form.Find<TextBox>("txtLog").Text);
+            // 開く画像は、場所ごと出す (サブフォルダの中の画像なら、どの Run の画像かが分かるように)。
+            Assert.Contains($"最新画像 det_0002.img が保存先に見つからないので、その次に新しい {Path.Combine(local, "det_0001.img")} を開きます。", form.Find<TextBox>("txtLog").Text);
             Until(form, () => form.Controller!.GetStatus().LatestName == "det_0001.img", "表示の最新画像の選び直し");
 
             // 画像が保存先に 1 枚も無くなったら、テキストを開く (ソフトを決めていなければ、エクスプローラーで選んで見せるだけ)。

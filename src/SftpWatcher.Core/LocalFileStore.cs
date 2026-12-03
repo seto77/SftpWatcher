@@ -536,15 +536,16 @@ public sealed partial class LocalFileStore : IDisposable
         }
 
         _prepareTimes.Add(("一時ファイルの片付け", System.Diagnostics.Stopwatch.GetElapsedTime(stage)));
+        IReadOnlyList<string> skippedFolders;
         lock (_gate)
         {
             _localFiles.Clear();
             _completed.Clear();
 
             stage = System.Diagnostics.Stopwatch.GetTimestamp();
-            foreach (var file in new DirectoryInfo(Directory).EnumerateFiles())
+            foreach (var (name, file) in EnumerateLocalFiles(Directory, out skippedFolders))
             {
-                _localFiles[file.Name] = (file.Name, file.Length, file.LastWriteTimeUtc);
+                _localFiles[name] = (name, file.Length, file.LastWriteTimeUtc);
             }
 
             _preparedLocalFiles = _localFiles.Count;
@@ -565,6 +566,12 @@ public sealed partial class LocalFileStore : IDisposable
             PlaceRunningMarker();
             MarkRecheckRecords();
             _prepareTimes.Add(("履歴を開き、実行中の印を置く", System.Diagnostics.Stopwatch.GetElapsedTime(stage)));
+        }
+
+        if (skippedFolders.Count > 0)
+        {
+            var examples = string.Join("、", skippedFolders.Take(3).Select(folder => Path.Combine(Directory, LocalRelative(folder))));
+            RecoveryNotes = [.. RecoveryNotes, $"保存先の中のフォルダ {skippedFolders.Count:N0} 個を読めませんでした (例: {examples})。そのフォルダの中へは、取得できないことがあります。権限を確かめてください。"];
         }
 
         // 起動時の知らせは、1 件ずつログに出る。同じ形の知らせが大量に並んで、ほかの知らせを流してしまわないよう、件数を抑える。
@@ -682,6 +689,51 @@ public sealed partial class LocalFileStore : IDisposable
         {
             // 大きさを読めなかった。退避した量の表示が、その分だけ少なくなる (次の起動で数え直す)。
         }
+    }
+
+    /// <summary>
+    /// 保存先の中のファイルを、サブフォルダも含めて列挙する。名前は保存先からの相対パス (区切りは '/')。
+    /// 作業用フォルダ (<see cref="StateDirectoryName"/>) と、リンク (ジャンクションなど) になっているフォルダの中は見ない。
+    /// 保存先そのものを読めないときは例外のまま (これまでどおり)。中のフォルダを読めないときは、飛ばして <paramref name="skipped"/> に入れる。
+    /// </summary>
+    internal static List<(string Name, FileInfo File)> EnumerateLocalFiles(string root, out IReadOnlyList<string> skipped)
+    {
+        var files = new List<(string Name, FileInfo File)>();
+        var unreadable = new List<string>();
+        var folders = new Stack<(DirectoryInfo Folder, string Prefix, int Depth)>();
+        folders.Push((new DirectoryInfo(root), string.Empty, 0));
+        while (folders.TryPop(out var item))
+        {
+            List<FileSystemInfo> children;
+            try
+            {
+                children = [.. item.Folder.EnumerateFileSystemInfos()];
+            }
+            catch (Exception ex) when (item.Depth > 0 && ex is IOException or UnauthorizedAccessException)
+            {
+                unreadable.Add(item.Prefix.TrimEnd('/'));
+                continue;
+            }
+
+            foreach (var child in children)
+            {
+                if (child is FileInfo file)
+                {
+                    files.Add((item.Prefix + file.Name, file));
+                }
+                else if (child is DirectoryInfo folder
+                    && (folder.Attributes & FileAttributes.ReparsePoint) == 0
+                    && item.Depth < RemoteFolders.MaxDepth
+                    // 作業用フォルダは、どの深さでも数えない (下の段は、0.1.0 などで別の取得元の保存先にしたフォルダの作業用フォルダ)。
+                    && !string.Equals(folder.Name, StateDirectoryName, StringComparison.OrdinalIgnoreCase))
+                {
+                    folders.Push((folder, item.Prefix + folder.Name + "/", item.Depth + 1));
+                }
+            }
+        }
+
+        skipped = unreadable;
+        return files;
     }
 
     private static DirectoryInfo CreateRealDirectory(string path)
@@ -869,7 +921,7 @@ public sealed partial class LocalFileStore : IDisposable
                 continue;
             }
 
-            var check = CheckContent(Path.Combine(Directory, name), record.Size, hash);
+            var check = CheckContent(GetFinalPath(name), record.Size, hash);
             if (check == ContentCheck.Match)
             {
                 _completed[name] = record;
@@ -1122,6 +1174,8 @@ public sealed partial class LocalFileStore : IDisposable
     /// <summary>
     /// リモートのファイル名を、そのままローカルのファイル名として安全に使えるか検証する。
     /// 使えないときは理由を返す (保存先の外へ書き出さない・Windows が黙って別名にしてしまう名前を避ける)。
+    /// サブフォルダの中のファイルは、取得元からの相対パス (区切りは '/'、例 <c>123456/data_000001.img</c>) で受け取り、
+    /// 保存先の中の同じ構造のフォルダに置く。フォルダの名前も 1 つずつ、ファイル名と同じ決まりで確かめる。
     /// </summary>
     public string? ValidateName(string name)
     {
@@ -1130,31 +1184,49 @@ public sealed partial class LocalFileStore : IDisposable
             return "名前が空、または特殊な名前です。";
         }
 
-        if (name.Length > 240)
+        var segments = name.Split('/');
+        if (segments.Length > RemoteFolders.MaxDepth + 1)
         {
-            return "名前が長すぎます。";
+            return "フォルダの階層が深すぎます。";
         }
 
-        // パス区切り、ドライブや代替データストリームを表す ':'、制御文字などはここで弾かれる。
-        if (name.IndexOfAny(InvalidChars) >= 0)
+        foreach (var segment in segments)
         {
-            return "Windows のファイル名に使えない文字 (パス区切りなど) を含みます。";
+            if (segment.Length == 0 || segment is "." or "..")
+            {
+                return "名前が空、または特殊な名前です。";
+            }
+
+            if (segment.Length > 240)
+            {
+                return "名前が長すぎます。";
+            }
+
+            // パス区切り、ドライブや代替データストリームを表す ':'、制御文字などはここで弾かれる。
+            if (segment.IndexOfAny(InvalidChars) >= 0)
+            {
+                return "Windows のファイル名に使えない文字 (パス区切りなど) を含みます。";
+            }
+
+            if (WindowsNames.Problem(segment) is { } problem)
+            {
+                return problem;
+            }
+
+            // 作業用フォルダの名前は、どの深さのフォルダにも使わない (下の段にあれば、別の保存先の作業用フォルダとみなすため)。
+            if (string.Equals(segment, StateDirectoryName, StringComparison.OrdinalIgnoreCase))
+            {
+                return "このアプリの作業用フォルダと同じ名前です。";
+            }
         }
 
-        if (WindowsNames.Problem(name) is { } problem)
-        {
-            return problem;
-        }
-
-        if (string.Equals(name, StateDirectoryName, StringComparison.OrdinalIgnoreCase))
-        {
-            return "このアプリの作業用フォルダと同じ名前です。";
-        }
-
-        // 念のため、組み立てたパスが保存先の直下に収まることを確かめる。
-        var full = Path.GetFullPath(Path.Combine(Directory, name));
-        if (!string.Equals(Path.GetDirectoryName(full), Directory, StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(Path.GetFileName(full), name, StringComparison.Ordinal))
+        // 念のため、組み立てたパスが保存先の中の、その名前のとおりの場所に収まることを確かめる。
+        var expected = GetFinalPath(name);
+        var full = Path.GetFullPath(expected);
+        var relative = LocalRelative(name);
+        if (!string.Equals(full, expected, StringComparison.OrdinalIgnoreCase)
+            || !full.EndsWith(relative, StringComparison.Ordinal)
+            || !full.StartsWith(Directory, StringComparison.OrdinalIgnoreCase))
         {
             return "保存先フォルダの外を指す名前です。";
         }
@@ -1162,7 +1234,105 @@ public sealed partial class LocalFileStore : IDisposable
         return null;
     }
 
-    public string GetFinalPath(string name) => Path.Combine(Directory, name);
+    /// <summary>名前 (取得元からの相対パス、区切りは '/') の、保存先の中のパス。</summary>
+    public string GetFinalPath(string name) => Path.Combine(Directory, LocalRelative(name));
+
+    /// <summary>取得元からの相対パスを、Windows の区切りに直す。</summary>
+    private static string LocalRelative(string name) => name.Replace('/', Path.DirectorySeparatorChar);
+
+    /// <summary>
+    /// 相対パスの名前を、1 つのファイル名にする (pending と replaced に置く版の名前。'/' を '_' に替える)。
+    /// 同じになった名前は <see cref="FreeName"/> が -2, -3, … を付けて分ける。
+    /// 長くなりすぎたら、後ろ (ファイル名を含む) の 240 文字を残す — 直下のファイルの名前と同じ長さに収め、日時を足しても 1 要素の上限を超えないため。
+    /// </summary>
+    private static string FlatName(string name)
+    {
+        var flat = name.Replace('/', '_');
+        return flat.Length <= 240 ? flat : flat[^240..];
+    }
+
+    /// <summary>
+    /// サブフォルダの中のファイルの、保存先の中のフォルダを確かめる (作らない)。使えなければ理由 (「〜ので」に続く形)、使えれば null。
+    /// 使わないもの: リンク (ジャンクションなど) になっているフォルダ (保存先の外へ書き出さないため)、
+    /// 別の保存先 (作業用フォルダがある。0.1.0 で Run のフォルダを取得元にしたときの保存先など) のフォルダ、
+    /// 大文字小文字だけが違う名前で既にあるフォルダ (別の Run の画像を、同じフォルダに混ぜないため)。
+    /// </summary>
+    private string? ParentProblem(string name)
+    {
+        var slash = name.LastIndexOf('/');
+        if (slash < 0)
+        {
+            return null;
+        }
+
+        var current = Directory;
+        foreach (var segment in name[..slash].Split('/'))
+        {
+            var parent = current;
+            current = Path.Combine(current, segment);
+            if (!System.IO.Directory.Exists(current))
+            {
+                // ここから下は、まだ無い (これから作る)。
+                return null;
+            }
+
+            if (FolderProblem(parent, segment, current) is { } problem)
+            {
+                return problem;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>保存先の中の、既にあるフォルダ 1 つを確かめる (<see cref="ParentProblem"/>)。</summary>
+    private static string? FolderProblem(string parent, string segment, string current)
+    {
+        if ((new DirectoryInfo(current).Attributes & FileAttributes.ReparsePoint) != 0)
+        {
+            return $"保存先の中のフォルダ {current} がリンク (ジャンクションなど) になっている";
+        }
+
+        if (System.IO.Directory.Exists(Path.Combine(current, StateDirectoryName)))
+        {
+            return $"保存先の中のフォルダ {current} は、別の取得元の保存先になっている (作業用フォルダ {StateDirectoryName} がある)";
+        }
+
+        // Windows は大文字小文字を区別しないので、綴りの違うフォルダが既にあると、そこへ入ってしまう。実際の綴りを確かめる。
+        var actual = new DirectoryInfo(parent).EnumerateDirectories(segment).FirstOrDefault()?.Name;
+        if (actual is not null && !string.Equals(actual, segment, StringComparison.Ordinal))
+        {
+            return $"保存先に、大文字小文字だけが違う名前のフォルダ {Path.Combine(parent, actual)} がある (Windows では同じフォルダになる)";
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// サブフォルダの中のファイルなら、保存先の中にそのフォルダを (上から順に) 作る。
+    /// 使えないフォルダ (<see cref="ParentProblem"/>) なら <see cref="LocalFolderRefusedException"/>。
+    /// 作った後で確かめる (2 つの転送が、綴りの違うフォルダを同時に作ろうとしても、どちらか一方だけが使う)。
+    /// </summary>
+    private void EnsureParentDirectory(string name)
+    {
+        var slash = name.LastIndexOf('/');
+        if (slash < 0)
+        {
+            return;
+        }
+
+        var current = Directory;
+        foreach (var segment in name[..slash].Split('/'))
+        {
+            var parent = current;
+            current = Path.Combine(current, segment);
+            System.IO.Directory.CreateDirectory(current);
+            if (FolderProblem(parent, segment, current) is { } problem)
+            {
+                throw new LocalFolderRefusedException($"{problem}ので、{GetFinalPath(name)} を置きません。");
+            }
+        }
+    }
 
     /// <summary>これから取ろうとするファイルについて、ローカルの既存ファイルとの関係を調べる。</summary>
     public ExistingLocalFile Classify(string name, long remoteSize, DateTime remoteLastWriteTimeUtc)
@@ -1360,7 +1530,7 @@ public sealed partial class LocalFileStore : IDisposable
             }
 
             var same = (info.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0
-                       && string.Equals(info.Name, name, StringComparison.Ordinal)
+                       && string.Equals(info.Name, name[(name.LastIndexOf('/') + 1)..], StringComparison.Ordinal)
                        && info.Length == size
                        && (info.LastWriteTimeUtc - lastWriteTimeUtc).Duration() <= TimeTolerance;
             return same ? ExistingLocalFile.SameWithoutHistory : ExistingLocalFile.Different;
@@ -1613,6 +1783,8 @@ public sealed partial class LocalFileStore : IDisposable
             // 日時を合わせられなくても、内容は正しいので続ける。
         }
 
+        // サブフォルダの中のファイルは、保存先の中に同じ構造のフォルダを作って置く。
+        EnsureParentDirectory(name);
         File.Move(tempPath, final, overwrite: false);
         Record(name, size, lastWriteTimeUtc, 'D', sha256, samples: samples);
         return final;
@@ -1648,6 +1820,12 @@ public sealed partial class LocalFileStore : IDisposable
         if (CheckContent(tempPath, size, sha256) != ContentCheck.Match)
         {
             return HoldWithoutCandidate(tempPath, name, "取得した内容を確かめられないので", "[取り直す] を押すと、もう 1 回取得します。");
+        }
+
+        // 保存先の中のフォルダが、取得した後でリンク (ジャンクションなど) や別の保存先に変わっていたら、入れ替えない (保存先の外を書き換えないため)。
+        if (ParentProblem(name) is { } parentProblem)
+        {
+            return HoldWithoutCandidate(tempPath, name, parentProblem + "ので", "保存先のフォルダを確かめてから、[取り直す] を押してください。");
         }
 
         var final = GetFinalPath(name);
@@ -1689,7 +1867,7 @@ public sealed partial class LocalFileStore : IDisposable
             {
                 if (old is not null)
                 {
-                    parked = FreeName(CreateRealDirectory(ReplacedDirectory).FullName, $"{name}.{Stamp()}");
+                    parked = FreeName(CreateRealDirectory(ReplacedDirectory).FullName, $"{FlatName(name)}.{Stamp()}");
                 }
 
                 pendingPath = MoveToPending(tempPath, name);
@@ -1863,7 +2041,7 @@ public sealed partial class LocalFileStore : IDisposable
     /// <summary>新しい版を pending へ、まだ無い名前で移す (上書きしない)。移した先のパスを返す。</summary>
     private string MoveToPending(string path, string name)
     {
-        var to = FreeName(CreateRealDirectory(PendingDirectory).FullName, $"{name}.{Stamp()}");
+        var to = FreeName(CreateRealDirectory(PendingDirectory).FullName, $"{FlatName(name)}.{Stamp()}");
         File.Move(path, to, overwrite: false);
         return to;
     }
@@ -2514,3 +2692,9 @@ public static class WindowsNames
         return ReservedNames.Contains(stem) ? "Windows の予約名です。" : null;
     }
 }
+
+/// <summary>
+/// サブフォルダの中のファイルを、保存先の中のそのフォルダに置けない (リンクになっている・別の保存先のフォルダ・大文字小文字だけが違うフォルダがある)。
+/// 書き込みの失敗とは分け、そのファイルを要確認にする (試し直しても変わらないため)。
+/// </summary>
+public sealed class LocalFolderRefusedException(string message) : IOException(message);

@@ -159,7 +159,9 @@ public sealed class RemoteFolderBrowsingTests
     [Fact]
     public void 一覧でフォルダを_1_回選んでボタンを押すと_そのフォルダを確かめてから選ぶ() => OnScreen(screen =>
     {
-        screen.Remote.Put("run1", [], kind: RemoteEntryKind.Directory);
+        // 偽のサーバーをフォルダの区別のある形にする (run1 の中にも画像がある)。
+        screen.Remote.Root = "/first";
+        screen.Remote.Put("run1/det_000002.img", [1]);
         screen.Remote.Put("det_000001.img", [1]);
         screen.Go("/first");
 
@@ -178,7 +180,7 @@ public sealed class RemoteFolderBrowsingTests
         Assert.Equal("/first/run1", screen.Dialog.SelectedPath);
         Assert.Equal(DialogResult.OK, screen.Dialog.DialogResult);
 
-        // 偽のサーバーはどのフォルダでも同じ中身を返すので、対象がある = 確認は出ない。
+        // run1 には対象の画像があるので、確認は出ない。
         Assert.Equal(0, asked);
     });
 

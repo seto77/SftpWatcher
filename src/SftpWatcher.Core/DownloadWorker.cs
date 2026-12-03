@@ -467,6 +467,16 @@ internal sealed class DownloadWorker
                 // 打ち切りと同じ扱いにする (下で、一時ファイルを消して、転送待ちへ戻す)。
                 throw new OperationCanceledException(ex.Message, ex);
             }
+            catch (LocalFolderRefusedException ex)
+            {
+                // サブフォルダの中のファイルを、保存先の中のそのフォルダに置けない (リンク・別の保存先・綴りの違うフォルダ)。
+                // 試し直しても変わらないので、失敗の回数には数えず、要確認にする。
+                LocalFileStore.DeleteTemp(tempPath);
+                _tracker.MarkNeedsAttention(file, ex.Message);
+                _metrics.ErrorOccurred();
+                _log.Warn($"要確認: {file.Name} — {ex.Message}");
+                return;
+            }
             catch (IOException ex) when (plainCommit && File.Exists(_store.GetFinalPath(file.Name)))
             {
                 // 完成名のファイルが既にある (監視を始めた後に、他のプログラムが同じ名前で作った)。黙って上書きしない。

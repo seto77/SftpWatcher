@@ -315,6 +315,25 @@ public sealed class FastDiscoveryTests : IDisposable
     }
 
     [Fact]
+    public async Task サブフォルダがあるときは_全体の一覧の間隔を空けない()
+    {
+        // 早く見つける仕組みが探せるのは、取得元の直下の名前だけ。Run のフォルダの中の新しい画像は、全体の一覧でしか見つからないので、
+        // その間隔を空けると、気付くのが 60 秒以上遅れる (2026-12-03、codex2 s1 B4)。
+        var options = Options(names: false);
+        var (_, monitor, session) = await Start(options);
+        _listingSeconds = 30;
+        await Scans(monitor, session, 2);
+        _remote.Put("det_000011.img", 100);
+        await Steps(monitor, session);
+        Assert.Equal(FastDiscoveryMode.Prediction, monitor.FastDiscoveryStatus.Mode);
+
+        monitor.Fast.ListingCompleted(null, TimeSpan.FromSeconds(30), subfolders: true);
+        Assert.Equal(FastDiscoveryMode.SlowWithoutShortcut, monitor.FastDiscoveryStatus.Mode);
+        Assert.Contains("サブフォルダの中の新しい画像は、全体の一覧でしか見つけられない", monitor.FastDiscoveryStatus.Text);
+        Assert.Equal(TimeSpan.FromSeconds(15), monitor.Fast.StretchWait(TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(30)));
+    }
+
+    [Fact]
     public async Task 一覧が遅ければ_名前の予測で見つけ_一覧で見つけたのと同じ経路で追跡する()
     {
         var options = Options(names: false);

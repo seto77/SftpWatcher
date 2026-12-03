@@ -168,6 +168,10 @@ internal sealed partial class FastDiscovery
     // 動き始めてから、名前の予測で新しい画像を 1 枚でも見つけたか (見つけるまでは、全体の一覧の間隔を空けない)。
     private bool _predictionProven;
 
+    // 直近の全体の一覧に、サブフォルダがあったか。この仕組みが探せるのは取得元の直下の名前だけなので、サブフォルダの中の新しい画像は
+    // 全体の一覧でしか見つからない。そのあいだは全体の一覧の間隔を空けない (2026-12-03、codex2 s1 B4)。
+    private bool _subfolders;
+
     // 道 2: 名前だけの一覧。
     private NameListingState _nameState = NameListingState.NotTried;
     private NameListingCommand _nameCommand;
@@ -358,7 +362,8 @@ internal sealed partial class FastDiscovery
     /// </summary>
     /// <param name="entries">一覧の項目 (<see cref="WantsListingEntries"/> が true だったときだけ。"." と ".." を含んでよい)。</param>
     /// <param name="listingTime">一覧 1 回分の列挙にかかった時間。</param>
-    public void ListingCompleted(IReadOnlyList<RemoteEntry>? entries, TimeSpan listingTime)
+    /// <param name="subfolders">その一覧で、サブフォルダの中も読んだか (読もうとしたか)。</param>
+    public void ListingCompleted(IReadOnlyList<RemoteEntry>? entries, TimeSpan listingTime, bool subfolders = false)
     {
         if (!PredictionEnabled && !NameListingEnabled)
         {
@@ -371,6 +376,7 @@ internal sealed partial class FastDiscovery
         string? misses = null;
         lock (_gate)
         {
+            _subfolders = subfolders;
             _lastListing = listingTime;
             _listingTimes.Add(listingTime);
             while (_listingTimes.Count > Math.Max(1, Tuning.Samples))
@@ -495,6 +501,12 @@ internal sealed partial class FastDiscovery
             return FastDiscoveryMode.Off;
         }
 
+        if (_subfolders)
+        {
+            // サブフォルダの中の新しい画像は、この仕組みでは探せない。全体の一覧をふつうの間隔で続ける。
+            return FastDiscoveryMode.SlowWithoutShortcut;
+        }
+
         if (NameListingInUse())
         {
             return FastDiscoveryMode.NameListing;
@@ -527,7 +539,7 @@ internal sealed partial class FastDiscovery
                 + $"。全体の一覧は {safety} 秒ごとに続け{DepthNote()}、直近に取得した画像は {_options.ScanInterval.TotalSeconds:0.#} 秒ごとに確かめ直します",
             FastDiscoveryMode.SlowWithoutShortcut =>
                 $"一覧に {median} 秒かかっています (直近 {_listingTimes.Count} 回の中央値) が、"
-                + (_predictionMisses ? "名前の予測が当たらない" : !PredictionEnabled ? "名前の予測を止める設定になっている" : _rules.Rules.Count == 0 ? "新しい画像の名前の規則が見つからない" : $"名前の予測 ({_rules.Describe()}) で、まだ新しい画像を見つけていない")
+                + (_subfolders ? "サブフォルダの中の新しい画像は、全体の一覧でしか見つけられない" : _predictionMisses ? "名前の予測が当たらない" : !PredictionEnabled ? "名前の予測を止める設定になっている" : _rules.Rules.Count == 0 ? "新しい画像の名前の規則が見つからない" : $"名前の予測 ({_rules.Describe()}) で、まだ新しい画像を見つけていない")
                 + (NameListingEnabled ? NameListingReason() : string.Empty)
                 + "ので、全体の一覧をふつうの間隔で続けています",
             _ => null,

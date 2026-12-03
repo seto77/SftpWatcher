@@ -67,6 +67,7 @@ public class LocalFileStoreTests
     [InlineData("data_000123.img")]
     [InlineData("日本語.img")]
     [InlineData("a b.img")]
+    [InlineData("sub/data.img")] // サブフォルダの中のファイル (取得元からの相対パス。2026-12-03 からフォルダ構造ごと写す)
     public void 普通の名前は受け入れる(string name)
     {
         using var dir = new TempDirectory();
@@ -80,7 +81,10 @@ public class LocalFileStoreTests
     [InlineData("..")]
     [InlineData("../evil.img")]
     [InlineData("..\\evil.img")]
-    [InlineData("sub/evil.img")]
+    [InlineData("sub/../../evil.img")]
+    [InlineData("sub/C:evil.img")]
+    [InlineData("sub/CON")]
+    [InlineData("sub./evil.img")]
     [InlineData("C:evil.img")]
     [InlineData("a:stream.img")]
     [InlineData("CON")]

@@ -60,6 +60,64 @@ public sealed class FakeRemote : ISftpSessionFactory
 
     public List<string> DownloadedNames { get; } = [];
 
+    /// <summary>
+    /// 監視するフォルダのサーバーでのパス。設定すると、名前の '/' をサブフォルダとして扱う (名前は、このフォルダからの相対パス)。
+    /// null なら、これまでどおり、どのパスの一覧にも全部の名前を返す (サブフォルダの無い試験)。
+    /// </summary>
+    public string? Root { get; set; }
+
+    /// <summary>空のサブフォルダ (Root を設定したとき)。</summary>
+    private readonly HashSet<string> _folders = new(StringComparer.Ordinal);
+
+    /// <summary>一覧を求められると「権限が無い」で失敗するサブフォルダ (取得元からの相対パス)。</summary>
+    private readonly HashSet<string> _unreadableFolders = new(StringComparer.Ordinal);
+
+    public void SetFolderUnreadable(string folder, bool unreadable)
+    {
+        lock (_gate)
+        {
+            if (unreadable) { _unreadableFolders.Add(folder); }
+            else { _unreadableFolders.Remove(folder); }
+        }
+    }
+
+    /// <summary>一覧でのサブフォルダの種別 (種別を省くサーバーの模擬には Unknown)。</summary>
+    public RemoteEntryKind FolderKind { get; set; } = RemoteEntryKind.Directory;
+
+    private readonly List<string> _listedPaths = [];
+
+    /// <summary>一覧を求められたパスの順 (Root を設定したとき)。</summary>
+    public IReadOnlyList<string> ListedPaths
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return [.. _listedPaths];
+            }
+        }
+    }
+
+    public void PutFolder(string folder)
+    {
+        lock (_gate)
+        {
+            _folders.Add(folder);
+        }
+    }
+
+    /// <summary>サーバーでのパスから、名前 (Root からの相対パス。Root が無ければ最後の部分) を求める。</summary>
+    private string KeyOf(string path)
+    {
+        if (Root is not { } root)
+        {
+            return path[(path.LastIndexOf('/') + 1)..];
+        }
+
+        var prefix = root == "/" ? "/" : root + "/";
+        return path == root ? string.Empty : path.StartsWith(prefix, StringComparison.Ordinal) ? path[prefix.Length..] : "\0outside";
+    }
+
     public void Put(string name, byte[] content, DateTime? modified = null, RemoteEntryKind kind = RemoteEntryKind.File)
     {
         lock (_gate)
@@ -69,6 +127,69 @@ public sealed class FakeRemote : ISftpSessionFactory
     }
 
     public void Put(string name, int size, DateTime? modified = null) => Put(name, ContentFor(name, size), modified);
+
+    /// <summary>Root からの相対パスのフォルダの中身 (鍵の中で呼ぶ)。無ければ RemoteNotFoundException、ファイルなら RemoteOperationException。</summary>
+    private List<RemoteEntry> ListFolder(string path)
+    {
+        var folder = KeyOf(path);
+        _listedPaths.Add(path);
+        if (_unreadableFolders.Contains(folder))
+        {
+            throw new RemoteAccessDeniedException("permission denied");
+        }
+
+        if (_files.ContainsKey(folder))
+        {
+            throw new RemoteOperationException("not a directory");
+        }
+
+        var prefix = folder.Length == 0 ? string.Empty : folder + "/";
+        var exists = folder.Length == 0 || _folders.Contains(folder);
+        var result = new List<RemoteEntry>();
+        var subfolders = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var known in _folders)
+        {
+            if (known.StartsWith(prefix, StringComparison.Ordinal) && known.Length > prefix.Length)
+            {
+                exists = true;
+                subfolders.Add(known[prefix.Length..].Split('/')[0]);
+            }
+        }
+
+        foreach (var (key, f) in _files)
+        {
+            if (!key.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            exists = true;
+            var rest = key[prefix.Length..];
+            var slash = rest.IndexOf('/');
+            if (slash >= 0)
+            {
+                subfolders.Add(rest[..slash]);
+            }
+            else
+            {
+                result.Add(f.Kind == RemoteEntryKind.Symlink
+                    ? new RemoteEntry(rest, 21, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc), RemoteEntryKind.Symlink)
+                    : new RemoteEntry(rest, f.Content.LongLength, f.Modified, f.Kind));
+            }
+        }
+
+        if (!exists)
+        {
+            throw new RemoteNotFoundException("no such directory");
+        }
+
+        result.AddRange(subfolders.Select(name => new RemoteEntry(name, 4096, DateTime.UtcNow, FolderKind)));
+        return result;
+    }
+
+    /// <summary>名前がフォルダか (Root を設定したとき)。</summary>
+    private bool IsFolder(string key) =>
+        key.Length > 0 && (_folders.Contains(key) || _files.Keys.Any(k => k.StartsWith(key + "/", StringComparison.Ordinal)) || _folders.Any(k => k.StartsWith(key + "/", StringComparison.Ordinal)));
 
     /// <summary>通常ファイルを指すシンボリックリンクを置く (一覧と LSTAT ではリンクに、STAT とダウンロードでは先のファイルに見える)。</summary>
     public void PutLink(string name, byte[] targetContent, DateTime? targetModified = null)
@@ -222,10 +343,29 @@ public sealed class FakeRemote : ISftpSessionFactory
                 {
                     throw new RemoteOperationException("too many outstanding requests");
                 }
-                // リンクは、リンクそのものの大きさ・日時で見える (先のファイルのものではない)。
-                snapshot = [.. remote._files.Select(f => f.Value.Kind == RemoteEntryKind.Symlink
-                    ? new RemoteEntry(f.Key, 21, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc), RemoteEntryKind.Symlink)
-                    : new RemoteEntry(f.Key, f.Value.Content.LongLength, f.Value.Modified, f.Value.Kind))];
+
+                if (remote.Root is not null)
+                {
+                    snapshot = remote.ListFolder(path);
+                }
+                else if (remote._files.TryGetValue(remote.KeyOf(path), out var self))
+                {
+                    // Root の無い試験で、一覧に出た項目の中を開こうとした (サブフォルダの中へ入る走査)。本物のサーバーと同じく、
+                    // フォルダとして置いた項目は空のフォルダ、それ以外はフォルダとして開けない。
+                    if (self.Kind != RemoteEntryKind.Directory)
+                    {
+                        throw new RemoteOperationException("not a directory");
+                    }
+
+                    snapshot = [];
+                }
+                else
+                {
+                    // リンクは、リンクそのものの大きさ・日時で見える (先のファイルのものではない)。
+                    snapshot = [.. remote._files.Select(f => f.Value.Kind == RemoteEntryKind.Symlink
+                        ? new RemoteEntry(f.Key, 21, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc), RemoteEntryKind.Symlink)
+                        : new RemoteEntry(f.Key, f.Value.Content.LongLength, f.Value.Modified, f.Value.Kind))];
+                }
             }
 
             yield return new RemoteEntry(".", 0, DateTime.UtcNow, RemoteEntryKind.Directory);
@@ -246,7 +386,9 @@ public sealed class FakeRemote : ISftpSessionFactory
         public async Task<RemoteEntry?> GetAttributesAsync(string path, CancellationToken cancellationToken)
         {
             EnsureOnline();
-            var name = path[(path.LastIndexOf('/') + 1)..];
+            var name = remote.KeyOf(path);
+            // 本物のサーバーと同じく、答えの名前はファイル名だけ。
+            var leaf = path[(path.LastIndexOf('/') + 1)..];
 
             // 応答の内容は「問い合わせた時点」のもの。それが遅れて届く。
             RemoteEntry? result;
@@ -254,9 +396,10 @@ public sealed class FakeRemote : ISftpSessionFactory
             {
                 remote.SelfLookups++;
                 remote.SelfLookupNames.Add(name);
-                result = !remote._files.TryGetValue(name, out var f) ? null
-                    : f.Kind == RemoteEntryKind.Symlink ? new RemoteEntry(name, 21, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc), RemoteEntryKind.Symlink)
-                    : new RemoteEntry(name, f.Content.LongLength, f.Modified, f.Kind);
+                result = !remote._files.TryGetValue(name, out var f)
+                        ? remote.Root is not null && remote.IsFolder(name) ? new RemoteEntry(leaf, 4096, DateTime.UtcNow, RemoteEntryKind.Directory) : null
+                    : f.Kind == RemoteEntryKind.Symlink ? new RemoteEntry(leaf, 21, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc), RemoteEntryKind.Symlink)
+                    : new RemoteEntry(leaf, f.Content.LongLength, f.Modified, f.Kind);
             }
 
             if (remote.AttributeDelay is { } delay)
@@ -272,7 +415,8 @@ public sealed class FakeRemote : ISftpSessionFactory
         {
             cancellationToken.ThrowIfCancellationRequested();
             EnsureOnline();
-            var name = path[(path.LastIndexOf('/') + 1)..];
+            var name = remote.KeyOf(path);
+            var leaf = path[(path.LastIndexOf('/') + 1)..];
             Task wait = Task.CompletedTask;
             RemoteEntry? result;
             bool unreadable;
@@ -282,7 +426,7 @@ public sealed class FakeRemote : ISftpSessionFactory
                 remote.TargetLookupNames.Add(name);
                 unreadable = remote._unreadableTargets.Contains(name);
                 result = remote._files.TryGetValue(name, out var f)
-                    ? new RemoteEntry(name, f.Content.LongLength, f.Modified, f.Kind == RemoteEntryKind.Symlink ? RemoteEntryKind.File : f.Kind)
+                    ? new RemoteEntry(leaf, f.Content.LongLength, f.Modified, f.Kind == RemoteEntryKind.Symlink ? RemoteEntryKind.File : f.Kind)
                     : null;
                 if (remote._held.TryGetValue(name, out var queue) && queue.TryDequeue(out var held))
                 {
@@ -301,7 +445,7 @@ public sealed class FakeRemote : ISftpSessionFactory
         public async Task DownloadAsync(string path, Stream output, CancellationToken cancellationToken)
         {
             EnsureOnline();
-            var name = path[(path.LastIndexOf('/') + 1)..];
+            var name = remote.KeyOf(path);
             byte[] content;
             lock (remote._gate)
             {
@@ -340,7 +484,7 @@ public sealed class FakeRemote : ISftpSessionFactory
         {
             cancellationToken.ThrowIfCancellationRequested();
             EnsureOnline();
-            var name = path[(path.LastIndexOf('/') + 1)..];
+            var name = remote.KeyOf(path);
             lock (remote._gate)
             {
                 remote.RangeReadNames.Add(name);

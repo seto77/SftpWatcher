@@ -602,6 +602,9 @@ public sealed partial class FileStateTracker
 
     // 保存先にあるが、サーバーの一覧に無い名前の件数 (最後まで成功した走査のたびに数え直す)。
     private int _localOnlyFiles;
+
+    // 対象のファイルの名前の決まり (「手元だけの名前」を数えるとき、対象外のファイル (Run のフォルダの中のメモなど) を数えないため)。
+    private readonly FileNameFilter _nameFilter;
     private long _earliestRetryAt = long.MaxValue;
 
     // 取得した後で、リモートのサイズか更新日時が変わっていたもの。
@@ -741,7 +744,7 @@ public sealed partial class FileStateTracker
         // 以前は、再開した後にサーバーの一覧で見つけた順に覚えていたので、一覧の順が取得の順と違うと、大きさを変えた後の判定
         // (2 秒で取るか 10 秒待つか) が停止前と入れ替わった (2026-11-27、codex2 r6 B)。対象の名前の決まりに合うものだけを使う
         // (一覧で見つけて受け入れる名前と、同じ範囲)。
-        var filter = new FileNameFilter(options.FilePattern);
+        var filter = _nameFilter = new FileNameFilter(options.FilePattern);
         foreach (var (name, size) in store.GetCompletedInHistoryOrder())
         {
             if (filter.IsMatch(name))
@@ -1424,6 +1427,53 @@ public sealed partial class FileStateTracker
                 // 指定の日時より前と分かっている名前も、この走査で見えた (走査の終わりに、消えたものとして数えから外さない)。
                 old.Scan = scanId;
             }
+        }
+    }
+
+    /// <summary>
+    /// この走査で中を読めなかったサブフォルダ (<paramref name="folders"/>、取得元からの相対パス) の下の名前を、「この走査で見えた」扱いにする。
+    /// 読めなかっただけで、消えたとは限らない — 走査の終わりに、追跡をやめない (取得待ちのまま次の走査で確かめる)。
+    /// 見えたわけではないので、個別確認の応答を古いものにはしない (<see cref="MarkSeen"/> と違い、観測の番号を進めない)。
+    /// フォルダが多くても、追跡中の名前を 1 回なめるだけにする (名前ごとに、上のフォルダを順に引く)。
+    /// </summary>
+    public void KeepUnder(IReadOnlyCollection<string> folders, long scanId)
+    {
+        if (folders.Count == 0)
+        {
+            return;
+        }
+
+        var lookup = new HashSet<string>(folders, StringComparer.Ordinal).GetAlternateLookup<ReadOnlySpan<char>>();
+        lock (_gate)
+        {
+            foreach (var file in _files.Values)
+            {
+                if (IsUnder(file.Name, lookup))
+                {
+                    file.LastSeenScan = scanId;
+                }
+            }
+
+            foreach (var (name, old) in _tooOld)
+            {
+                if (IsUnder(name, lookup))
+                {
+                    old.Scan = scanId;
+                }
+            }
+        }
+
+        static bool IsUnder(string name, HashSet<string>.AlternateLookup<ReadOnlySpan<char>> folders)
+        {
+            for (var slash = name.IndexOf('/'); slash >= 0; slash = name.IndexOf('/', slash + 1))
+            {
+                if (folders.Contains(name.AsSpan(0, slash)))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
     }
 
@@ -3333,7 +3383,7 @@ public sealed partial class FileStateTracker
             ForgetOldNotSeen(scanId);
 
             // 指定の日時より前で取得しない名前は、サーバーの一覧にある。「手元だけの名前」には数えない。
-            _localOnlyFiles = _store.CountUnrecordedLocalFiles(name => !_files.ContainsKey(name) && !_tooOld.ContainsKey(name));
+            _localOnlyFiles = _store.CountUnrecordedLocalFiles(name => !_files.ContainsKey(name) && !_tooOld.ContainsKey(name) && _nameFilter.IsMatch(name));
             // 名前が消えたリンクの再試行予定は、完全な走査の後で破棄する。
             foreach (var name in _unresolvedLinks.Where(p => p.Value.Scan != scanId).Select(p => p.Key).ToArray())
             {

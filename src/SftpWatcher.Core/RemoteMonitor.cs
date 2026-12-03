@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using SftpWatcher.Core.Sftp;
 
 namespace SftpWatcher.Core;
@@ -309,25 +310,353 @@ internal sealed partial class RemoteMonitor
     /// </remarks>
     public async Task<RemoteEntry?> GetCurrentAttributesAsync(ISftpSession session, string name, CancellationToken cancellationToken)
     {
-        if (_options.FollowSymlinks && _tracker.IsLink(name))
-        {
-            return await session.GetTargetAttributesAsync(PathOf(name), cancellationToken).ConfigureAwait(false);
-        }
+        // 答えの名前は、問い合わせた名前 (サブフォルダの中なら相対パス) にそろえる (サーバーの答えはファイル名だけ)。
+        return await GetCoreAsync().ConfigureAwait(false) is { } entry ? entry with { Name = name } : null;
 
-        var self = await session.GetAttributesAsync(PathOf(name), cancellationToken).ConfigureAwait(false);
-        if (self is { Kind: RemoteEntryKind.Symlink } && _options.FollowSymlinks)
+        async Task<RemoteEntry?> GetCoreAsync()
         {
-            // 通常のファイルとして見えていたものが、いまはリンクになっている。先の属性で答える。
-            return await session.GetTargetAttributesAsync(PathOf(name), cancellationToken).ConfigureAwait(false);
-        }
+            if (_options.FollowSymlinks && _tracker.IsLink(name))
+            {
+                return await session.GetTargetAttributesAsync(PathOf(name), cancellationToken).ConfigureAwait(false);
+            }
 
-        return self;
+            var self = await session.GetAttributesAsync(PathOf(name), cancellationToken).ConfigureAwait(false);
+            if (self is { Kind: RemoteEntryKind.Symlink } && _options.FollowSymlinks)
+            {
+                // 通常のファイルとして見えていたものが、いまはリンクになっている。先の属性で答える。
+                return await session.GetTargetAttributesAsync(PathOf(name), cancellationToken).ConfigureAwait(false);
+            }
+
+            return self;
+        }
     }
 
     /// <summary>この接続で、走査が 1 回でも最後まで成功したか (再接続の待ち時間を元へ戻す判断に使う)。</summary>
     public bool HadSuccessfulScan { get; private set; }
 
+    /// <summary>名前 (取得元からの相対パス、サブフォルダの中なら <c>123456/data_000001.img</c>) の、サーバーでのパス。</summary>
     public string PathOf(string name) => _remoteDirectory == "/" ? "/" + name : _remoteDirectory + "/" + name;
+
+    // ---- サブフォルダ (2026-12-03): 取得元の下を、サブフォルダも含めて監視し、フォルダ構造ごと保存先へ写す ----
+
+    /// <summary>1 回の走査で、サブフォルダを歩いた結果。</summary>
+    private sealed class TreeWalk
+    {
+        /// <summary>中を読んだサブフォルダの数。</summary>
+        public int Folders;
+
+        /// <summary>中を読めなかったサブフォルダ (取得元からの相対パス)。その下の名前は、消えたとはみなさない。</summary>
+        public List<string> Unreadable { get; } = [];
+
+        /// <summary>数の上限 (<see cref="RemoteFolders.MaxFolders"/>) のために入らなかったサブフォルダ。その下の名前も、消えたとはみなさない。</summary>
+        public List<string> NotEntered { get; } = [];
+
+        /// <summary>種別の分からない項目のうち、フォルダかどうかを確かめられなかったもの。その下の名前も、消えたとはみなさない。</summary>
+        public List<string> Unsure { get; } = [];
+
+        /// <summary>種別の分からない項目を、フォルダかどうか確かめた数 (1 回の走査の上限 <see cref="MaxFolderProbes"/>)。</summary>
+        public int Probes;
+
+        /// <summary>階層の上限 (<see cref="RemoteFolders.MaxDepth"/>) のために入らなかったサブフォルダの例。</summary>
+        public string? TooDeep;
+
+        /// <summary>項目のいちばん多かった一覧の計測 (サーバーの速さの判定に使う)。</summary>
+        public ListingMeasurement? Largest;
+        public int LargestCount = -1;
+
+        public void Note(ListingMeasurement? measurement, int count)
+        {
+            if (count > LargestCount)
+            {
+                LargestCount = count;
+                Largest = measurement;
+            }
+        }
+    }
+
+    // 中を読めなかったサブフォルダ (知らせた後、読めるようになったら知らせる)。
+    private readonly HashSet<string> _unreadableFolders = new(StringComparer.Ordinal);
+    private bool _folderLimitLogged;
+
+    // 一覧で種別の分からなかった、対象の名前に合わない項目のうち、フォルダとして読めなかったもの (次にフォルダか試す時刻)。
+    // 種別を省くサーバーでも、サブフォルダの中へ入るため。ファイルを毎回フォルダとして開こうとしないよう、間隔を空ける。
+    private readonly Dictionary<string, long> _notFolders = new(StringComparer.Ordinal);
+    private static readonly TimeSpan NotFolderRetry = TimeSpan.FromMinutes(10);
+
+    // 一覧で種別の分からなかった項目のうち、フォルダと分かったもの (LSTAT の答え、またはフォルダとして読めた)。
+    // 次からはフォルダとして中へ入り、読めないときは「読めないフォルダ」として扱う (中の取得待ちを、消えたとはみなさない)。
+    // 名前が対象の決まりに合う項目 (たとえば「*」のときの Run のフォルダ) も、LSTAT でフォルダと分かれば、ここに入る (codex2 s1 A2・A3)。
+    private readonly HashSet<string> _knownFolders = new(StringComparer.Ordinal);
+
+    /// <summary>1 回の走査で、種別の分からない項目をフォルダか確かめる (LSTAT) 数の上限。残りは次の走査で確かめる。</summary>
+    internal const int MaxFolderProbes = 256;
+
+    /// <summary>
+    /// この項目の中へ入るか。null: 入らない。false: フォルダとして入る。true: 種別が分からないが、フォルダか確かめる。
+    /// リンクはたどらない (フォルダを指すリンクの中へは入らない。輪になったリンクで走査が終わらなくならないように)。
+    /// </summary>
+    private bool? FolderCandidate(in RemoteEntry entry, string relative)
+    {
+        if (!RemoteFolders.IsFolderName(entry.Name))
+        {
+            return null;
+        }
+
+        if (entry.Kind == RemoteEntryKind.Directory)
+        {
+            return false;
+        }
+
+        if (entry.Kind != RemoteEntryKind.Unknown)
+        {
+            return null;
+        }
+
+        if (_knownFolders.Contains(relative))
+        {
+            return false;
+        }
+
+        // 名前が対象の決まりに合うものは、ファイルとして LSTAT で確かめる (走査の後の ProbeUnknownAsync)。フォルダと分かれば、次の走査から中へ入る。
+        if (_filter.IsMatch(entry.Name) || (_notFolders.TryGetValue(relative, out var retryAt) && _time.GetTimestamp() < retryAt))
+        {
+            return null;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// 種別の分からない項目が、フォルダかを LSTAT で確かめる (リンクをたどらない)。
+    /// null: 消えていた・確かめられなかった (確かめられなかったものは <see cref="TreeWalk.Unsure"/> に入れる)。
+    /// </summary>
+    private async Task<RemoteEntryKind?> ProbeFolderKindAsync(ISftpSession session, string folder, TreeWalk walk, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await session.GetAttributesAsync(PathOf(folder), cancellationToken).ConfigureAwait(false) is { } answer ? answer.Kind : null;
+        }
+        catch (RemoteNotFoundException)
+        {
+            return null;
+        }
+        catch (Exception ex) when (ex is RemoteAccessDeniedException or RemoteOperationException)
+        {
+            // フォルダかもしれない。その下の名前は消えたとはみなさず、次の走査で確かめ直す。
+            walk.Unsure.Add(folder);
+            _log.Debug($"種別の分からない項目 {PathOf(folder)} を、フォルダか確かめられませんでした: {DiagnosticText.OneLine(ex.Message)}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 取得元の一覧に続けて、サブフォルダの一覧を順に返す (幅優先、名前順)。サブフォルダの中の項目の名前は、取得元からの相対パスにする。
+    /// 取得元そのものを読めないときの例外は、これまでどおり呼び出し側へ流す。サブフォルダを読めないときは、そのフォルダだけ飛ばして続ける
+    /// (<see cref="TreeWalk.Unreadable"/>)。接続が切れたときは、そのまま流す。
+    /// </summary>
+    private async IAsyncEnumerable<RemoteEntry> ListTreeAsync(ISftpSession session, int depth, TreeWalk walk, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        var pending = new Queue<(string Folder, bool Probe)>();
+        var found = new List<(string Folder, bool Probe)>();
+        var rootCount = 0;
+        await foreach (var entry in session.ListDirectoryAsync(_remoteDirectory, depth, cancellationToken).ConfigureAwait(false))
+        {
+            rootCount++;
+            if (entry.Name.Contains('/'))
+            {
+                // 1 つの名前に区切りが入っている (普通のサーバーでは起きない)。サブフォルダの中の名前 (相対パス) と取り違えないよう、扱わない。
+                continue;
+            }
+
+            if (FolderCandidate(entry, entry.Name) is { } probe)
+            {
+                found.Add((entry.Name, probe));
+            }
+
+            yield return entry;
+        }
+
+        walk.Note(session.LastListing, rootCount);
+        Enqueue();
+
+        while (pending.TryDequeue(out var item))
+        {
+            if (walk.Folders + walk.Unreadable.Count >= RemoteFolders.MaxFolders)
+            {
+                walk.NotEntered.Add(item.Folder);
+                walk.NotEntered.AddRange(pending.Select(p => p.Folder));
+                pending.Clear();
+                break;
+            }
+
+            if (item.Probe)
+            {
+                // 種別の分からない項目。開いてみる前に、LSTAT でフォルダかを確かめる (開くとリンクの先へ入ってしまうため)。
+                // 確かめる数には上限を置く (残りは次の走査で。まだ入ったことの無い項目なので、中の取得待ちは無い)。
+                if (walk.Probes >= MaxFolderProbes)
+                {
+                    continue;
+                }
+
+                walk.Probes++;
+                var kind = await ProbeFolderKindAsync(session, item.Folder, walk, cancellationToken).ConfigureAwait(false);
+                if (kind is not { } known)
+                {
+                    continue;
+                }
+
+                if (known == RemoteEntryKind.Directory)
+                {
+                    _knownFolders.Add(item.Folder);
+                    item = (item.Folder, false);
+                }
+                else if (known != RemoteEntryKind.Unknown)
+                {
+                    // ファイル、またはリンク (フォルダを指すリンクの中へは入らない)。しばらくは確かめ直さない。
+                    NotFolder(item.Folder, known.ToString());
+                    continue;
+                }
+
+                // LSTAT でも種別が分からない。これまでどおり、フォルダとして開けるかで確かめる。
+            }
+
+            var listed = 0;
+            var ok = true;
+            var enumerator = session.ListDirectoryAsync(PathOf(item.Folder), depth, cancellationToken).GetAsyncEnumerator(cancellationToken);
+            try
+            {
+                while (true)
+                {
+                    RemoteEntry entry;
+                    try
+                    {
+                        if (!await enumerator.MoveNextAsync().ConfigureAwait(false))
+                        {
+                            break;
+                        }
+
+                        entry = enumerator.Current;
+                    }
+                    catch (Exception ex) when (ex is RemoteNotFoundException or RemoteAccessDeniedException or RemoteOperationException)
+                    {
+                        ok = false;
+                        FolderFailed(walk, item.Folder, item.Probe && listed == 0, ex);
+                        break;
+                    }
+
+                    listed++;
+                    if (!RemoteFolders.IsFolderName(entry.Name))
+                    {
+                        // "." と ".."、パスの一部にできない名前 (区切りを含むなど) は、サブフォルダの中では扱わない。
+                        continue;
+                    }
+
+                    var relative = item.Folder + "/" + entry.Name;
+                    if (FolderCandidate(entry, relative) is { } probe)
+                    {
+                        found.Add((relative, probe));
+                    }
+
+                    yield return entry with { Name = relative };
+                }
+            }
+            finally
+            {
+                await enumerator.DisposeAsync().ConfigureAwait(false);
+            }
+
+            if (ok)
+            {
+                walk.Folders++;
+                walk.Note(session.LastListing, listed);
+                _notFolders.Remove(item.Folder);
+                if (item.Probe)
+                {
+                    _knownFolders.Add(item.Folder);
+                }
+
+                if (_unreadableFolders.Remove(item.Folder))
+                {
+                    _log.Info($"サブフォルダ {PathOf(item.Folder)} を読めるようになりました。");
+                }
+
+                Enqueue();
+            }
+            else
+            {
+                found.Clear();
+            }
+        }
+
+        void Enqueue()
+        {
+            foreach (var (folder, probe) in found.OrderBy(f => f.Folder, StringComparer.Ordinal))
+            {
+                if (RemoteFolders.DepthOf(folder) >= RemoteFolders.MaxDepth)
+                {
+                    walk.TooDeep ??= folder;
+                    continue;
+                }
+
+                pending.Enqueue((folder, probe));
+            }
+
+            found.Clear();
+        }
+    }
+
+    /// <summary>サブフォルダを読めなかった。</summary>
+    /// <param name="notFolder">種別の分からない項目を、フォルダか試して開けなかった (ファイルだったとみなす)。</param>
+    private void FolderFailed(TreeWalk walk, string folder, bool notFolder, Exception ex)
+    {
+        if (notFolder)
+        {
+            NotFolder(folder, "フォルダとして開けない: " + DiagnosticText.OneLine(ex.Message));
+            return;
+        }
+
+        if (ex is RemoteNotFoundException)
+        {
+            // 一覧に出た後で消えた。中の名前は、消えたものとして扱ってよい。
+            _knownFolders.Remove(folder);
+            _log.Debug($"サブフォルダ {PathOf(folder)} は、一覧の後で無くなっていました。");
+            return;
+        }
+
+        walk.Unreadable.Add(folder);
+        if (_unreadableFolders.Add(folder))
+        {
+            var why = ex is RemoteAccessDeniedException ? "読む権限がありません" : DiagnosticText.OneLine(ex.Message);
+            _log.Warn($"サブフォルダ {PathOf(folder)} を読めませんでした ({why})。そのフォルダの中は、読めるようになるまで取得できません。ほかのフォルダの監視は続けます。");
+        }
+    }
+
+    /// <summary>種別の分からない項目が、フォルダではなかった (ファイルとみなす)。しばらくは確かめ直さない。</summary>
+    private void NotFolder(string folder, string why)
+    {
+        _notFolders[folder] = _time.GetTimestamp() + (long)(NotFolderRetry.TotalSeconds * _time.TimestampFrequency);
+        _log.Debug($"種別の分からない項目 {PathOf(folder)} は、フォルダではありません ({why})。");
+    }
+
+    /// <summary>走査の後で、サブフォルダについて知らせる (上限で入らなかったもの)。</summary>
+    private void ReportFolderLimits(TreeWalk walk)
+    {
+        if (_folderLimitLogged || (walk.NotEntered.Count == 0 && walk.TooDeep is null))
+        {
+            return;
+        }
+
+        _folderLimitLogged = true;
+        if (walk.NotEntered.Count > 0)
+        {
+            _log.Warn($"サブフォルダが多すぎるため ({RemoteFolders.MaxFolders:N0} 個まで)、{walk.NotEntered.Count:N0} 個のフォルダの中を見ていません (例: {PathOf(walk.NotEntered[0])})。取得元に、もっと下のフォルダを指定してください。");
+        }
+
+        if (walk.TooDeep is { } deep)
+        {
+            _log.Warn($"フォルダの階層が深すぎるため ({RemoteFolders.MaxDepth} 階層まで)、{PathOf(deep)} より下を見ていません。");
+        }
+    }
 
     /// <summary>新しい接続を試みる前に呼ぶ。前の接続での成功を、次の接続の成功と取り違えないため。</summary>
     public void BeginConnectionAttempt() => HadSuccessfulScan = false;
@@ -762,15 +1091,20 @@ internal sealed partial class RemoteMonitor
         var listingDepth = 1;
         var unknownUntracked = 0;
         var unknownDeferred = 0;
+        var walk = new TreeWalk();
         _metrics.ScanStarted();
 
         try
         {
             listingDepth = _fast.ListingDepth(ListingDepth, _profile.SlowListing);
-            await foreach (var entry in session.ListDirectoryAsync(_remoteDirectory, listingDepth, cancellationToken).ConfigureAwait(false))
+            await foreach (var entry in ListTreeAsync(session, listingDepth, walk, cancellationToken).ConfigureAwait(false))
             {
                 entries++;
-                collected?.Add(entry);
+                if (collected is not null && !entry.Name.Contains('/'))
+                {
+                    // 早く見つける仕組み (名前だけの一覧との照合) は、取得元の直下だけを相手にする。
+                    collected.Add(entry);
+                }
 
                 if (entry.Kind == RemoteEntryKind.Symlink && _filter.IsMatch(entry.Name))
                 {
@@ -811,7 +1145,8 @@ internal sealed partial class RemoteMonitor
                 // ディレクトリ、"." と ".."、対象外の名前は取らない。
                 if (entry.Kind != RemoteEntryKind.File || !_filter.IsMatch(entry.Name))
                 {
-                    if (entry.Kind == RemoteEntryKind.Unknown && _filter.IsMatch(entry.Name) && listedLinks?.Contains(entry.Name) != true)
+                    if (entry.Kind == RemoteEntryKind.Unknown && _filter.IsMatch(entry.Name) && !_knownFolders.Contains(entry.Name)
+                        && listedLinks?.Contains(entry.Name) != true)
                     {
                         (unknown ??= new(StringComparer.Ordinal)).Add(entry.Name);
                         _tracker.MarkSeen(entry.Name, scanId);
@@ -836,8 +1171,14 @@ internal sealed partial class RemoteMonitor
             }
 
             listed = true;
-            listingTime = session.LastListing?.Total ?? _time.GetElapsedTime(startedAt);
+            // サブフォルダがあれば、一覧の時間は全部のフォルダを読んだ時間 (新しい画像に気付くまでの時間は、それで決まる)。
+            listingTime = walk.Folders > 0 ? _time.GetElapsedTime(startedAt) : session.LastListing?.Total ?? _time.GetElapsedTime(startedAt);
             ListingSucceeded(listingDepth);
+
+            // 中を読めなかった・上限で入らなかった・フォルダか確かめられなかった項目の下の名前は、消えたとはみなさない。
+            _tracker.KeepUnder([.. walk.Unreadable, .. walk.NotEntered, .. walk.Unsure], scanId);
+
+            ReportFolderLimits(walk);
             if (unknown is { Count: > 0 })
             {
                 // 一覧で種別を省く機器には LSTAT で確かめる (新着を先に、上限つきで)。
@@ -851,7 +1192,12 @@ internal sealed partial class RemoteMonitor
                     }
 
                     unknown.Remove(name);
-                    if (entry.Kind == RemoteEntryKind.File)
+                    if (entry.Kind == RemoteEntryKind.Directory)
+                    {
+                        // 名前が対象の決まりに合うフォルダ (「*」のときの Run のフォルダなど)。次の走査から中へ入る。
+                        _knownFolders.Add(name);
+                    }
+                    else if (entry.Kind == RemoteEntryKind.File)
                     {
                         matched++;
                         Report(name, _tracker.Observe(entry, scanId));
@@ -976,13 +1322,15 @@ internal sealed partial class RemoteMonitor
         ReportUnknown(unknownUntracked, unknownDeferred);
         var gone = _tracker.CompleteScan(scanId, unknown);
         var duration = _time.GetElapsedTime(startedAt);
+        // サブフォルダがあれば、サーバーの速さは、項目のいちばん多かった一覧で判定する (最後に読んだ小さなフォルダの計測で判定しない)。
+        var measured = walk.Folders > 0 ? walk.Largest : session.LastListing;
         _lastScan = new ScanNote(scanId, entries, matched, linkCount, unresolvedLinks, skippedLinks, unknownUntracked, unknownDeferred, gone,
-            listingDepth, listingTime, duration, session.LastListing, transferring);
+            listingDepth, listingTime, duration, measured, transferring);
         _metrics.ScanSucceeded(duration, entries, matched);
         _metrics.PipelinedListing = session.LastListingWasPipelined;
         HadSuccessfulScan = true;
-        UpdateServerProfile(session.LastListing, linkCount, duration, transferring || _tracker.GetCounts().Downloading > 0);
-        _fast.ListingCompleted(collected, listingTime);
+        UpdateServerProfile(measured, linkCount, duration, transferring || _tracker.GetCounts().Downloading > 0);
+        _fast.ListingCompleted(collected, listingTime, walk.Folders + walk.Unreadable.Count + walk.NotEntered.Count + walk.Unsure.Count > 0 || _knownFolders.Count > 0);
 
         if (DirectoryState != RemoteDirectoryState.Ok)
         {
@@ -1001,7 +1349,8 @@ internal sealed partial class RemoteMonitor
             var counts = _tracker.GetCounts();
             var mode = session.LastListingWasPipelined ? $"先行発行 (上限 {_options.ListPipelineDepth})" : "逐次";
             var linkNote = linkCount > 0 ? $"、うちシンボリックリンク {linkCount:N0} 件" : string.Empty;
-            _log.Info($"最初の走査が終わりました: 対象 {matched:N0} 件 (全 {entries:N0} 項目{linkNote})、{duration.TotalSeconds:F2} 秒、一覧取得は{mode}。取得済み {counts.Completed:N0} 件、未取得 {counts.Pending:N0} 件。");
+            var folderNote = walk.Folders > 0 ? $"、サブフォルダ {walk.Folders:N0} 個を含む" : string.Empty;
+            _log.Info($"最初の走査が終わりました: 対象 {matched:N0} 件 (全 {entries:N0} 項目{linkNote}{folderNote})、{duration.TotalSeconds:F2} 秒、一覧取得は{mode}。取得済み {counts.Completed:N0} 件、未取得 {counts.Pending:N0} 件。");
             if (_tracker.ModifiedSinceUtc is { } since)
             {
                 _log.Info($"更新日時が指定の日時 ({ModifiedSince.Text(since)}) より前のファイル {counts.OlderThanSince:N0} 件は、取得していません (設定の「指定した日時以降のファイルだけ取得する」)。");
@@ -1076,7 +1425,8 @@ internal sealed partial class RemoteMonitor
                 untracked.Add(name);
             }
 
-            if (name is "." or ".." || name.IndexOfAny(['/', '\\', '\0']) >= 0)
+            // サブフォルダの中の名前 (取得元からの相対パス) は、'/' で区切った 1 つずつがパスの一部にできる名前なら問い合わせる。
+            if (!name.Split('/').All(RemoteFolders.IsFolderName))
             {
                 // パスとして問い合わせられない名前。確かめずに保留のままにする。
                 continue;
@@ -1129,7 +1479,10 @@ internal sealed partial class RemoteMonitor
 
                 try
                 {
-                    results[index] = await session.GetAttributesAsync(PathOf(batch[index]), token).ConfigureAwait(false);
+                    // 名前は、問い合わせた名前 (サブフォルダの中なら相対パス) にそろえる (サーバーの答えはファイル名だけ)。
+                    results[index] = await session.GetAttributesAsync(PathOf(batch[index]), token).ConfigureAwait(false) is { } answer
+                        ? answer with { Name = batch[index] }
+                        : null;
                 }
                 catch (Exception ex) when (ex is RemoteOperationException or RemoteAccessDeniedException or RemoteNotFoundException)
                 {
