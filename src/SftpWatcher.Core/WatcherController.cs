@@ -1473,8 +1473,8 @@ public sealed class WatcherController : IAsyncDisposable
 
         if (_store.OtherSources.Count > 0)
         {
-            // 別の Run と同じ保存先を使うと、同じ名前のファイルがぶつかる。取り違えに気付けるよう知らせる。
-            _log.Warn($"この保存先は、別の取得元でも使われています: {string.Join(" / ", _store.OtherSources)}。Run ごとに保存先を分けることを勧めます。");
+            // 別の取得元と同じ保存先を使うと、同じ名前のファイルがぶつかる。取り違えに気付けるよう知らせる。
+            _log.Warn($"この保存先は、別の取得元でも使われています: {string.Join(" / ", _store.OtherSources)}。取得元ごとに保存先を分けることを勧めます。");
         }
 
         return true;

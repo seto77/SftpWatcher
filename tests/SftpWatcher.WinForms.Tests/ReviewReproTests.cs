@@ -58,7 +58,7 @@ public sealed class ReviewReproTests
         Assert.Equal("◷", view.Mark);
         Assert.Equal("待機　対象のファイルがまだありません", view.Headline);
         Assert.Equal("◷ 待機 123456 — SftpWatcher", view.Title);
-        Assert.Equal("対象のファイルが、まだ 1 件もありません。  Run が始まる前なら、このまま待てます。始まっているのに出ないときは、[設定] の「取得元と保存先」で、フォルダとファイル名の条件を確かめてください。 (いまの条件: [*.img])", view.NoticeLine);
+        Assert.Equal("対象のファイルが、まだ 1 件もありません。  実験の前なら、このまま待てます。画像ができているのに出ないときは、[設定] の「取得元と保存先」で、フォルダとファイル名の条件を確かめてください。 (いまの条件: [*.img])", view.NoticeLine);
 
         // Run が始まる前のフォルダを先に指定しておく使い方があるので、注意の色 (赤) にはしない。
         Assert.False(view.NoticeWarning);

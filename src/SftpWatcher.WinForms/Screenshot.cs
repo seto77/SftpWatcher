@@ -190,7 +190,7 @@ internal static class Screenshot
             {
                 // 一覧が出てから、開けないフォルダへ移ろうとする (前のフォルダの表示に戻る)。
                 await Task.Delay(900);
-                await browsing.NavigateAsync("/xustrg0/2026A8001/detector/run/123456/dark");
+                await browsing.NavigateAsync("/xustrg0/2026A8001/123456/dark");
                 await Task.Delay(400);
             }
             else
@@ -269,21 +269,21 @@ internal static class Screenshot
                         break;
                     case "dest-rejected":
                         owner.AskDestinationRejected(new MainForm.DestinationQuestion(
-                            @"D:\SACLA\Data\2026A8001\123456", "tanaka@xhpcfep.hpc.spring8.or.jp:22:/xustrg0/2026A8001/detector/run/123455", null, @"D:\SACLA\Data\2026A8001\123456_2", false));
+                            @"D:\SACLA\Data\2026A8001", "tanaka@xhpcfep.hpc.spring8.or.jp:22:/xustrg1/2026A8001", null, @"D:\SACLA\Data\2026A8001_2", false));
                         break;
                     case "dest-unknown":
                         owner.AskDestinationRejected(new MainForm.DestinationQuestion(
-                            @"D:\SACLA\Data\2026A8001\123456", null, "持ち主の記録は無いが、ほかの取得元の履歴が残っています", @"D:\SACLA\Data\2026A8001\123456_2", false));
+                            @"D:\SACLA\Data\2026A8001", null, "持ち主の記録は無いが、ほかの取得元の履歴が残っています", @"D:\SACLA\Data\2026A8001_2", false));
                         break;
                     case "dest-rejected-resume":
                         owner.AskDestinationRejected(new MainForm.DestinationQuestion(
-                            @"D:\SACLA\Data\2026A8001\123456", "tanaka@xhpcfep.hpc.spring8.or.jp:22:/xustrg0/2026A8001/detector/run/123455", null, null, true));
+                            @"D:\SACLA\Data\2026A8001", "tanaka@xhpcfep.hpc.spring8.or.jp:22:/xustrg1/2026A8001", null, null, true));
                         break;
                     case "hostkey":
                         ConnectionUi.ConfirmHostKey(owner, new HostKeyInfo("xhpcfep.hpc.spring8.or.jp", 22, "ssh-ed25519", 256, "nThbg6kXUpJWGl7E1IGOCspRomTxdCARLviKw6E5SY8", "16:27:ac:a5:76:28:2d:36:63:1b:56:4d:eb:df:a6:48"));
                         break;
                     case "missing-drive":
-                        owner.AskStartInNewDestination(@"E:\SACLA\Data\2026A8001\123456", @"D:\SACLA\Data\2026A8001\123456");
+                        owner.AskStartInNewDestination(@"E:\SACLA\Data\2026A8001", @"D:\SACLA\Data\2026A8001");
                         break;
                     case var test when test.StartsWith("test-result-", StringComparison.Ordinal):
                         ShowDemoTestResult(owner, test["test-result-".Length..]);
@@ -336,7 +336,7 @@ internal static class Screenshot
             case "browse-empty":
             {
                 var connection = new ConnectionSettings { Host = "xhpcfep.hpc.spring8.or.jp", UserName = "tanaka" };
-                var path = which == "browse-folders" ? "/xustrg0/2026A8001/detector/run" : "/xustrg0/2026A8001/detector/run/123456";
+                var path = which == "browse-folders" ? "/xustrg0/2026A8001" : "/xustrg0/2026A8001/123456";
                 var scenario = which["browse-".Length..];
                 return new RemoteFolderDialog(
                     new DemoRemote(scenario == "links-off" ? "links" : scenario),
@@ -399,11 +399,11 @@ internal static class Screenshot
                 var at = new DateTime(2026, 11, 26, 1, 12, 3, DateTimeKind.Utc);
                 return new CorrectionsDialog(
                 [
-                    new Correction(at, "det_018412.img", "3f9a1c2e77aa", "b81d04c95e10", "取得後にサーバー側で更新", @".sftpwatcher\replaced\det_018412.img.20261126-101203", "op-1"),
-                    new Correction(at.AddMinutes(48), "det_018455.img", "0c44e1aa9b20", "7d2f3b6610ce", "取得後にサーバー側で更新", @".sftpwatcher\replaced\det_018455.img.20261126-110004", "op-2"),
-                    new Correction(at.AddHours(3), "det_018412.img", "b81d04c95e10", "e5a7730f21d4", "取得後にサーバー側で更新", @".sftpwatcher\replaced\det_018412.img.20261126-131231", "op-3"),
+                    new Correction(at, "123456/data_018412.img", "3f9a1c2e77aa", "b81d04c95e10", "取得後にサーバー側で更新", @".sftpwatcher\replaced\123456_data_018412.img.20261126-101203", "op-1"),
+                    new Correction(at.AddMinutes(48), "123456/data_018455.img", "0c44e1aa9b20", "7d2f3b6610ce", "取得後にサーバー側で更新", @".sftpwatcher\replaced\123456_data_018455.img.20261126-110004", "op-2"),
+                    new Correction(at.AddHours(3), "123456/data_018412.img", "b81d04c95e10", "e5a7730f21d4", "取得後にサーバー側で更新", @".sftpwatcher\replaced\123456_data_018412.img.20261126-131231", "op-3"),
                 ],
-                @"D:\SACLA\Data\2026A8001\123456");
+                @"D:\SACLA\Data\2026A8001");
             }
 
             case "stop-confirm":
@@ -422,8 +422,8 @@ internal static class Screenshot
                 var target = RunTarget.FromSettings(AppSettings.Load());
                 if (which is "small-previous-diff" or "resume-choice")
                 {
-                    target.RemoteDirectory = "/xustrg0/2026A8001/detector/run/123455";
-                    target.LocalDirectory = @"D:\SACLA\Data\2026A8001\123455";
+                    target.RemoteDirectory = "/xustrg0/2025B8012";
+                    target.LocalDirectory = @"D:\SACLA\Data\2025B8012";
                 }
 
                 var now = DateTime.UtcNow;
@@ -464,8 +464,8 @@ internal static class Screenshot
         var options = new WatchOptions
         {
             Connection = new ConnectionSettings { Host = "xhpcfep.hpc.spring8.or.jp", UserName = "tanaka" },
-            RemoteDirectory = "/xustrg0/2026A8001/detector/run/123456",
-            LocalDirectory = @"D:\SACLA\Data\2026A8001\123456",
+            RemoteDirectory = "/xustrg0/2026A8001",
+            LocalDirectory = @"D:\SACLA\Data\2026A8001",
         };
         var form = new MainForm { SuppressStartupDialogs = true };
         var (status, reason) = DemoStatus(state);
@@ -482,7 +482,7 @@ internal static class Screenshot
         {
             var now = DateTime.UtcNow;
             var notFetched = Enumerable.Range(0, Math.Min(shown.Counts.NotFetched, NotFetchedSnapshot.Shown))
-                .Select(i => new NotFetchedFile($"det_{18531 - i:000000}.img", 29_495_296, now.AddSeconds(-3 - i * 4), i == 0 ? FileState.Stabilizing : FileState.Queued, IsRefetch: false))
+                .Select(i => new NotFetchedFile($"123456/data_{18531 - i:000000}.img", 29_495_296, now.AddSeconds(-3 - i * 4), i == 0 ? FileState.Stabilizing : FileState.Queued, IsRefetch: false))
                 .ToList();
             form.ShowDemoNotFetched(new NotFetchedList(notFetched, shown.Counts.NotFetched));
         }
@@ -504,7 +504,7 @@ internal static class Screenshot
         else if (state == "refetch-pending")
         {
             // [取り直す] を押した直後 (置き換わるまで 30 秒以上かかる)。
-            form.ShowDemoRefetchPending(["det_018412.img", "det_018455.img", "det_018390.img"]);
+            form.ShowDemoRefetchPending(["123456/data_018412.img", "123456/data_018455.img", "123456/data_018390.img"]);
         }
         else if (state == "approve")
         {
@@ -563,12 +563,12 @@ internal static class Screenshot
     private static void ShowDemoTestResult(MainForm owner, string kind)
     {
         var connection = new ConnectionSettings { Host = "xhpcfep.hpc.spring8.or.jp", UserName = "tanaka", Password = "x" };
-        var options = new WatchOptions { Connection = connection, RemoteDirectory = "/xustrg0/2026A8001/detector/run/123456", LocalDirectory = @"D:\SACLA\Data\2026A8001\123456" };
+        var options = new WatchOptions { Connection = connection, RemoteDirectory = "/xustrg0/2026A8001", LocalDirectory = @"D:\SACLA\Data\2026A8001" };
         var key = new ConnectionTestStep("ホスト鍵", true, "ssh-ed25519 SHA256:nThbg6kXUpJWGl7E1IGOCspRomTxdCARLviKw6E5SY8");
         var rest = new[]
         {
-            new ConnectionTestStep("リモートディレクトリ", true, "/xustrg0/2026A8001/detector/run/123456 を読めました。"),
-            new ConnectionTestStep("保存先", true, @"D:\SACLA\Data\2026A8001\123456 に書き込めます (空き 812.4 GB)。"),
+            new ConnectionTestStep("リモートディレクトリ", true, "/xustrg0/2026A8001 を読めました。"),
+            new ConnectionTestStep("保存先", true, @"D:\SACLA\Data\2026A8001 に書き込めます (空き 812.4 GB)。"),
         };
         var outcome = kind switch
         {
@@ -593,28 +593,28 @@ internal static class Screenshot
         {
             "refetch-held" =>
             [
-                new ChangedAfterCompletion("det_018390.img", 29_495_296, at.AddMinutes(-1), 29_495_296, at.AddMinutes(-1).AddSeconds(6))
+                new ChangedAfterCompletion("123456/data_018390.img", 29_495_296, at.AddMinutes(-1), 29_495_296, at.AddMinutes(-1).AddSeconds(6))
                 {
                     Withdrawn = true,
                     Note = HeldNoteDemo,
                 },
-                new ChangedAfterCompletion("det_018412.img", 29_495_296, at, 29_495_296, at.AddSeconds(41))
+                new ChangedAfterCompletion("123456/data_018412.img", 29_495_296, at, 29_495_296, at.AddSeconds(41))
                 {
                     AutoRefetchGivenUp = true,
                     Note = "自動で 3 回取り直した後も、サーバー側で変わり続けています。自動の取り直しをやめました (手動では取り直せます)。",
                 },
-                new ChangedAfterCompletion("det_018455.img", 12_288_000, at.AddMinutes(2), 29_495_296, at.AddMinutes(2).AddSeconds(8)),
+                new ChangedAfterCompletion("123456/data_018455.img", 12_288_000, at.AddMinutes(2), 29_495_296, at.AddMinutes(2).AddSeconds(8)),
             ],
             "refetch-suspended" =>
             [
-                .. Enumerable.Range(0, 240).Select(i => new ChangedAfterCompletion($"det_{17000 + i:000000}.img", 29_495_296, at.AddSeconds(i * 3), 29_495_296, at.AddHours(9).AddSeconds(i * 3))),
+                .. Enumerable.Range(0, 240).Select(i => new ChangedAfterCompletion($"123456/data_{17000 + i:000000}.img", 29_495_296, at.AddSeconds(i * 3), 29_495_296, at.AddHours(9).AddSeconds(i * 3))),
             ],
             _ => [],
         };
     }
 
     /// <summary>入れ替えから手を引いたときの、要確認の文 (作り物)。</summary>
-    private const string HeldNoteDemo = @"サーバー側で更新された新しい版を取得しましたが、ほかのソフトが det_018390.img を開いていたので、入れ替えていません。閉じてから [取り直す] を押してください。  新しい版: D:\SACLA\Data\2026A8001\123456\.sftpwatcher\pending\det_018390.img.20261126-081502-114";
+    private const string HeldNoteDemo = @"サーバー側で更新された新しい版を取得しましたが、ほかのソフトが 123456/data_018390.img を開いていたので、入れ替えていません。閉じてから [取り直す] を押してください。  新しい版: D:\SACLA\Data\2026A8001\.sftpwatcher\pending\123456_data_018390.img.20261126-081502-114";
 
     private static (WatcherStatus? Status, string? StoppedReason) DemoStatus(string state)
     {
@@ -638,8 +638,8 @@ internal static class Screenshot
             PipelinedListing = true,
             BytesPerSecond = 61.3 * 1024 * 1024,
             FilesDownloaded = 12485,
-            LatestName = "det_018529.img",
-            LatestPath = @"D:\SACLA\Data\2026A8001\123456\det_018529.img",
+            LatestName = "123456/data_018529.img",
+            LatestPath = @"D:\SACLA\Data\2026A8001\123456\data_018529.img",
             StabilityInterval = TimeSpan.FromSeconds(2),
             ServerProfile = "サーバーの判定: 通常 (1 万件の一覧 0.4 秒、1 応答 100 件、往復 5 ms、リンク 0 件)",
         };
@@ -655,8 +655,8 @@ internal static class Screenshot
                 UnresolvedChanges = 2,
                 RefetchAttention =
                 [
-                    "det_018390.img: " + HeldNoteDemo,
-                    @"det_018391.img: サーバー側で更新された新しい版を取得しましたが、保存先の det_018391.img の内容が取得の履歴と違うので、入れ替えていません。det_018391.img を見てください。  新しい版: D:\SACLA\Data\2026A8001\123456\.sftpwatcher\pending\det_018391.img.20261126-081507-503",
+                    "123456/data_018390.img: " + HeldNoteDemo,
+                    @"123456/data_018391.img: サーバー側で更新された新しい版を取得しましたが、保存先の 123456/data_018391.img の内容が取得の履歴と違うので、入れ替えていません。123456/data_018391.img を見てください。  新しい版: D:\SACLA\Data\2026A8001\.sftpwatcher\pending\123456_data_018391.img.20261126-081507-503",
                 ],
             }, null),
             // ---- 小窓の 3 行: 画像に確認が要る (取得は続いている) / 保存先に前からあった画像を照合している
@@ -712,7 +712,7 @@ internal static class Screenshot
                 LongestLiveQueueWait = TimeSpan.FromSeconds(110),
                 LastNewArrivalSavedUtc = null,
                 NewArrivalsSaved = 0,
-                LatestName = "det_013329.img",
+                LatestName = "123456/data_013329.img",
                 Counts = counts with { Completed = 13_329, Stabilizing = 4, Queued = 36_708, PendingBytes = 36_712L * 29_495_296, PendingLive = 37 },
                 Backlog = new TransferBacklog
                 {
@@ -729,7 +729,7 @@ internal static class Screenshot
             "dest-unavailable" => (watching with
             {
                 State = WatcherState.DestinationUnavailable,
-                Detail = @"保存先 D:\SACLA\Data\2026A8001\123456 に書けません (デバイスの準備ができていません)",
+                Detail = @"保存先 D:\SACLA\Data\2026A8001 に書けません (デバイスの準備ができていません)",
                 ConnectionCount = 0,
                 LastSuccessfulScanUtc = now.AddMinutes(-2).AddSeconds(-14),
                 LastNewArrivalSavedUtc = now.AddMinutes(-2).AddSeconds(-20),
@@ -747,7 +747,7 @@ internal static class Screenshot
                 Counts = counts with { Completed = 12517, Stabilizing = 0, Queued = 0, NeedsAttention = 2 },
                 LastSuccessfulScanUtc = now.AddMinutes(-12),
                 LastNewArrivalSavedUtc = now.AddMinutes(-12).AddSeconds(-12),
-                LatestName = "det_018561.img",
+                LatestName = "123456/data_018561.img",
                 BytesPerSecond = 0,
             }, "利用者が停止"),
             // ---- 取得後に変わった画像の、自動の取り直し
@@ -775,8 +775,8 @@ internal static class Screenshot
                 RefetchNote = "取得した後でサーバー側が変わったファイルを、自動で取り直しました: 5 件 (古い方を .sftpwatcher\\replaced へ退避 4 件)。1 件は、保存先のファイルを入れ替えていません (確認が要ります。新しい版は .sftpwatcher\\pending にあります)。1 件は、3 回取り直しても変わり続けたので、自動の取り直しをやめました。",
                 RefetchAttention =
                 [
-                    "det_018390.img: " + HeldNoteDemo,
-                    "det_018412.img: 自動で 3 回取り直した後も、サーバー側で変わり続けています。自動の取り直しをやめました (手動では取り直せます)。",
+                    "123456/data_018390.img: " + HeldNoteDemo,
+                    "123456/data_018412.img: 自動で 3 回取り直した後も、サーバー側で変わり続けています。自動の取り直しをやめました (手動では取り直せます)。",
                 ],
             }, null),
             "refetch-suspended" => (watching with
@@ -798,9 +798,9 @@ internal static class Screenshot
                 ServerProfile = "サーバーの判定: 原因は判定できませんが、一覧の取得に時間がかかっています (1 万件の一覧 14 秒、1 応答 100 件、往復 5 ms、リンク 0 件)",
                 FastDiscovery = new FastDiscoveryStatus(
                     FastDiscoveryMode.Prediction,
-                    "一覧に 14 秒かかる (直近 3 回の中央値。閾値 2.5 秒) ので、名前の予測 (det_ + 6 桁の番号 + .img) で新しい画像を探しています。全体の一覧は 60 秒ごとに続け、直近に取得した画像は 5 秒ごとに確かめ直します",
+                    "一覧に 14 秒かかる (直近 3 回の中央値。閾値 2.5 秒) ので、名前の予測 (data_ + 6 桁の番号 + .img) で新しい画像を探しています。全体の一覧は 60 秒ごとに続け、直近に取得した画像は 5 秒ごとに確かめ直します",
                     "名前だけの一覧: このサーバーではコマンドを使えません (find: 拒否されました。ls -f: 拒否されました)。名前の予測だけを使います"),
-                Adjustments = ["一覧に 14 秒かかる (直近 3 回の中央値。閾値 2.5 秒) ので、名前の予測 (det_ + 6 桁の番号 + .img) で新しい画像を探しています。全体の一覧は 60 秒ごとに続け、直近に取得した画像は 5 秒ごとに確かめ直します"],
+                Adjustments = ["一覧に 14 秒かかる (直近 3 回の中央値。閾値 2.5 秒) ので、名前の予測 (data_ + 6 桁の番号 + .img) で新しい画像を探しています。全体の一覧は 60 秒ごとに続け、直近に取得した画像は 5 秒ごとに確かめ直します"],
             }, null),
             "slow-listing" => (watching with
             {
@@ -1057,7 +1057,6 @@ internal static class Screenshot
                             yield return new RemoteEntry(run.ToString(), 0, start.AddMinutes((run - 123450) * 17), RemoteEntryKind.Directory);
                         }
 
-                        yield return new RemoteEntry("latest", 0, start, RemoteEntryKind.Symlink);
                         break;
 
                     case "reverted" when path.EndsWith("/dark", StringComparison.Ordinal):
@@ -1069,18 +1068,18 @@ internal static class Screenshot
                         yield return new RemoteEntry("calibration", 0, start.AddMinutes(-40), RemoteEntryKind.Directory);
                         for (var i = 1; i <= 6; i++)
                         {
-                            yield return new RemoteEntry($"det_{i:000000}.img", 29495296, start.AddSeconds(i * 9), RemoteEntryKind.File);
+                            yield return new RemoteEntry($"data_{i:000000}.img", 29495296, start.AddSeconds(i * 9), RemoteEntryKind.File);
                         }
 
                         yield return new RemoteEntry("run_info.txt", 1834, start.AddSeconds(-30), RemoteEntryKind.File);
-                        yield return new RemoteEntry("det_000007.img.tmp", 12288000, start.AddSeconds(63), RemoteEntryKind.File);
+                        yield return new RemoteEntry("data_000007.img.tmp", 12288000, start.AddSeconds(63), RemoteEntryKind.File);
                         break;
 
                     case "many":
                         for (var i = 1; i <= 12480; i++)
                         {
                             cancellationToken.ThrowIfCancellationRequested();
-                            yield return new RemoteEntry($"det_{i:000000}.img", 29495296, start.AddSeconds(i * 3), RemoteEntryKind.File);
+                            yield return new RemoteEntry($"data_{i:000000}.img", 29495296, start.AddSeconds(i * 3), RemoteEntryKind.File);
                         }
 
                         yield return new RemoteEntry("run_info.txt", 1834, start.AddSeconds(-30), RemoteEntryKind.File);
@@ -1091,7 +1090,7 @@ internal static class Screenshot
                         for (var i = 1; i <= 9000; i++)
                         {
                             cancellationToken.ThrowIfCancellationRequested();
-                            yield return new RemoteEntry($"det_{i:000000}.img", 48, start.AddSeconds(i * 3), RemoteEntryKind.Symlink);
+                            yield return new RemoteEntry($"data_{i:000000}.img", 48, start.AddSeconds(i * 3), RemoteEntryKind.Symlink);
                         }
 
                         break;

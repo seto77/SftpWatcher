@@ -108,7 +108,7 @@ public sealed class RemoteFolderBrowsingTests
         Assert.Equal(SystemColors.GrayText, rows["notes.txt"].ForeColor);
         Assert.NotEqual(SystemColors.GrayText, rows["new.img"].ForeColor);
         Assert.Equal(string.Empty, screen.Notice);
-        Assert.Contains("サブフォルダ 2 個 / ファイル 3 個 (うち、取得の対象 [*.img] は 2 個)", screen.Status);
+        Assert.Contains("サブフォルダ 2 個 (中の画像も取得します) / ファイル 3 個 (うち、取得の対象 [*.img] は 2 個)", screen.Status);
     });
 
     [Fact]
@@ -262,7 +262,7 @@ public sealed class RemoteFolderBrowsingTests
             Assert.Equal("対象外 (リンクは取得しない設定)", rows["a.img"].SubItems[1].Text);
             Assert.Equal(SystemColors.GrayText, rows["a.img"].ForeColor);
             Assert.Contains("シンボリックリンク 2 個 (設定で、リンクは取得しないことにしているので、対象外)", screen.Status);
-            Assert.Contains("『run1』には、取得の対象 [*.img] のファイルが、まだ 1 つもありません。", screen.Notice);
+            Assert.Contains("『run1』には、取得の対象 [*.img] のファイルも、中のフォルダも、まだありません。", screen.Notice);
 
             // 選ぶ前に確認する。
             var asked = 0;
@@ -306,26 +306,47 @@ public sealed class RemoteFolderBrowsingTests
         screen.Go("/data/run9");
 
         // 一覧を出した時点で、対象が無いことをはっきり出す。
-        Assert.Contains("『run9』には、取得の対象 [*.img] のファイルが、まだ 1 つもありません。", screen.Notice);
-        Assert.Contains("これから Run が始まるフォルダなら、このまま選べます。", screen.Notice);
+        Assert.Contains("『run9』には、取得の対象 [*.img] のファイルも、中のフォルダも、まだありません。", screen.Notice);
+        Assert.Contains("これから Run のフォルダができるなら、このまま選べます。", screen.Notice);
 
         // 選ぶ前に確認する。「選び直す」なら選ばない。
         string? shown = null;
         Assert.False(screen.Choose(text => { shown = text; return false; }));
-        Assert.Contains("まだ 1 つもありません", shown);
+        Assert.Contains("まだありません", shown);
         Assert.Null(screen.Dialog.SelectedPath);
 
-        // 禁止はしない (Run が始まる前のフォルダを先に指定しておく使い方がある)。
+        // 禁止はしない (実験が始まる前のフォルダを先に指定しておく使い方がある)。
         Assert.True(screen.Choose(_ => true));
         Assert.Equal("/data/run9", screen.Dialog.SelectedPath);
     });
 
     [Fact]
-    public void サブフォルダだけのフォルダでは_中のフォルダを開くよう案内する() => OnScreen(screen =>
+    public void 実験のフォルダ_中はRunのフォルダだけ_は知らせずにそのまま選べる() => OnScreen(screen =>
     {
+        // 標準の使い方: 実験のフォルダを選ぶ。中は Run のフォルダだけで、画像はその中にある (サブフォルダの中も取得する)。
         screen.Remote.Put("123456", [], kind: RemoteEntryKind.Directory);
-        screen.Go("/data");
-        Assert.Contains("この中のフォルダにあるかもしれません", screen.Notice);
+        screen.Remote.Put("123457", [], kind: RemoteEntryKind.Directory);
+        screen.Go("/xustrg0/2026A8001");
+        Assert.Equal(string.Empty, screen.Notice);
+        Assert.Contains("サブフォルダ 2 個 (中の画像も取得します)", screen.Status);
+        var asked = 0;
+        Assert.True(screen.Choose(_ => { asked++; return false; }));
+        Assert.Equal(0, asked);
+        Assert.Equal("/xustrg0/2026A8001", screen.Dialog.SelectedPath);
+    });
+
+    [Fact]
+    public void 中がリンクだけのフォルダは_取得するものが無いと知らせ_確かめてから選ぶ() => OnScreen(screen =>
+    {
+        // 監視はリンクの中へ入らない。リンク (名前が条件に合わない) だけのフォルダを、「中の画像も取得する」とは言わない。
+        screen.Remote.PutLink("latest", [1]);
+        screen.Go("/xustrg0/2026A8001");
+        Assert.NotEqual(string.Empty, screen.Notice);
+        Assert.Contains("サブフォルダ 1 個 / ファイル 0 個", screen.Status);
+        Assert.DoesNotContain("中の画像も取得します", screen.Status);
+        var asked = 0;
+        Assert.False(screen.Choose(_ => { asked++; return false; }));
+        Assert.Equal(1, asked);
     });
 
     [Fact]

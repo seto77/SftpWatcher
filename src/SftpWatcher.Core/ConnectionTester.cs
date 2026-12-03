@@ -71,7 +71,7 @@ public static class ConnectionTester
             catch (RemoteNotFoundException)
             {
                 // 監視そのものは、現れるまで待つので始められる。ただしテストとしては知らせる。
-                steps.Add(new("リモートディレクトリ", false, $"{options.RemoteDirectory} がありません。Proposal と Run の番号を確認してください (Run の開始前なら、監視を始めれば現れるまで待ちます)。"));
+                steps.Add(new("リモートディレクトリ", false, $"{options.RemoteDirectory} がありません。場所を確かめてください (まだ作られていないだけなら、監視を始めれば現れるまで待ちます)。"));
             }
             catch (RemoteAccessDeniedException)
             {

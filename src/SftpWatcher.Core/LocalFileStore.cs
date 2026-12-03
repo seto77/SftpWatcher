@@ -151,6 +151,13 @@ public sealed partial class LocalFileStore : IDisposable
     /// </summary>
     public bool HasDownloadedContent(string name, string sha256)
     {
+        if (ParentProblem(name) is not null)
+        {
+            // 保存先の中のフォルダがリンクなどに変わっている。その先のファイルを手元の版とはみなさない
+            // (取り直しの確定へ進み、そこで手を引いて、確かめた新しい版を残す。codex2 s3 A4)。
+            return false;
+        }
+
         string? known;
         lock (_gate)
         {
@@ -724,8 +731,11 @@ public sealed partial class LocalFileStore : IDisposable
                 else if (child is DirectoryInfo folder
                     && (folder.Attributes & FileAttributes.ReparsePoint) == 0
                     && item.Depth < RemoteFolders.MaxDepth
-                    // 作業用フォルダは、どの深さでも数えない (下の段は、0.1.0 などで別の取得元の保存先にしたフォルダの作業用フォルダ)。
-                    && !string.Equals(folder.Name, StateDirectoryName, StringComparison.OrdinalIgnoreCase))
+                    // 作業用フォルダは、どの深さでも数えない。
+                    && !string.Equals(folder.Name, StateDirectoryName, StringComparison.OrdinalIgnoreCase)
+                    // 作業用フォルダのある下のフォルダは、別の取得元の保存先 (0.1.0 で Run のフォルダを取得元にしたときなど)。
+                    // その中の画像は、この保存先のものとして数えない・採用しない (codex2 s2 A2)。
+                    && !IsOtherDestination(folder))
                 {
                     folders.Push((folder, item.Prefix + folder.Name + "/", item.Depth + 1));
                 }
@@ -734,6 +744,9 @@ public sealed partial class LocalFileStore : IDisposable
 
         skipped = unreadable;
         return files;
+
+        static bool IsOtherDestination(DirectoryInfo folder) =>
+            System.IO.Directory.Exists(Path.Combine(folder.FullName, StateDirectoryName));
     }
 
     private static DirectoryInfo CreateRealDirectory(string path)
@@ -1243,12 +1256,14 @@ public sealed partial class LocalFileStore : IDisposable
     /// <summary>
     /// 相対パスの名前を、1 つのファイル名にする (pending と replaced に置く版の名前。'/' を '_' に替える)。
     /// 同じになった名前は <see cref="FreeName"/> が -2, -3, … を付けて分ける。
-    /// 長くなりすぎたら、後ろ (ファイル名を含む) の 240 文字を残す — 直下のファイルの名前と同じ長さに収め、日時を足しても 1 要素の上限を超えないため。
+    /// 長くなりすぎたら、後ろ (ファイル名を含む) の 200 文字を残す — 日時 (20 文字)・重なりの番号・".released" を足しても、
+    /// Windows の 1 要素の上限 (255 文字) を超えないため (codex2 s2 B)。
     /// </summary>
     private static string FlatName(string name)
     {
+        const int Limit = 200;
         var flat = name.Replace('/', '_');
-        return flat.Length <= 240 ? flat : flat[^240..];
+        return flat.Length <= Limit ? flat : flat[^Limit..];
     }
 
     /// <summary>
@@ -1455,6 +1470,13 @@ public sealed partial class LocalFileStore : IDisposable
     public async Task<ExistingVerification> VerifyExistingAsync(string name, long size, DateTime modified, string hash, CancellationToken token)
     {
         var path = GetFinalPath(name);
+        if (ParentProblem(name) is not null)
+        {
+            // 使えないフォルダ (リンク・別の取得元の保存先・綴りの違うフォルダ) の中のファイルは、採用しない
+            // (無いものとして確定へ進み、そこで要確認になる。codex2 s2 A2)。
+            return ExistingVerification.Missing;
+        }
+
         try
         {
             if ((File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
@@ -1825,7 +1847,8 @@ public sealed partial class LocalFileStore : IDisposable
         // 保存先の中のフォルダが、取得した後でリンク (ジャンクションなど) や別の保存先に変わっていたら、入れ替えない (保存先の外を書き換えないため)。
         if (ParentProblem(name) is { } parentProblem)
         {
-            return HoldWithoutCandidate(tempPath, name, parentProblem + "ので", "保存先のフォルダを確かめてから、[取り直す] を押してください。");
+            // 検証済みの新しい版は消さずに残す (次の取り直しまでにサーバー側が変わっても、この版を回収できるように。codex2 s2 A5)。
+            return HoldWithoutCandidate(tempPath, name, parentProblem + "ので", "保存先のフォルダを確かめてから、[取り直す] を押してください。", keepVerified: true);
         }
 
         var final = GetFinalPath(name);

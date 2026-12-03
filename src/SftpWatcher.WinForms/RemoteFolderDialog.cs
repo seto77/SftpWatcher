@@ -94,7 +94,7 @@ internal sealed class RemoteFolderDialog : Form
         ClientSize = new Size(680, 540);
         MinimumSize = new Size(560, 420);
 
-        _guide.Text = "画像が入っているフォルダを開いて (フォルダをダブルクリック)、下のボタンを押してください。\r\nフォルダを 1 回クリックして選んでから、下のボタンを押しても選べます。";
+        _guide.Text = "実験のフォルダ (Run のフォルダができる場所) を開いて、下のボタンを押してください。\r\nフォルダはダブルクリックで開きます。一覧でフォルダを 1 回クリックしてから押すと、そのフォルダを選びます。";
         _guide.Location = new Point(12, 8);
         _guide.Size = new Size(656, 34);
         _guide.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
@@ -173,7 +173,7 @@ internal sealed class RemoteFolderDialog : Form
             }
             else if (_list.SelectedItems[0].Tag is RowKind.File)
             {
-                SetStatus($"{_current}\r\nファイルは選べません。監視するのはフォルダです。このフォルダでよければ、下のボタンを押してください。", error: false);
+                SetStatus($"{_current}\r\nファイルは選べません。選ぶのはフォルダです (通常は、Run のフォルダができる実験のフォルダ)。", error: false);
             }
         };
         _list.SelectedIndexChanged += (_, _) => UpdateButtons();
@@ -208,7 +208,7 @@ internal sealed class RemoteFolderDialog : Form
         _toolTip.SetToolTip(_path, "フォルダの場所を直接入力して Enter キー (または「移動」) で、そのフォルダを表示します。/ で始まる場所を入力します。");
         _toolTip.SetToolTip(_go, "左に入力した場所のフォルダを表示します。");
         _toolTip.SetToolTip(_list, $"フォルダをダブルクリックすると、中へ入ります。\r\nファイルは、新しい順に {FileRowLimit} 個までを見せています (取得の対象かどうかは「種類」の列で分かります)。");
-        _toolTip.SetToolTip(_ok, "このフォルダを、監視する (画像を取得する) フォルダとして設定画面に入れます。\r\n一覧でフォルダを選んでいればそのフォルダ、選んでいなければ表示中のフォルダが対象です。");
+        _toolTip.SetToolTip(_ok, "このフォルダを、監視する (画像を取得する) フォルダとして設定画面に入れます。中のフォルダの画像も、フォルダ構造のまま取得します。\r\n一覧でフォルダを選んでいればそのフォルダ、選んでいなければ表示中のフォルダが対象です。");
         _toolTip.SetToolTip(_cancel, "フォルダを選ばずに閉じます。");
 
         Controls.AddRange([_guide, _up, _crumbs, _path, _go, _list, _status, _notice, _ok, _cancel]);
@@ -407,7 +407,7 @@ internal sealed class RemoteFolderDialog : Form
         var newest = new PriorityQueue<(RemoteEntry Entry, bool Target), (DateTime Modified, string Name)>(
             Comparer<(DateTime Modified, string Name)>.Create((a, b) =>
                 a.Modified != b.Modified ? a.Modified.CompareTo(b.Modified) : string.CompareOrdinal(b.Name, a.Name)));
-        int files = 0, matching = 0, matchingLinks = 0, unknown = 0;
+        int files = 0, matching = 0, matchingLinks = 0, unknown = 0, subfolders = 0;
         string? failure = null;
         var canceled = false;
         var superseded = false;
@@ -437,7 +437,11 @@ internal sealed class RemoteFolderDialog : Form
                         break;
                     case RemoteEntryKind.Unknown: // フォルダかもしれないので、候補として見せる
                     case RemoteEntryKind.Directory:
-                    case RemoteEntryKind.Symlink: // リンクの先がフォルダかもしれないので、候補として見せる
+                        // 監視は、この中の画像も取得する (Run のフォルダなど)。
+                        subfolders++;
+                        folders.Add(entry);
+                        break;
+                    case RemoteEntryKind.Symlink: // リンクの先がフォルダかもしれないので、候補として見せる (監視は、リンクの中へは入らない)
                         folders.Add(entry);
                         break;
                     case RemoteEntryKind.File:
@@ -527,7 +531,7 @@ internal sealed class RemoteFolderDialog : Form
         _current = path;
         _revertedFrom = null;
         _currentTargets = matching + (_followSymlinks ? matchingLinks : 0) + unknown;
-        _currentFolders = folders.Count;
+        _currentFolders = subfolders;
         SetPath(path);
 
         // 新しい順に並べ直す (優先度付きの列は、古いものから出てくる)。
@@ -599,9 +603,9 @@ internal sealed class RemoteFolderDialog : Form
         var linkNote = (matchingLinks > 0 ? $" + シンボリックリンク {matchingLinks:N0} 個{(_followSymlinks ? string.Empty : " (設定で、リンクは取得しないことにしているので、対象外)")}" : string.Empty)
             + (unknown > 0 ? $" + 種類を確認できないもの {unknown:N0} 個 (監視では、1 件ずつ確かめてから取得します)" : string.Empty);
         SetStatus(
-            $"{path}\r\nサブフォルダ {folders.Count:N0} 個 / ファイル {files:N0} 個 (うち、取得の対象 [{_filter.Pattern}] は {matching:N0} 個{linkNote})",
+            $"{path}\r\nサブフォルダ {folders.Count:N0} 個{(subfolders > 0 ? " (中の画像も取得します)" : string.Empty)} / ファイル {files:N0} 個 (うち、取得の対象 [{_filter.Pattern}] は {matching:N0} 個{linkNote})",
             error: false);
-        _notice.Text = _currentTargets == 0 ? EmptyFolderNotice(path) : string.Empty;
+        _notice.Text = IsEmptyForWatching ? EmptyFolderNotice(path) : string.Empty;
         return true;
 
         void Keep(RemoteEntry entry, bool target)
@@ -614,11 +618,15 @@ internal sealed class RemoteFolderDialog : Form
         }
     }
 
+    /// <summary>
+    /// 表示中のフォルダに、取得するものがまだ何も無いか (取得の対象のファイルも、中のフォルダも無い)。
+    /// 中にフォルダがあれば知らせない (実験のフォルダの中は Run のフォルダだけで、画像はその中にある。サブフォルダの中も取得する)。
+    /// </summary>
+    private bool IsEmptyForWatching => _currentTargets == 0 && _currentFolders == 0;
+
     private string EmptyFolderNotice(string path) =>
-        $"『{LastName(path)}』には、取得の対象 [{_filter.Pattern}] のファイルが、まだ 1 つもありません。\r\n"
-        + (_currentFolders > 0
-            ? "画像は、この中のフォルダにあるかもしれません (フォルダをダブルクリックして開きます)。これから Run が始まるフォルダなら、このまま選べます。"
-            : "これから Run が始まるフォルダなら、このまま選べます。画像が入っているはずなら、フォルダが違うかもしれません。");
+        $"『{LastName(path)}』には、取得の対象 [{_filter.Pattern}] のファイルも、中のフォルダも、まだありません。\r\n"
+        + "実験の前で、これから Run のフォルダができるなら、このまま選べます。";
 
     /// <summary>
     /// ボタンを押したときの処理。一覧でフォルダを選んでいればそのフォルダ、選んでいなければ表示中のフォルダを選ぶ。
@@ -667,8 +675,8 @@ internal sealed class RemoteFolderDialog : Form
             }
         }
 
-        // Run が始まる前のフォルダを先に指定しておく使い方があるので、空でも禁止はしない。ただし、選ぶ前にはっきり知らせる。
-        if (_currentTargets == 0 && !confirmEmpty(EmptyFolderNotice(_current)))
+        // 実験が始まる前のフォルダを先に指定しておく使い方があるので、空でも禁止はしない。ただし、選ぶ前にはっきり知らせる。
+        if (IsEmptyForWatching && !confirmEmpty(EmptyFolderNotice(_current)))
         {
             return false;
         }
@@ -688,7 +696,7 @@ internal sealed class RemoteFolderDialog : Form
             Caption = "サーバー側のフォルダを選ぶ",
             Heading = notice.Contains("開けませんでした", StringComparison.Ordinal)
                 ? "移ろうとしたフォルダは開けませんでした"
-                : "このフォルダには、取得の対象のファイルがまだありません",
+                : "このフォルダには、取得するものがまだありません",
             Text = $"{_current}\r\n\r\n{notice}",
             Icon = TaskDialogIcon.Warning,
             Buttons = { choose, back },

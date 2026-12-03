@@ -103,7 +103,7 @@ public sealed class CorrectionsTests : IDisposable
         };
         var text = StatusPresenter.Handover(status, context, now);
 
-        Assert.Contains("Run: 123456", text);
+        Assert.DoesNotContain("Run:", text); // 取得元のフォルダの名前に「Run」と札を付けない (標準の取得元は実験のフォルダ)。
         Assert.Contains("取得元: tanaka@xhpcfep:22  /xustrg0/2026A8001/123456", text);
         Assert.Contains(@"実際の保存先: D:\Data\123456", text);
         Assert.Contains("状態: 停止処理中", text);

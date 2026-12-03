@@ -383,6 +383,11 @@ internal sealed partial class RemoteMonitor
     private readonly Dictionary<string, long> _notFolders = new(StringComparer.Ordinal);
     private static readonly TimeSpan NotFolderRetry = TimeSpan.FromMinutes(10);
 
+    // フォルダかを確かめられなかった (LSTAT が権限などで失敗した) 項目と、確かめ直す時刻。確かめ直すまでの間も、
+    // その下の取得待ちは消えたとはみなさない (codex2 s3 A2)。ファイルと分かったもの (_notFolders) とは分けて覚える。
+    private readonly Dictionary<string, long> _unsureFolders = new(StringComparer.Ordinal);
+    private static readonly TimeSpan UnsureRetry = TimeSpan.FromMinutes(1);
+
     // 一覧で種別の分からなかった項目のうち、フォルダと分かったもの (LSTAT の答え、またはフォルダとして読めた)。
     // 次からはフォルダとして中へ入り、読めないときは「読めないフォルダ」として扱う (中の取得待ちを、消えたとはみなさない)。
     // 名前が対象の決まりに合う項目 (たとえば「*」のときの Run のフォルダ) も、LSTAT でフォルダと分かれば、ここに入る (codex2 s1 A2・A3)。
@@ -395,7 +400,7 @@ internal sealed partial class RemoteMonitor
     /// この項目の中へ入るか。null: 入らない。false: フォルダとして入る。true: 種別が分からないが、フォルダか確かめる。
     /// リンクはたどらない (フォルダを指すリンクの中へは入らない。輪になったリンクで走査が終わらなくならないように)。
     /// </summary>
-    private bool? FolderCandidate(in RemoteEntry entry, string relative)
+    private bool? FolderCandidate(in RemoteEntry entry, string relative, TreeWalk walk)
     {
         if (!RemoteFolders.IsFolderName(entry.Name))
         {
@@ -423,6 +428,13 @@ internal sealed partial class RemoteMonitor
             return null;
         }
 
+        if (_unsureFolders.TryGetValue(relative, out var unsureUntil) && _time.GetTimestamp() < unsureUntil)
+        {
+            // 少し前に、フォルダか確かめられなかった。確かめ直すまで入らないが、その下の取得待ちは消えたとはみなさない。
+            walk.Unsure.Add(relative);
+            return null;
+        }
+
         return true;
     }
 
@@ -434,7 +446,9 @@ internal sealed partial class RemoteMonitor
     {
         try
         {
-            return await session.GetAttributesAsync(PathOf(folder), cancellationToken).ConfigureAwait(false) is { } answer ? answer.Kind : null;
+            var answer = await session.GetAttributesAsync(PathOf(folder), cancellationToken).ConfigureAwait(false);
+            _unsureFolders.Remove(folder);
+            return answer?.Kind;
         }
         catch (RemoteNotFoundException)
         {
@@ -442,8 +456,10 @@ internal sealed partial class RemoteMonitor
         }
         catch (Exception ex) when (ex is RemoteAccessDeniedException or RemoteOperationException)
         {
-            // フォルダかもしれない。その下の名前は消えたとはみなさず、次の走査で確かめ直す。
+            // フォルダかもしれない。その下の名前は消えたとはみなさない。確かめ直すのは少し後にする
+            // (同じ項目が毎回確かめる数の上限を使い切り、後ろの新しい Run のフォルダへ届かなくならないように。codex2 s2 A4)。
             walk.Unsure.Add(folder);
+            _unsureFolders[folder] = _time.GetTimestamp() + (long)(UnsureRetry.TotalSeconds * _time.TimestampFrequency);
             _log.Debug($"種別の分からない項目 {PathOf(folder)} を、フォルダか確かめられませんでした: {DiagnosticText.OneLine(ex.Message)}");
             return null;
         }
@@ -468,7 +484,7 @@ internal sealed partial class RemoteMonitor
                 continue;
             }
 
-            if (FolderCandidate(entry, entry.Name) is { } probe)
+            if (FolderCandidate(entry, entry.Name, walk) is { } probe)
             {
                 found.Add((entry.Name, probe));
             }
@@ -492,9 +508,10 @@ internal sealed partial class RemoteMonitor
             if (item.Probe)
             {
                 // 種別の分からない項目。開いてみる前に、LSTAT でフォルダかを確かめる (開くとリンクの先へ入ってしまうため)。
-                // 確かめる数には上限を置く (残りは次の走査で。まだ入ったことの無い項目なので、中の取得待ちは無い)。
+                // 確かめる数には上限を置く (残りは次の走査で)。念のため、その下の取得待ちは消えたとはみなさない (codex2 s2 A4)。
                 if (walk.Probes >= MaxFolderProbes)
                 {
+                    walk.Unsure.Add(item.Folder);
                     continue;
                 }
 
@@ -552,7 +569,7 @@ internal sealed partial class RemoteMonitor
                     }
 
                     var relative = item.Folder + "/" + entry.Name;
-                    if (FolderCandidate(entry, relative) is { } probe)
+                    if (FolderCandidate(entry, relative, walk) is { } probe)
                     {
                         found.Add((relative, probe));
                     }
@@ -570,10 +587,10 @@ internal sealed partial class RemoteMonitor
                 walk.Folders++;
                 walk.Note(session.LastListing, listed);
                 _notFolders.Remove(item.Folder);
-                if (item.Probe)
-                {
-                    _knownFolders.Add(item.Folder);
-                }
+                _unsureFolders.Remove(item.Folder);
+
+                // 読めたフォルダは覚える。次の一覧で種別が省かれても、フォルダとして入り、読めなければ中の取得待ちを残す (codex2 s2 A4)。
+                _knownFolders.Add(item.Folder);
 
                 if (_unreadableFolders.Remove(item.Folder))
                 {
@@ -649,7 +666,7 @@ internal sealed partial class RemoteMonitor
         _folderLimitLogged = true;
         if (walk.NotEntered.Count > 0)
         {
-            _log.Warn($"サブフォルダが多すぎるため ({RemoteFolders.MaxFolders:N0} 個まで)、{walk.NotEntered.Count:N0} 個のフォルダの中を見ていません (例: {PathOf(walk.NotEntered[0])})。取得元に、もっと下のフォルダを指定してください。");
+            _log.Warn($"サブフォルダが多すぎるため ({RemoteFolders.MaxFolders:N0} 個まで)、{walk.NotEntered.Count:N0} 個のフォルダの中を見ていません (例: {PathOf(walk.NotEntered[0])})。取得元が広すぎないか、確かめてください (通常は、実験のフォルダを指定します)。");
         }
 
         if (walk.TooDeep is { } deep)

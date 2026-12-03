@@ -19,7 +19,8 @@ public sealed record DestinationSource(string User, string Host, int Port, strin
 /// <param name="Count">見つけた画像の枚数。</param>
 /// <param name="Examples">名前の例 (名前の順で最初と最後)。</param>
 /// <param name="Problem">保存先の中を調べられなかった理由。調べられたら null (このとき <paramref name="Count"/> は本当の枚数)。</param>
-public sealed record UnownedImages(int Count, IReadOnlyList<string> Examples, string? Problem = null)
+/// <param name="UnreadableFolder">保存先そのものは読めたが、中のフォルダを読めなかったときの、その 1 つ (保存先の中のパス)。</param>
+public sealed record UnownedImages(int Count, IReadOnlyList<string> Examples, string? Problem = null, string? UnreadableFolder = null)
 {
     /// <summary>調べて、該当が無かった (記録がある・フォルダが無い・対象の画像が無い)。</summary>
     public static UnownedImages None { get; } = new(0, []);
@@ -421,7 +422,14 @@ public sealed partial class LocalFileStore
 
             var filter = new FileNameFilter(pattern);
             // サブフォルダの中の画像も数える (取得元のフォルダ構造ごと写すので)。名前は保存先からの相対パス。
-            var names = EnumerateLocalFiles(root, out _).Select(file => file.Name).Where(filter.IsMatch).Order(StringComparer.Ordinal).ToList();
+            var names = EnumerateLocalFiles(root, out var skipped).Select(file => file.Name).Where(filter.IsMatch).Order(StringComparer.Ordinal).ToList();
+            if (names.Count == 0 && skipped.Count > 0)
+            {
+                // 読めない下のフォルダがあり、画像が無いとは言い切れない。0 枚とせず、調べられないとして知らせる (codex2 s1 B3)。
+                var folder = Path.Combine(root, skipped[0].Replace('/', Path.DirectorySeparatorChar));
+                return new UnownedImages(0, [], $"保存先の中のフォルダ {skipped.Count:N0} 個を読めません (例: {folder})。", folder);
+            }
+
             IReadOnlyList<string> examples = names.Count switch
             {
                 0 => [],

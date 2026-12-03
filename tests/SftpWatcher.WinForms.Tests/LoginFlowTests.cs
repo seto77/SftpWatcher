@@ -406,7 +406,7 @@ public sealed class LoginFlowTests : IDisposable
         Assert.DoesNotContain("リモートディレクトリ", failedText);
 
         // 「読む権限がありません」を「まだありません」と取り違えない。まだ無いときは、その見出し。
-        var missing = failed with { Steps = [.. failed.Steps.Take(2), new("リモートディレクトリ", false, "/data/run1 がありません。Proposal と Run の番号を確認してください (Run の開始前なら、監視を始めれば現れるまで待ちます)。")] };
+        var missing = failed with { Steps = [.. failed.Steps.Take(2), new("リモートディレクトリ", false, "/data/run1 がありません。場所を確かめてください (まだ作られていないだけなら、監視を始めれば現れるまで待ちます)。")] };
         Assert.Equal("つながりました。サーバー側のフォルダは、まだありません", ConnectionUi.DescribeTest(options, new ConnectionUi.TestOutcome(missing, 0, false, [])).Heading);
     }
 

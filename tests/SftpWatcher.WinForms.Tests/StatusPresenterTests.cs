@@ -603,7 +603,7 @@ public sealed class StatusPresenterTests
             RefetchHeldForUser = 3,
         };
         var confirm = StatusPresenter.BuildStopConfirmation(status, Context(), exit: false);
-        Assert.Equal("Run 123456 の監視を止めますか?", confirm.Heading);
+        Assert.Equal("123456 の監視を止めますか?", confirm.Heading);
         var lines = confirm.Text.Split("\r\n");
         Assert.Equal(3, lines.Length);
         Assert.Equal("止めると、新しい画像を取得しなくなります。", lines[0]);
@@ -616,7 +616,7 @@ public sealed class StatusPresenterTests
         Assert.Equal("転送中の 2 枚を保存して停止", confirm.StopButton);
 
         // 細かい説明は、下に小さく。
-        Assert.StartsWith("待つのは、いま転送している画像だけです (この Run の画像を、全部取り切ってから止まるのではありません)。", confirm.Footnote);
+        Assert.StartsWith("待つのは、いま転送している画像だけです (サーバーにある画像を、全部取り切ってから止まるのではありません)。", confirm.Footnote);
         Assert.Contains("未取得の内訳: 書き込みの完了待ち 3・転送待ち 40・再試行待ち 1。", confirm.Footnote);
         Assert.Contains("差し替え待ちの画像は、保存先にあるのが古い版のままです。", confirm.Footnote);
         Assert.Contains("確かめ直し (10 秒後・60 秒後) も、止めた時点で打ち切ります。", confirm.Footnote);
@@ -646,7 +646,7 @@ public sealed class StatusPresenterTests
 
         // 終了 (×) の確認: 最小化で続けられることを添える。
         var exit = StatusPresenter.BuildStopConfirmation(Healthy() with { Counts = Healthy().Counts with { Downloading = 1 } }, Context(), exit: true);
-        Assert.Equal("Run 123456 の監視中です。終了しますか?", exit.Heading);
+        Assert.Equal("123456 の監視中です。終了しますか?", exit.Heading);
         Assert.StartsWith("終了すると、新しい画像を取得しなくなります。", exit.Text);
         Assert.Contains("小窓を片付けたいだけなら、終了せずに [最小化] してください", exit.Text);
         Assert.Equal("転送中の 1 枚を保存して終了", exit.StopButton);

@@ -311,7 +311,7 @@ public static class StatusHelp
     public static readonly StatusHelpEntry NothingYet = new(
         "待機　対象のファイルがまだありません",
         "対象のファイルが、まだ 1 件もありません。",
-        "Run が始まる前なら、このまま待てます。始まっているのに出ないときは、[設定] の「取得元と保存先」で、フォルダとファイル名の条件を確かめてください。");
+        "実験の前なら、このまま待てます。画像ができているのに出ないときは、[設定] の「取得元と保存先」で、フォルダとファイル名の条件を確かめてください。");
 
     /// <summary>
     /// 対象の名前のファイルはあるが、どれも「指定した日時以降のファイルだけ取得する」の日時より前のとき (見出しは <see cref="NothingYet"/> のまま、
@@ -1665,7 +1665,6 @@ public static class StatusPresenter
             _ => "監視中",
         };
         text.AppendLine($"―― WinSCP に戻すための情報 ({nowUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss} 時点) ――");
-        text.AppendLine($"Run: {(context.RemoteDirectory.Length == 0 ? "(未設定)" : StatusText.RunName(context.RemoteDirectory))}");
         text.AppendLine($"取得元: {context.Identity}  {(context.RemoteDirectory.Length == 0 ? "(未設定)" : context.RemoteDirectory)}");
         text.AppendLine($"実際の保存先: {(local.Length == 0 ? "(未設定)" : local)}");
         text.AppendLine($"状態: {state}");
@@ -1744,7 +1743,7 @@ public static class StatusPresenter
     /// <param name="exit">アプリの終了 (×) の確認か。</param>
     public static StopConfirmation BuildStopConfirmation(WatcherStatus? status, StatusContext context, bool exit)
     {
-        var run = context.RemoteDirectory.Trim().Length == 0 ? string.Empty : $"Run {StatusText.EllipsizeMiddle(StatusText.RunName(context.RemoteDirectory), 24)} の";
+        var run = context.RemoteDirectory.Trim().Length == 0 ? string.Empty : $"{StatusText.EllipsizeMiddle(StatusText.RunName(context.RemoteDirectory), 24)} の";
         var heading = exit ? $"{run}監視中です。終了しますか?" : $"{run}監視を止めますか?";
         var c = status?.Counts ?? default;
         var waiting = Math.Max(0, c.Pending - c.Downloading);
@@ -1793,7 +1792,7 @@ public static class StatusPresenter
         }
 
         var footnote = new StringBuilder();
-        footnote.Append("待つのは、いま転送している画像だけです (この Run の画像を、全部取り切ってから止まるのではありません)。");
+        footnote.Append("待つのは、いま転送している画像だけです (サーバーにある画像を、全部取り切ってから止まるのではありません)。");
         if (waiting > 0)
         {
             footnote.Append($"\r\n未取得の内訳: 書き込みの完了待ち {c.Stabilizing:N0}・転送待ち {c.Queued:N0}・再試行待ち {c.RetryWait:N0}。");

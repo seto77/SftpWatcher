@@ -5,7 +5,7 @@ namespace SftpWatcher.Core.Tests;
 
 /// <summary>
 /// 取得元の下を、サブフォルダも含めて監視し、フォルダ構造ごと保存先へ写す (2026-12-03)。
-/// 実験では 取得元/〈Run 番号〉/*.img と増えていく。取得元には Run 番号の 1 つ上のフォルダを指定する。
+/// 実験では 取得元/〈Run 番号〉/*.img と増えていく。取得元には実験のフォルダ (Run のフォルダができる場所) を指定するのが標準の使い方。
 /// </summary>
 public sealed class SubfolderTests : IDisposable
 {
@@ -30,7 +30,7 @@ public sealed class SubfolderTests : IDisposable
         }
     }
 
-    private WatcherController Start(string pattern = "*.img", int stabilityMs = 150)
+    private WatcherController Start(string pattern = "*.img", int stabilityMs = 150, DateTime? since = null)
     {
         var options = new WatchOptions
         {
@@ -41,6 +41,7 @@ public sealed class SubfolderTests : IDisposable
             ScanInterval = TimeSpan.FromMilliseconds(100),
             StabilityInterval = TimeSpan.FromMilliseconds(stabilityMs),
             MinimumFreeSpace = 0,
+            ModifiedSinceUtc = since,
         };
         var controller = new WatcherController(options, _remote, _log);
         controller.Start();
@@ -79,6 +80,21 @@ public sealed class SubfolderTests : IDisposable
         AssertFetched("123457/data_000002.img", 180);
         Assert.Equal(WatcherState.Watching, controller.GetStatus().State);
         Assert.True(_log.Contains("サブフォルダ"), "最初の走査の行に、サブフォルダの数が出る");
+    }
+
+    [Fact]
+    public async Task 指定した日時より前の画像は_サブフォルダの中でも取らない()
+    {
+        // 親フォルダに切り替えたとき、前の Run を取り直したくなければ「指定した日時以降のファイルだけ取得する」を使う。
+        var since = DateTime.UtcNow.AddHours(-1);
+        _remote.Put("123456/data_000001.img", FakeRemote.ContentFor("123456/data_000001.img", 100), since.AddDays(-1));
+        _remote.Put("123457/data_000001.img", FakeRemote.ContentFor("123457/data_000001.img", 100), since.AddMinutes(10));
+        await using var controller = Start(since: since);
+        await Until(() => controller.GetStatus().Counts.Completed == 1, "指定の日時以降の 1 件");
+        await Task.Delay(400);
+        Assert.Equal(1, controller.GetStatus().Counts.Completed);
+        AssertFetched("123457/data_000001.img", 100);
+        Assert.False(File.Exists(Local("123456/data_000001.img")));
     }
 
     [Fact]
@@ -277,6 +293,128 @@ public sealed class SubfolderTests : IDisposable
         Assert.Equal(RefetchPlacement.Withdrawn, result.Placement);
         Assert.Contains("リンク", result.Note);
         Assert.Equal(old, File.ReadAllBytes(Path.Combine(moved, "a.img")));
+
+        // 確かめた新しい版は消さずに残し、場所を知らせる (サーバー側がまた変わっても失わない。codex2 s2 A5)。
+        var marker = "新しい版: ";
+        var at = result.Note!.IndexOf(marker, StringComparison.Ordinal);
+        Assert.True(at >= 0, "新しい版の場所が知らせに出る: " + result.Note);
+        var kept = result.Note[(at + marker.Length)..].Split("  ")[0];
+        Assert.Equal(fresh, File.ReadAllBytes(kept));
+    }
+
+    [Fact]
+    public void 保存先の中のフォルダがリンクに変わっていたら_手元の版と同じとはみなさない()
+    {
+        // 取り直しで、サーバーの内容が取得したときに戻っていても、リンクの先のファイルを手元の版とはみなさない
+        // (取り直しの確定へ進み、そこで手を引いて、確かめた版を残す。codex2 s3 A4)。
+        var old = FakeRemote.ContentFor("old", 100);
+        var time = new DateTime(2026, 12, 3, 0, 0, 0, DateTimeKind.Utc);
+        using var elsewhere = new TempDirectory();
+        using var store = new LocalFileStore(_dir.Path, "id");
+        store.Initialize();
+        store.Commit(WriteTemp(store, old), "123456/a.img", old.Length, time, Sha(old));
+        Assert.True(store.HasDownloadedContent("123456/a.img", Sha(old)));
+        var moved = Path.Combine(elsewhere.Path, "123456");
+        Directory.Move(Local("123456"), moved);
+        if (!MakeJunction(Local("123456"), moved))
+        {
+            return;
+        }
+
+        Assert.False(store.HasDownloadedContent("123456/a.img", Sha(old)));
+    }
+
+    [Fact]
+    public async Task 別の取得元の保存先にある同じ内容の画像を_取得済みとして採用しない()
+    {
+        // 0.1.0 の保存先 (作業用フォルダが残る) に、サーバーと同じ内容の画像がある。それを今の保存先の取得済みとはみなさない
+        // (その保存先が動かされると、今の実験の写しが無くなる。codex2 s2 A2)。
+        Directory.CreateDirectory(Local("123456/" + LocalFileStore.StateDirectoryName));
+        var content = FakeRemote.ContentFor("123456/data_000001.img", 100);
+        File.WriteAllBytes(Local("123456/data_000001.img"), content);
+        _remote.Put("123456/data_000001.img", content);
+        _remote.Put("123457/data_000001.img", 100);
+        await using var controller = Start();
+        await Until(() => controller.GetStatus().Counts.Completed == 1 && controller.GetStatus().Counts.NeedsAttention == 1, "1 件は取得、1 件は要確認");
+        AssertFetched("123457/data_000001.img", 100);
+        Assert.Equal(content, File.ReadAllBytes(Local("123456/data_000001.img")));
+        Assert.True(_log.Contains("別の取得元の保存先"));
+    }
+
+    [Fact]
+    public void 別の取得元の保存先の画像は_保存先の画像として数えない()
+    {
+        Directory.CreateDirectory(Local("123456/" + LocalFileStore.StateDirectoryName));
+        File.WriteAllBytes(Local("123456/a.img"), [1]);
+        File.WriteAllBytes(Local("b.img"), [1]);
+        Assert.Equal(["b.img"], LocalFileStore.EnumerateLocalFiles(_dir.Path, out _).Select(f => f.Name));
+    }
+
+    [Fact]
+    public async Task 種別を省くサーバーで_フォルダか確かめられない項目が多くても_後ろの新しいRunへ届く()
+    {
+        // 名前順で前にある 300 個の項目が、毎回 LSTAT に失敗する。確かめる数の上限 (256) を同じ項目が使い切り続けると、
+        // 後ろの Run のフォルダへいつまでも届かない。確かめられなかった項目は少し後に回す (codex2 s2 A4)。
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        for (var i = 0; i < 300; i++)
+        {
+            var name = $"0000_{i:D3}";
+            _remote.Put(name, FakeRemote.ContentFor(name, 10), null, RemoteEntryKind.Unknown);
+            _remote.SetAttributesUnreadable(name, true);
+        }
+
+        _remote.Put("123456/data_000001.img", 100);
+        await using var controller = Start();
+        await Until(() => controller.GetStatus().Counts.Completed == 1, "後ろの Run のフォルダの画像");
+        AssertFetched("123456/data_000001.img", 100);
+    }
+
+    [Fact]
+    public async Task 一覧の種別が途中から省かれても_読めたフォルダの取得待ちを失わない()
+    {
+        // 最初は種別つきの一覧で Run のフォルダを読んだ。その後、一覧が種別を省き、確かめる数の上限より前に項目が並んでも、
+        // 読めたフォルダには入り続ける (中の取得待ちを、消えたとはみなさない。codex2 s2 A4)。
+        _remote.Put("123456/data_000001.img", 100);
+        await using var controller = Start(stabilityMs: 3000);
+        await Until(() => controller.GetStatus().Counts.Tracked >= 1, "見つける");
+        await Task.Delay(300);
+        for (var i = 0; i < 300; i++)
+        {
+            var name = $"0000_{i:D3}";
+            _remote.Put(name, FakeRemote.ContentFor(name, 10), null, RemoteEntryKind.Unknown);
+        }
+
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        await Task.Delay(600);
+        Assert.Equal(1, controller.GetStatus().Counts.Tracked);
+        Assert.False(_log.Contains("追跡をやめました"), "読めたフォルダの名前を、消えたものとして外さない");
+        await Until(() => controller.GetStatus().Counts.Completed == 1, "取得");
+        AssertFetched("123456/data_000001.img", 100);
+    }
+
+    [Fact]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public void 保存先の中の読めないフォルダがあれば_画像が無いとは言わない()
+    {
+        // 画像のあるフォルダだけ読めないとき、「0 枚」として初めての保存先の確認を通さない (codex2 s1 B3)。
+        var locked = Directory.CreateDirectory(Local("123456"));
+        File.WriteAllBytes(Local("123456/a.img"), [1]);
+        var me = System.Security.Principal.WindowsIdentity.GetCurrent().User!;
+        var deny = new System.Security.AccessControl.FileSystemAccessRule(me, System.Security.AccessControl.FileSystemRights.ListDirectory, System.Security.AccessControl.AccessControlType.Deny);
+        var security = locked.GetAccessControl();
+        security.AddAccessRule(deny);
+        locked.SetAccessControl(security);
+        try
+        {
+            var found = LocalFileStore.FindUnownedImages(_dir.Path, "*.img");
+            Assert.NotNull(found.Problem);
+            Assert.Equal(Local("123456"), found.UnreadableFolder);
+        }
+        finally
+        {
+            security.RemoveAccessRule(deny);
+            locked.SetAccessControl(security);
+        }
     }
 
     [Fact]

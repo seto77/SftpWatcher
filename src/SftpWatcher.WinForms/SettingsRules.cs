@@ -218,7 +218,7 @@ public static class SettingsRules
         var problems = new List<SettingsProblem>();
         if (s.RemotePath.Trim().Length == 0)
         {
-            problems.Add(new(SettingsField.RemotePath, "サーバー側のフォルダ (画像が増えていくフォルダ) を指定してください。"));
+            problems.Add(new(SettingsField.RemotePath, "サーバー側のフォルダ (実験のフォルダ) を指定してください。"));
         }
 
         if (s.LocalDirectory.Trim().Length == 0)

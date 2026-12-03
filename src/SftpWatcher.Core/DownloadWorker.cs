@@ -410,7 +410,7 @@ internal sealed class DownloadWorker
                     if (existing == ExistingVerification.Mismatch)
                     {
                         LocalFileStore.DeleteTemp(tempPath);
-                        const string problem = "保存先にある同じ名前のファイルは、このアプリが取得した記録が無く、全量を取得して見比べたところ、サーバー側と内容が一致しません (または、通常のファイルとして照合できません)。上書きしません。別の Run の画像でないか、確かめてください。";
+                        const string problem = "保存先にある同じ名前のファイルは、このアプリが取得した記録が無く、全量を取得して見比べたところ、サーバー側と内容が一致しません (または、通常のファイルとして照合できません)。上書きしません。別の取得元の画像でないか、確かめてください。";
                         _tracker.MarkNeedsAttention(file, problem);
                         _metrics.ErrorOccurred();
                         _log.Warn($"要確認: {file.Name} — {problem}");

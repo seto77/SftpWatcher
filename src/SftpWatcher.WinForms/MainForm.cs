@@ -202,7 +202,7 @@ public partial class MainForm : Form
         toolTip.SetToolTip(btnOpenFolder, "上に表示している保存先のフォルダを、エクスプローラーで開きます。\r\nフォルダがまだ無いときは、そのことを知らせます (黙って、上のフォルダを開くことはしません)。");
         toolTip.SetToolTip(btnDetails, "詳しい数字 (取得元と保存先の全文、時刻、待機の内訳、転送速度、知らせの全部) とログを、下に開きます。\r\n閉じていても、ログは記録され続けます。");
         toolTip.SetToolTip(btnSettings, "接続先、取得元と保存先のフォルダ、監視と転送の条件、表示を設定します。\r\n監視中も開いて内容を見られます (変えられるのは「表示」だけ)。");
-        toolTip.SetToolTip(btnCompact, "状態・Run・時刻・件数だけの小さな表示にします。測定ソフトの横に置いておくときに使います。");
+        toolTip.SetToolTip(btnCompact, "状態・取得元のフォルダ・時刻・件数だけの小さな表示にします。測定ソフトの横に置いておくときに使います。");
         toolTip.SetToolTip(btnExpand, "取得元と保存先、操作のボタンがある通常の表示に戻します。");
         toolTip.SetToolTip(lnkAttention, "自動では取得できなかったファイルと、取得した後でサーバー側が変わったファイルの数です。押すと一覧と理由を表示します。");
         toolTip.SetToolTip(lnkCAttention, "自動では取得できなかったファイルと、取得した後でサーバー側が変わったファイルの数です。押すと一覧と理由を表示します。");
@@ -217,7 +217,7 @@ public partial class MainForm : Form
         toolTip.SetToolTip(btnOpenReplaced, OpenReplacedTip);
         toolTip.SetToolTip(lblReplaced, "取り直しで置き換えた画像の、古い方の数と合計の大きさです (監視を始めたときに数え、その後は退避するたびに足しています)。");
         toolTip.SetToolTip(btnCorrections, "取得した後でサーバー側が更新されたので、新しい版に入れ替えた画像の一覧を開きます (いつ・どの画像が・古い版の場所)。\r\nこの一覧にある画像を使った解析は、やり直しが要るかもしれません。");
-        toolTip.SetToolTip(btnCopyHandover, "このアプリをやめて、WinSCP などで手で取得するときに要る情報 (Run、取得元と保存先の場所、最後に確かめた時刻、まだ取得していない数、\r\n訂正の一覧の場所など) を、クリップボードへ写します。パスワードやコードは入りません。");
+        toolTip.SetToolTip(btnCopyHandover, "このアプリをやめて、WinSCP などで手で取得するときに要る情報 (取得元と保存先の場所、最後に確かめた時刻、まだ取得していない数、\r\n訂正の一覧の場所など) を、クリップボードへ写します。パスワードやコードは入りません。");
         toolTip.SetToolTip(txtDetails, "いまの状況の詳しい内容です。選択してコピーできます。");
         toolTip.SetToolTip(txtLog, "動作の記録です。同じ内容が、ログのファイルにも保存されています。");
         toolTip.SetToolTip(btnBundleLogs, "困ったときに押してください。ログ・設定 (パスワードなどは除きます)・記録を 1 つの zip にまとめて、デスクトップに置きます。\r\n"
@@ -559,7 +559,7 @@ public partial class MainForm : Form
 
     private ExistingImagesChoice AskExistingImagesDialog(ExistingImagesQuestion question)
     {
-        var same = new TaskDialogButton("同じ Run の画像なので続ける");
+        var same = new TaskDialogButton("同じ取得元の画像なので続ける");
         var cancel = new TaskDialogButton("やめる");
         TaskDialogButton? fresh = question.NewDirectory is null ? null : new TaskDialogButton("新しいフォルダで始める");
         var examples = question.Examples.Count > 0 ? $" (例: {string.Join("、", question.Examples)})" : string.Empty;
@@ -568,9 +568,9 @@ public partial class MainForm : Form
             Caption = "SftpWatcher",
             Heading = "保存先に、もう画像があります",
             Text = $"保存先: {question.Directory}\r\n画像: {question.Count:N0} 枚{examples}\r\n\r\n"
-                   + $"これから取得する Run ({question.RunName}) を、WinSCP などで取得した画像ですか。",
+                   + $"これから取得するフォルダ ({question.RunName}) の画像を、WinSCP などで取得したものですか。",
             Footnote = new TaskDialogFootnote(
-                "同じ Run の画像なら、同じ名前の画像はサーバーと中身を照合してから「取得済」に数えます。"
+                "同じ取得元の画像なら、同じ名前の画像はサーバーと中身を照合してから「取得済」に数えます。"
                 + (question.NewDirectory is { } directory
                     ? $"別の実験の画像なら [新しいフォルダで始める] を押してください。{directory} に保存し、元の画像には触れません。"
                     : "別の実験の画像なら [やめる] を押して、[設定] で保存先を選び直してください。")),
@@ -1738,7 +1738,9 @@ public partial class MainForm : Form
         if (found.Problem is { } unreadable)
         {
             _log.Warn($"保存先 {directory} の中を確かめられないので、監視を始めませんでした ({unreadable})。");
-            ShowDestinationUnreadable(DestinationUnreadableText(directory, StartButtonText));
+            ShowDestinationUnreadable(found.UnreadableFolder is { } folder
+                ? DestinationFolderUnreadableText(folder, StartButtonText)
+                : DestinationUnreadableText(directory, StartButtonText));
             return null;
         }
 
@@ -1754,15 +1756,15 @@ public partial class MainForm : Form
             return null;
         }
 
-        _log.Info($"保存先 {directory} には、このアプリの記録が無く、対象の画像が {count:N0} 枚あります。同じ Run の画像かを尋ねます (新しいフォルダの候補 {fresh ?? "なし"})。");
+        _log.Info($"保存先 {directory} には、このアプリの記録が無く、対象の画像が {count:N0} 枚あります。同じ取得元の画像かを尋ねます (新しいフォルダの候補 {fresh ?? "なし"})。");
         var choice = AskExistingImages(new ExistingImagesQuestion(directory, count, examples, fresh, StatusText.RunName(source.RemotePath.Trim())));
         switch (choice)
         {
             case ExistingImagesChoice.SameRun:
-                _log.Info("保存先に画像があるときの確認で、同じ Run の画像として、この保存先に続けることが選ばれました (同じ名前の画像は、サーバーと照合してから取得済みに数えます)。");
+                _log.Info("保存先に画像があるときの確認で、同じ取得元の画像として、この保存先に続けることが選ばれました (同じ名前の画像は、サーバーと照合してから取得済みに数えます)。");
                 return source;
             case ExistingImagesChoice.NewFolder when fresh is not null:
-                _log.Warn($"保存先 {directory} の画像は別の Run のものなので、利用者の選択で、新しいフォルダ {fresh} に保存します (元の画像には、触れていません)。");
+                _log.Warn($"保存先 {directory} の画像は別の取得元のものなので、利用者の選択で、新しいフォルダ {fresh} に保存します (元の画像には、触れていません)。");
                 var next = source.Clone();
                 next.LocalDirectory = fresh;
                 next.LocalSubfolder = false;
@@ -1778,6 +1780,11 @@ public partial class MainForm : Form
     internal static string DestinationUnreadableText(string directory, string button) =>
         $"保存先の中を確かめられないので、監視を始めていません。\r\n{directory}\r\n\r\n"
         + $"ドライブが外れていないか、共有フォルダにつながっているかを確かめてから、もう一度 [{button}] を押してください。";
+
+    /// <summary>保存先は読めたが、中のフォルダを読めない (画像が無いとは言い切れない) ので始めないときの知らせ。</summary>
+    internal static string DestinationFolderUnreadableText(string folder, string button) =>
+        $"保存先の中に読めないフォルダがあるので、監視を始めていません。\r\n{folder}\r\n\r\n"
+        + $"このフォルダを読めるようにするか、空のフォルダを保存先にしてから、もう一度 [{button}] を押してください。";
 
     private static string PreviousEnding(RunInfo run) => run.State switch
     {
@@ -2265,7 +2272,7 @@ public partial class MainForm : Form
         if (parent is not null)
         {
             // 上のフォルダを開くのは、場所を見せたうえで、利用者が選んだときだけ。
-            page.Text += $"\r\n\r\n上のフォルダ: {parent}\r\n(上のフォルダには、別の Run の画像が入っていることがあります。この Run の画像と取り違えないでください。)";
+            page.Text += $"\r\n\r\n上のフォルダ: {parent}\r\n(上のフォルダには、別の取得元の画像が入っていることがあります。取り違えないでください。)";
             open = new TaskDialogButton("上のフォルダを開く");
             page.Buttons.Add(open);
         }
@@ -3284,7 +3291,7 @@ public partial class MainForm : Form
             StatusKind.Attention => Color.Firebrick,
             _ => SystemColors.ControlText,
         };
-        var run = view.RunName.Length > 0 ? $"　Run {StatusText.EllipsizeMiddle(view.RunName, 18)}" : string.Empty;
+        var run = view.RunName.Length > 0 ? $"　{StatusText.EllipsizeMiddle(view.RunName, 18)}" : string.Empty;
         var source = context.RemoteDirectory.Length == 0 ? "(未設定)" : $"{context.Host}:{context.RemoteDirectory}";
         var dest = context.LocalDirectory.Length == 0 ? "(未設定)" : context.LocalDirectory;
 
@@ -3317,7 +3324,7 @@ public partial class MainForm : Form
             // 同じ番号の Run を取り違えないよう、パスの中に課題番号らしい名前があれば添える (無ければ、何も添えない)。
             // 幅が足りないときに切れるのは、こちら。
             // 課題番号は、全部が入るときだけ出す (途中で切れた番号は、区別に使えない)。Run の番号が先。
-            // 入らないときは、まず「Run」の文字を省いて番号だけにし (番号と課題番号の両方が見える方が、取り違えにくい)、それでも入らなければ、課題番号を出さない。
+            // 入らないときは、課題番号を出さない。(取得元のフォルダの名前は「Run」と札を付けずに出す。標準の取得元は実験のフォルダで、Run のフォルダはその中にできるため。)
             var word = view.Headline.Split('　')[0];
             var first = $"{view.Mark} {word}{run}";
             var candidates = view.ProposalName.Length > 0

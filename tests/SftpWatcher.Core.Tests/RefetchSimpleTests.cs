@@ -686,14 +686,31 @@ public sealed class RefetchSimpleTests : IDisposable
     }
 
     [Fact]
-    public void 長い名前で新しい版をpendingへ移せなくても_確かめた新しい版は短い名前で残し_起動し直しても消えず_数を知らせる()
+    public void 長い名前でも_取り直しの新しい版を入れ替えられる()
     {
-        // codex2 r11 A3: 236 文字の名前では、<名前>.<日時> が 1 要素の上限 (255 文字) を超え、pending へ移せない。
-        // 残す名前も同じ形だと改名できず、元の <32 桁>.part のまま残って、次の起動の掃除で消える。
+        // 236 文字の名前でも、pending と replaced での名前 (後ろの 200 文字 + 日時) は 1 要素の上限 (255 文字) に収まる (codex2 s2 B)。
         var name = new string('a', 232) + ".img";
         var store = Open();
         Assert.Null(store.ValidateName(name));
         store.Commit(WriteTemp(store, OldContent), name, OldContent.Length, OldTime, Sha(OldContent));
+
+        var result = store.CommitRefetched(WriteTemp(store, NewContent), name, NewContent.Length, NewTime, Sha(NewContent));
+
+        Assert.Equal(RefetchPlacement.Replaced, result.Placement);
+        Assert.Equal(NewContent, File.ReadAllBytes(Path.Combine(_dir.Path, name)));
+        Assert.Equal(OldContent, File.ReadAllBytes(Assert.Single(In("replaced"))));
+    }
+
+    [Fact]
+    public void 長い名前で新しい版をpendingへ移せなくても_確かめた新しい版は短い名前で残し_起動し直しても消えず_数を知らせる()
+    {
+        // codex2 r11 A3: 長い名前のとき、残す名前を <名前>.<日時> の形にすると 1 要素の上限 (255 文字) を超えて改名できず、
+        // 元の <32 桁>.part のまま残って、次の起動の掃除で消える。pending へ移せない状況は、pending という名前のファイルで作る。
+        var name = new string('a', 232) + ".img";
+        var store = Open();
+        Assert.Null(store.ValidateName(name));
+        store.Commit(WriteTemp(store, OldContent), name, OldContent.Length, OldTime, Sha(OldContent));
+        File.WriteAllText(Path.Combine(StateDirectory, "pending"), string.Empty);
 
         var result = store.CommitRefetched(WriteTemp(store, NewContent), name, NewContent.Length, NewTime, Sha(NewContent));
 

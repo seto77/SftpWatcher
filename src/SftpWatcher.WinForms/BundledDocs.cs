@@ -318,7 +318,7 @@ internal static class BundledDocs
 internal sealed class AboutDialog : Form
 {
     /// <summary>このアプリ自身のライセンスの表記 (作者がまだ決めていない)。</summary>
-    internal const string OwnLicense = "このアプリ自身のライセンス: 未定 (作者がまだ決めていません)";
+    internal const string OwnLicense = "このアプリ自身のライセンス: MIT (LICENSE.md)";
 
     private readonly TextBox _notices = new();
 

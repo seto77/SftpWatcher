@@ -517,7 +517,7 @@ partial class SettingsForm
         lblRemote.Name = "lblRemote";
         lblRemote.Size = new Size(300, 15);
         lblRemote.TabIndex = 0;
-        lblRemote.Text = "取得元: サーバー側の、画像が増えていくフォルダ";
+        lblRemote.Text = "取得元: サーバー側の、実験のフォルダ";
         //
         // txtRemote
         //
@@ -1168,7 +1168,7 @@ partial class SettingsForm
         lblRemoteNote.Name = "lblRemoteNote";
         lblRemoteNote.Size = new Size(656, 15);
         lblRemoteNote.TabIndex = 90;
-        lblRemoteNote.Text = "サブフォルダも、フォルダ構造のまま取得します。Run のフォルダの 1 つ上も指定できます。";
+        lblRemoteNote.Text = "実験のフォルダを指定します。Run ごとのフォルダは、この中にできます。";
         lblRemoteNote.UseMnemonic = false;
         //
         // lblLocalNote

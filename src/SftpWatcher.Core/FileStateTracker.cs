@@ -2911,7 +2911,7 @@ public sealed partial class FileStateTracker
     }
 
     private const string DifferentFileProblem =
-        "保存先の同じ名前のファイルがサーバーの画像と同じか確かめられないため、上書きしていません (別の Run の保存先を指定していないか確認してください)。";
+        "保存先の同じ名前のファイルがサーバーの画像と同じか確かめられないため、上書きしていません (別の取得元の保存先を指定していないか確認してください)。";
 
     private ObserveOutcome ObserveStabilizing(TrackedFile file, in RemoteEntry entry, long now)
     {

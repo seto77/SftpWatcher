@@ -126,14 +126,14 @@ public sealed class BundledDocsTests : IDisposable
     });
 
     [Fact]
-    public void このソフトについての画面に_版と_ライセンスは未定と_告知の全文を読み取り専用で出す() => Sta.Run(() =>
+    public void このソフトについての画面に_版と_自身のライセンスと_告知の全文を読み取り専用で出す() => Sta.Run(() =>
     {
         using var about = new AboutDialog();
         Assert.Contains(AppDiagnostics.Build.Short, about.HeadingText);
         Assert.True(about.NoticesReadOnly);
         var notices = Encoding.UTF8.GetString(BundledDocs.Read(BundledDocs.NoticesResource)!).TrimStart('﻿');
         Assert.Equal(BundledDocs.PlainText(notices).ReplaceLineEndings("\r\n"), about.NoticesText);
-        Assert.Contains("未定", AboutDialog.OwnLicense);
+        Assert.Contains("MIT", AboutDialog.OwnLicense);
         Assert.Contains(about.Controls.OfType<Label>(), label => label.Text == AboutDialog.OwnLicense);
 
         // 告知は Markdown の記号を外して出す (作者の指摘、2026-11-28)。中身 (名前・版・著作権者・URL・使用許諾の全文) は全部残す。

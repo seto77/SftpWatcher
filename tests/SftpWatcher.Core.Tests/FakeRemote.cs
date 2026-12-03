@@ -81,6 +81,18 @@ public sealed class FakeRemote : ISftpSessionFactory
         }
     }
 
+    /// <summary>LSTAT (リンクをたどらない問い合わせ) が「権限が無い」で失敗する名前 (取得元からの相対パス)。</summary>
+    private readonly HashSet<string> _unreadableAttributes = new(StringComparer.Ordinal);
+
+    public void SetAttributesUnreadable(string name, bool unreadable)
+    {
+        lock (_gate)
+        {
+            if (unreadable) { _unreadableAttributes.Add(name); }
+            else { _unreadableAttributes.Remove(name); }
+        }
+    }
+
     /// <summary>一覧でのサブフォルダの種別 (種別を省くサーバーの模擬には Unknown)。</summary>
     public RemoteEntryKind FolderKind { get; set; } = RemoteEntryKind.Directory;
 
@@ -396,6 +408,11 @@ public sealed class FakeRemote : ISftpSessionFactory
             {
                 remote.SelfLookups++;
                 remote.SelfLookupNames.Add(name);
+                if (remote._unreadableAttributes.Contains(name))
+                {
+                    throw new RemoteAccessDeniedException("permission denied");
+                }
+
                 result = !remote._files.TryGetValue(name, out var f)
                         ? remote.Root is not null && remote.IsFolder(name) ? new RemoteEntry(leaf, 4096, DateTime.UtcNow, RemoteEntryKind.Directory) : null
                     : f.Kind == RemoteEntryKind.Symlink ? new RemoteEntry(leaf, 21, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc), RemoteEntryKind.Symlink)
