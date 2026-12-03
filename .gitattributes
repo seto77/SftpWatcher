@@ -1,0 +1,3 @@
+# WSL (bash・python) で動かす台本は、どの写しでも LF で取り出す (CRLF だと bash で動かない)。
+*.sh text eol=lf
+*.py text eol=lf

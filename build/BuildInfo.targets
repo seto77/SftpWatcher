@@ -1,0 +1,31 @@
+<Project>
+  <!--
+    詳しいログの見出しに出す、ビルドの情報を埋め込む (AssemblyMetadata)。
+    - コミット: SDK が InformationalVersion に「版+コミット」で埋め込む (作業場の git から取れなければ付かない → 見出しでは「不明」)。
+    - SourceDirty: ビルドしたときに、作業場にコミットしていない変更があったか (true / false / unknown)。
+    - BuildTimeUtc: 発行 (dotnet publish) のときだけ埋め込む。ふだんのビルドで毎回値が変わると、毎回作り直しになるため
+      (埋め込みが無いときは、見出しに exe の更新日時を出す)。
+  -->
+  <Target Name="SftpWatcherBuildInfo" BeforeTargets="GetAssemblyAttributes" Condition="'$(DesignTimeBuild)' != 'true'">
+    <Exec Command="git status --porcelain --untracked-files=no"
+          WorkingDirectory="$(MSBuildProjectDirectory)"
+          ConsoleToMSBuild="true"
+          IgnoreExitCode="true"
+          IgnoreStandardErrorWarningFormat="true"
+          EchoOff="true"
+          StandardOutputImportance="low"
+          StandardErrorImportance="low">
+      <Output TaskParameter="ConsoleOutput" ItemName="_SftpWatcherGitStatus" />
+      <Output TaskParameter="ExitCode" PropertyName="_SftpWatcherGitExit" />
+    </Exec>
+    <PropertyGroup>
+      <_SftpWatcherDirty>unknown</_SftpWatcherDirty>
+      <_SftpWatcherDirty Condition="'$(_SftpWatcherGitExit)' == '0' and '@(_SftpWatcherGitStatus)' != ''">true</_SftpWatcherDirty>
+      <_SftpWatcherDirty Condition="'$(_SftpWatcherGitExit)' == '0' and '@(_SftpWatcherGitStatus)' == ''">false</_SftpWatcherDirty>
+    </PropertyGroup>
+    <ItemGroup>
+      <AssemblyMetadata Include="SourceDirty" Value="$(_SftpWatcherDirty)" />
+      <AssemblyMetadata Include="BuildTimeUtc" Value="$([System.DateTime]::UtcNow.ToString('o'))" Condition="'$(_IsPublishing)' == 'true'" />
+    </ItemGroup>
+  </Target>
+</Project>

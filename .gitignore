@@ -1,0 +1,8 @@
+bin/
+obj/
+.vs/
+*.user
+test-env/keys/
+bench-results/raw/
+publish/
+.project-guidance/

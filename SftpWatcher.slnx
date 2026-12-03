@@ -1,0 +1,13 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/SftpWatcher.Core/SftpWatcher.Core.csproj" />
+    <Project Path="src/SftpWatcher.WinForms/SftpWatcher.WinForms.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/SftpWatcher.Core.Tests/SftpWatcher.Core.Tests.csproj" />
+    <Project Path="tests/SftpWatcher.WinForms.Tests/SftpWatcher.WinForms.Tests.csproj" />
+  </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/SftpWatcher.Benchmark/SftpWatcher.Benchmark.csproj" />
+  </Folder>
+</Solution>

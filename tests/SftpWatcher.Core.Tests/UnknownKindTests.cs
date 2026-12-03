@@ -1,0 +1,274 @@
+using Microsoft.Extensions.Time.Testing;
+using SftpWatcher.Core;
+using SftpWatcher.Core.Sftp;
+
+namespace SftpWatcher.Core.Tests;
+
+/// <summary>
+/// 一覧に種別や属性を含めない機器 (個別の LSTAT では分かる) を相手にしたときの、確かめる順番・上限・知らせ方。
+/// </summary>
+public sealed class UnknownKindTests : IDisposable
+{
+    private static readonly DateTime T0 = new(2026, 11, 25, 0, 0, 0, DateTimeKind.Utc);
+
+    private readonly TempDirectory _dir = new();
+    private readonly FakeRemote _remote = new();
+    private readonly ListLog _log = new();
+    private readonly FakeTimeProvider _time = new();
+    private LocalFileStore? _store;
+
+    public void Dispose()
+    {
+        _store?.Dispose();
+        _dir.Dispose();
+    }
+
+    private WatchOptions Options() => new()
+    {
+        Connection = new ConnectionSettings { Host = "fake", UserName = "u", Password = "p" },
+        RemoteDirectory = "/data/run1",
+        LocalDirectory = _dir.Path,
+        ScanInterval = TimeSpan.FromSeconds(10),
+        StabilityInterval = TimeSpan.FromSeconds(2),
+        MinimumFreeSpace = 0,
+    };
+
+    /// <summary>一覧では種別も大きさも日時も返さない機器にする (個別の問い合わせには、これまでどおり答える)。</summary>
+    private void HideKindsInListing() =>
+        _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown, Size = -1, LastWriteTimeUtc = DateTime.MinValue });
+
+    private (FileStateTracker Tracker, RemoteMonitor Monitor) Create(WatchOptions options)
+    {
+        _store = new LocalFileStore(_dir.Path, "id");
+        _store.Initialize();
+        var tracker = new FileStateTracker(options, _store, _time);
+        return (tracker, new RemoteMonitor(options, tracker, new WatcherMetrics(_time), _log, _time));
+    }
+
+    private async Task<ISftpSession> Connect(WatchOptions options)
+    {
+        var session = _remote.Create(options.Connection);
+        await session.ConnectAsync(default);
+        return session;
+    }
+
+    private int LogCount(string text) => _log.Entries.Count(e => e.Message.Contains(text, StringComparison.Ordinal));
+
+    [Fact]
+    public async Task 一覧が種別を省いても_LSTATで通常ファイルと分かれば取得する()
+    {
+        HideKindsInListing();
+        _remote.Put("a.img", 1000);
+        _remote.Put("b.img", 2000);
+        _remote.Put("note.txt", 10);
+        var options = Options() with { ScanInterval = TimeSpan.FromMilliseconds(100), StabilityInterval = TimeSpan.FromMilliseconds(150) };
+        await using var controller = new WatcherController(options, _remote, _log);
+        controller.Start();
+
+        var deadline = Environment.TickCount64 + 10000;
+        while (controller.GetStatus().Counts.Completed < 2)
+        {
+            Assert.True(Environment.TickCount64 < deadline, "種別不明の対象を、時間内に取得できませんでした");
+            await Task.Delay(20);
+        }
+
+        Assert.Equal(FakeRemote.ContentFor("a.img", 1000), File.ReadAllBytes(_dir.File("a.img")));
+        Assert.Equal(FakeRemote.ContentFor("b.img", 2000), File.ReadAllBytes(_dir.File("b.img")));
+        Assert.False(File.Exists(_dir.File("note.txt")));
+        Assert.Equal(0, controller.GetStatus().UnknownEntries);
+        Assert.False(_log.Contains("種別または属性が不明"), "確かめて分かったものを、保留として知らせない");
+    }
+
+    [Fact]
+    public async Task 種別不明の新着は_追跡済みが何件あっても次の走査で確かめる()
+    {
+        const int Existing = 600;
+        HideKindsInListing();
+        for (var i = 0; i < Existing; i++)
+        {
+            _remote.Put($"f{i:D4}.img", 100, T0);
+        }
+
+        var options = Options();
+        var (tracker, monitor) = Create(options);
+        await using var session = await Connect(options);
+
+        // 最初の走査で全件を見つけ、安定待ちの後の走査で完成を確かめる (どちらも 1 回の走査の枠に収まる)。
+        await monitor.ScanOnceAsync(session, default);
+        Assert.Equal(Existing, tracker.GetCounts().Stabilizing);
+        _time.Advance(TimeSpan.FromSeconds(3));
+        await monitor.ScanOnceAsync(session, default);
+        Assert.Equal(Existing, tracker.GetCounts().Queued);
+
+        // 追跡済みで急がないものは、順繰りの枠の分しか問い合わせない (何も増えていない間、全件を問い合わせ続けない)。
+        var before = _remote.SelfLookups;
+        await monitor.ScanOnceAsync(session, default);
+        Assert.Equal(RemoteMonitor.UnknownRotationMax, _remote.SelfLookups - before);
+
+        // 新着は、名前順のどこにあっても、次の 1 回の走査で確かめられる (総数 ÷ 枠 回の走査を待たない)。
+        string[] arrivals = ["a_first.img", "f0300x.img", "zzz_last.img"];
+        foreach (var name in arrivals)
+        {
+            _remote.Put(name, 100, T0);
+        }
+
+        before = _remote.SelfLookups;
+        await monitor.ScanOnceAsync(session, default);
+        Assert.All(arrivals, name => Assert.Equal(1, tracker.UnknownProbePriority(name)));
+        Assert.Equal(arrivals.Length, tracker.GetCounts().Stabilizing);
+        Assert.Equal(arrivals.Length + RemoteMonitor.UnknownRotationMax, _remote.SelfLookups - before);
+        Assert.Equal(0, monitor.UnknownEntries);
+        Assert.Equal(0, monitor.UnknownDeferred);
+
+        // 完成の確認も、次の走査で済む。
+        _time.Advance(TimeSpan.FromSeconds(3));
+        await monitor.ScanOnceAsync(session, default);
+        Assert.Equal(Existing + arrivals.Length, tracker.GetCounts().Queued);
+    }
+
+    [Fact]
+    public async Task 上限を超える種別不明は_次の走査へ回し_解消するまで間隔を空けて知らせる()
+    {
+        const int Over = 100;
+        const int Total = RemoteMonitor.UnknownProbeLimit + Over;
+        const int PerScan = RemoteMonitor.UnknownProbeLimit - RemoteMonitor.UnknownRotationMin;
+        HideKindsInListing();
+        for (var i = 0; i < Total; i++)
+        {
+            _remote.Put($"f{i:D4}.img", 100, T0);
+        }
+
+        var options = Options();
+        var (tracker, monitor) = Create(options);
+        await using var session = await Connect(options);
+
+        // 1 回目: 枠の分だけ確かめ、残りは保留として知らせる。
+        await monitor.ScanOnceAsync(session, default);
+        Assert.Equal(PerScan, _remote.SelfLookups);
+        Assert.Equal(PerScan, tracker.GetCounts().Stabilizing);
+        Assert.Equal(Total - PerScan, monitor.UnknownEntries);
+        Assert.Equal(Total - PerScan, monitor.UnknownDeferred);
+        Assert.Equal(1, LogCount("上限"));
+
+        // 2 回目: 残っていた新着を先に確かめる。確認待ちが枠からあふれているが、同じ知らせは繰り返さない。
+        await monitor.ScanOnceAsync(session, default);
+        Assert.Equal(Total, tracker.GetCounts().Stabilizing);
+        Assert.Equal(0, monitor.UnknownEntries);
+        Assert.Equal(Total - PerScan, monitor.UnknownDeferred);
+        Assert.Equal(1, LogCount("上限"));
+
+        // 解消しないまま時間がたったら、もう一度知らせる。
+        _time.Advance(TimeSpan.FromMinutes(11));
+        await monitor.ScanOnceAsync(session, default);
+        Assert.Equal(PerScan, tracker.GetCounts().Queued);
+        Assert.Equal(Total - PerScan, monitor.UnknownDeferred);
+        Assert.Equal(2, LogCount("上限"));
+
+        // 順繰りなので、あふれていた分は次の走査で確かめられ、取りこぼさない。
+        await monitor.ScanOnceAsync(session, default);
+        Assert.Equal(Total, tracker.GetCounts().Queued);
+        Assert.Equal(0, monitor.UnknownDeferred);
+    }
+
+    [Fact]
+    public async Task 個別の確認が遅い機器では_時間の区切りで打ち切り_残りは次の走査で確かめる()
+    {
+        const int Total = 60;
+        HideKindsInListing();
+        for (var i = 0; i < Total; i++)
+        {
+            _remote.Put($"f{i:D4}.img", 100, T0);
+        }
+
+        // 1 件の問い合わせに 1 秒かかる機器。区切りは走査間隔と同じ 5 秒。
+        _remote.AttributeDelay = () =>
+        {
+            _time.Advance(TimeSpan.FromSeconds(1));
+            return TimeSpan.Zero;
+        };
+        var options = Options() with { ScanInterval = TimeSpan.FromSeconds(5), ListPipelineDepth = 1 };
+        var (tracker, monitor) = Create(options);
+        await using var session = await Connect(options);
+
+        await monitor.ScanOnceAsync(session, default);
+        var first = _remote.SelfLookups;
+
+        // 区切りまでの 5 件は必ず出る。区切りを過ぎた時点で出し終えていた分 (同時に出す本数まで) を超えては出さない。
+        Assert.InRange(first, 5, 5 + 8);
+        Assert.Equal(first, tracker.GetCounts().Stabilizing);
+        Assert.Equal(Total - first, monitor.UnknownDeferred);
+        Assert.True(_log.Contains("上限"));
+
+        for (var scan = 0; scan < Total && tracker.GetCounts().Pending < Total; scan++)
+        {
+            await monitor.ScanOnceAsync(session, default);
+        }
+
+        Assert.Equal(Total, tracker.GetCounts().Pending);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task 前にリンクと分かった名前は_確かめなかった走査でもリンクとして扱う(bool follow)
+    {
+        // 順繰りの枠 (1 走査 256 件) を超える数のリンク。追う設定のときは、どれも先を読めない (リンク切れ)。
+        const int Links = RemoteMonitor.UnknownRotationMax + 44;
+        HideKindsInListing();
+        for (var i = 0; i < Links; i++)
+        {
+            _remote.PutLink($"l{i:D4}.img", new byte[10], T0);
+            _remote.SetTargetUnreadable($"l{i:D4}.img", true);
+        }
+
+        var options = Options() with { FollowSymlinks = follow };
+        var (tracker, monitor) = Create(options);
+        await using var session = await Connect(options);
+
+        for (var scan = 0; scan < 3; scan++)
+        {
+            var lookups = _remote.TargetLookups;
+            await monitor.ScanOnceAsync(session, default);
+
+            // 2 回目以降は一部しか LSTAT しないが、件数は全件ぶんがリンクとして数えられ、「種別不明で保留」には入らない。
+            Assert.Equal(0, monitor.UnknownEntries);
+            Assert.Equal(follow ? 0 : Links, monitor.SkippedSymlinks);
+            Assert.Equal(follow ? Links : 0, monitor.Symlinks);
+            Assert.Equal(follow ? Links : 0, monitor.UnresolvedSymlinks);
+            Assert.Equal(0, tracker.GetCounts().Pending);
+            if (scan > 0)
+            {
+                // 先を読めなかったリンクは、間隔を空けて確かめ直す (走査のたびには問い合わせない)。
+                Assert.Equal(lookups, _remote.TargetLookups);
+            }
+        }
+
+        Assert.False(_log.Contains("種別または属性が不明"));
+    }
+
+    [Fact]
+    public async Task 一覧が種別を省く機器でも_取得済みのリンクを確かめ直す()
+    {
+        _remote.PutLink("a.img", FakeRemote.ContentFor("a.img", 300), T0);
+        var options = Options();
+        var (tracker, monitor) = Create(options);
+        await using var session = await Connect(options);
+
+        await monitor.ScanOnceAsync(session, default);
+        _time.Advance(TimeSpan.FromSeconds(3));
+        await monitor.ScanOnceAsync(session, default);
+        Assert.True(tracker.TryDequeue(out var file, out _, out _));
+        tracker.MarkCompleted(file, _dir.File(file.Name));
+        Assert.True(tracker.IsLink("a.img"));
+
+        // 以後、一覧は種別を省き、個別の LSTAT も答えない。この走査では「リンク」を 1 件も数えられない。
+        HideKindsInListing();
+        _remote.AttributeDelay = () => throw new RemoteOperationException("LSTAT は使えません");
+        var before = _remote.TargetLookups;
+        await monitor.ScanOnceAsync(session, default);
+
+        Assert.Equal(0, monitor.Symlinks);
+        Assert.Equal(before + 1, _remote.TargetLookups);
+        Assert.Equal("a.img", _remote.TargetLookupNames[^1]);
+    }
+}

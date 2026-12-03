@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>SftpWatcher</AssemblyName>
+    <RootNamespace>SftpWatcher.WinForms</RootNamespace>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationVisualStyles>true</ApplicationVisualStyles>
+    <ApplicationDefaultFont>Yu Gothic UI, 9pt</ApplicationDefaultFont>
+    <Version>0.1.0</Version>
+    <Product>SftpWatcher</Product>
+    <Description>SFTP サーバー上のディレクトリを監視し、新しいファイルを自動でダウンロードする</Description>
+    <SatelliteResourceLanguages>ja</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 画面を出さずに確かめる試験 (tests/SftpWatcher.WinForms.Tests) から、内部の型を直接呼べるようにする。 -->
+    <InternalsVisibleTo Include="SftpWatcher.WinForms.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\SftpWatcher.Core\SftpWatcher.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 配るのは exe 1 つ (作者の決定、2026-11-26)。説明書の PDF と、第三者のソフトウェアの告知を exe に内蔵する。
+         PDF を作り直したら、exe も作り直すこと ([説明書を開く] で出るのは、ビルドしたときの PDF)。 -->
+    <EmbeddedResource Include="..\..\docs\manual\SftpWatcher-manual.pdf" LogicalName="SftpWatcher.Manual.pdf" Link="Docs\SftpWatcher-manual.pdf" />
+    <EmbeddedResource Include="..\..\THIRD-PARTY-NOTICES.md" LogicalName="SftpWatcher.ThirdPartyNotices.md" Link="Docs\THIRD-PARTY-NOTICES.md" />
+  </ItemGroup>
+
+  <!-- 詳しいログの見出しに出す、ビルドの情報 (未コミットの変更の有無、発行の日時)。 -->
+  <Import Project="..\..\build\BuildInfo.targets" />
+
+</Project>

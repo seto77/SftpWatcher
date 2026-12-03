@@ -1,0 +1,1716 @@
+using SftpWatcher.Core.Sftp;
+
+namespace SftpWatcher.Core;
+
+/// <summary>リモートディレクトリの状態 (画面表示用)。</summary>
+public enum RemoteDirectoryState
+{
+    Unknown,
+    Ok,
+
+    /// <summary>ディレクトリがまだ無い (Run が始まる前に監視を開始した場合など)。現れるまで待つ。</summary>
+    Missing,
+
+    /// <summary>読む権限が無い。</summary>
+    AccessDenied,
+
+    /// <summary>サーバーが一覧取得を失敗として返した。</summary>
+    Failed,
+}
+
+/// <summary>
+/// リモートディレクトリを定期的に列挙し、対象ファイルの観測結果を <see cref="FileStateTracker"/> へ渡す。
+/// 走査と並行して、安定待ちが少ないときは個別の属性取得で完成を確認する。
+/// </summary>
+internal sealed partial class RemoteMonitor
+{
+    private static readonly TimeSpan ConfirmTick = TimeSpan.FromMilliseconds(250);
+    private const int ConfirmConcurrency = 8;
+
+    private readonly WatchOptions _options;
+    private readonly LocalFileStore? _store;
+    private readonly FileStateTracker _tracker;
+    private readonly FileNameFilter _filter;
+    private readonly WatcherMetrics _metrics;
+    private readonly IWatcherLog _log;
+    private readonly TimeProvider _time;
+    private readonly string _remoteDirectory;
+    private long _scanId;
+    private RemoteDirectoryState _lastReportedState;
+    private int _attentionLogged;
+    private int _changedLogged;
+    private bool _firstScanLogged;
+
+    // 一覧で種別の分からなかった名前を、1 回の走査で個別に確かめる (LSTAT) 件数の上限。
+    // 根拠: 一覧そのものが 5 万件で READDIR 約 500 往復なので、その 2 倍程度に収める。同時に出すのはリンクの解決と同じ本数
+    // (既定 16) なので、往復遅延 20 ms でも 1.3 秒ほどで済む。新着が 1 走査に 1,000 件を超えない限り、新着は次の走査で確かめられる。
+    internal const int UnknownProbeLimit = 1024;
+
+    // 上の枠のうち、急がないもの (取得済み・転送待ち、確かめても分からなかったもの) を順繰りに確かめ直す分。
+    // 新着と確認待ちが枠を使い切っても最低 16 件は回し (種別が変わった・取得後に変わった、を見逃し続けない)、
+    // 枠が空いていても 256 件 (取得済みのリンクの確かめ直しの予定枠と同じ) までにする — 何も増えていない間、サーバーに問い合わせ続けない。
+    internal const int UnknownRotationMin = 16;
+    internal const int UnknownRotationMax = 256;
+
+    // 上限のために確かめ切れていないこと・種別が分からないままのものがあることを、解消するまで繰り返し知らせる間隔。
+    private static readonly TimeSpan UnknownLogInterval = TimeSpan.FromMinutes(10);
+
+    // 一度は個別に確かめた名前と、そのとき分かった種別 (いまも一覧で種別不明のものだけを残す)。
+    // 確かめても追跡に入らなかった名前を新着と区別するのと、確かめなかった走査でも前に分かった種別で扱うのに使う。
+    private readonly Dictionary<string, RemoteEntryKind> _probedUnknown = new(StringComparer.Ordinal);
+    private string? _lastWaitingProbe;
+    private string? _lastUnknownProbe;
+    private bool _unknownLogged;
+    private long _unknownLoggedAt;
+
+    /// <summary>直近の走査で、種別または属性が分からず、追跡を始められなかった件数 (取得を保留しているもの)。</summary>
+    public int UnknownEntries { get; private set; }
+
+    /// <summary>直近の走査で、上限または時間の区切りのために個別に確かめられず、次の走査へ回した件数 (新着の候補と、完成の確認待ち)。</summary>
+    internal int UnknownDeferred { get; private set; }
+
+    private bool _skippedLinksLogged;
+    private bool _unresolvedLinksLogged;
+    private int _unresolvedStreak;
+
+    public RemoteMonitor(WatchOptions options, FileStateTracker tracker, WatcherMetrics metrics, IWatcherLog log, TimeProvider time, LocalFileStore? store = null)
+    {
+        _options = options;
+        _store = store;
+        _tracker = tracker;
+        _filter = new FileNameFilter(options.FilePattern);
+        _metrics = metrics;
+        _log = log;
+        _time = time;
+        _remoteDirectory = options.RemoteDirectory.Length > 1 ? options.RemoteDirectory.TrimEnd('/') : options.RemoteDirectory;
+        _reportedStability = options.StabilityInterval;
+        _pipelineDepth = options.ListPipelineDepth;
+        _fast = new FastDiscovery(options, tracker, log, time, _remoteDirectory, PathOf, ObserveDiscovered, Report, GetCurrentAttributesAsync, SetAdjustment);
+    }
+
+    // 一覧が遅いサーバーで、新しい画像を早く見つける仕組み (FastDiscovery.cs)。走査の番号は、その仕組みが見つけた画像を
+    // 「いまの走査で見えた」と記録するのに使うので、増やすのと読むのを同じ鍵で守る。
+    private readonly FastDiscovery _fast;
+    private readonly object _scanIdGate = new();
+    private volatile Task? _discovery;
+
+    /// <summary>新しい画像を早く見つける仕組み (試験から閾値を差し替える)。</summary>
+    internal FastDiscovery Fast => _fast;
+
+    /// <summary>新しい画像を早く見つける仕組みの状態 (画面用)。</summary>
+    public FastDiscoveryStatus FastDiscoveryStatus => _fast.Status;
+
+    /// <summary>
+    /// 早く見つける仕組みが見つけた画像を、一覧で見つけたのと同じ経路で追跡に足す。走査の途中なら、その走査で見えたことにする
+    /// (走査の終わりに「見えなかった = 消えた」と取り違えないため)。
+    /// </summary>
+    private ObserveOutcome ObserveDiscovered(RemoteEntry entry, bool viaLink, string route)
+    {
+        ObserveOutcome outcome;
+        lock (_scanIdGate)
+        {
+            outcome = _tracker.Observe(entry, _scanId, viaLink, route);
+        }
+
+        Report(entry.Name, outcome);
+        return outcome;
+    }
+
+    /// <summary>
+    /// 少しずつしか返さないサーバーで、先に出しておく READDIR が抱える項目数の目安
+    /// (既定の深さ 16 × OpenSSH の 1 応答 100 件と同じ量。先に出しておく量を、通常のサーバー並みに近づける)。
+    /// </summary>
+    internal const int PipelineTargetEntries = 1600;
+
+    /// <summary>
+    /// 自動で上げる先行発行の深さの上限。深さを上げると、一覧の終わりで空振りになる READDIR (終端の応答) が最大でその数だけ
+    /// 余分に出る。サーバーによっては、同時に受け付ける要求の数に限りがあるので、控えめにする。
+    /// </summary>
+    internal const int PipelineDepthLimit = 64;
+
+    /// <summary>一覧を作るのが遅いサーバーで、取得済みリンクの確かめ直し (予定の枠と順繰りの枠) を割る数。</summary>
+    internal const int SlowListingLinkRecheckDivisor = 4;
+
+    /// <summary>
+    /// 先行発行での一覧取得にまだ 1 度も成功していないのに、一覧の途中で接続がこの回数続けて切れたら、次は逐次 (深さ 1) で試す。
+    /// </summary>
+    internal const int ListingDropsBeforeSwitch = 2;
+
+    private int _pipelineDepth;
+    private bool _pipelineRaiseBanned;
+    private int _listingDrops;
+    private bool _pipelinedListingSucceeded;
+    private bool _sequentialFallback;
+    private bool _sequentialConfirmed;
+
+    /// <summary>
+    /// 次の一覧取得で使う深さ。ふつうは <see cref="PipelineDepth"/>。最初から設定値の深さで接続を切るサーバーへの備えとして、
+    /// 逐次で試している間は 1。
+    /// </summary>
+    internal int ListingDepth => _sequentialFallback ? 1 : Math.Max(1, _pipelineDepth);
+
+    /// <summary>一覧を最後まで読めた。</summary>
+    private void ListingSucceeded(int depth)
+    {
+        _listingDrops = 0;
+        if (depth > 1)
+        {
+            // 設定値の深さを指定した一覧取得が通った (先行発行が使えない接続では、実際には逐次で読んでいるが、
+            // いずれにせよ、この指定で接続は切れない)。以後の切断は、深さのせいにしない。
+            _pipelinedListingSucceeded = true;
+        }
+        else if (_sequentialFallback && !_sequentialConfirmed)
+        {
+            _sequentialConfirmed = true;
+            _log.Warn("1 件ずつの要求 (逐次) では、一覧を最後まで取得できました。この監視の間は、逐次のまま続けます (一覧に時間がかかります)。");
+        }
+    }
+
+    /// <summary>
+    /// 一覧の途中で接続が切れた (応答の時間切れを含む)。新しい接続でも同じ深さを試し続けると、同時に複数の要求を受け付けられない
+    /// サーバーでは、いつまでも最初の一覧を取得できない。そこで、先行発行で 1 度も成功していないうちに続けて切れたら、逐次で試す。
+    /// 逐次でも続けて切れるなら、先行発行のせいではない (回線の不調など) とみて、設定値へ戻す。
+    /// </summary>
+    private void ListingDropped(int depth)
+    {
+        _listingDrops++;
+        if (!_sequentialFallback)
+        {
+            if (depth > 1 && !_pipelinedListingSucceeded && _listingDrops >= ListingDropsBeforeSwitch)
+            {
+                _sequentialFallback = true;
+                _listingDrops = 0;
+                _log.Warn($"一覧取得の途中で、接続が {ListingDropsBeforeSwitch} 回続けて切れました (この監視では、要求を先に出しておく一覧取得に、まだ 1 度も成功していません)。"
+                    + "同時に複数の要求を受け付けられないサーバーかもしれないので、次の接続では、一覧取得を 1 件ずつの要求 (逐次) で試します。");
+                SetAdjustment("listing-sequential", "一覧取得を 1 件ずつの要求 (逐次) で行っています (要求を先に出しておく方法では、一覧の途中で接続が続けて切れたため)。一覧に時間がかかります");
+            }
+        }
+        else if (!_sequentialConfirmed && _listingDrops >= ListingDropsBeforeSwitch)
+        {
+            _sequentialFallback = false;
+            _listingDrops = 0;
+            _log.Warn($"1 件ずつの要求 (逐次) でも、一覧取得の途中で接続が {ListingDropsBeforeSwitch} 回続けて切れました。要求を先に出しておくことが原因ではなさそうなので、設定値の方法へ戻します。");
+            SetAdjustment("listing-sequential", null);
+        }
+    }
+    private bool _slowListing;
+
+    /// <summary>いま一覧取得に使っている先行発行の深さ (設定値、または自動で上げた値)。</summary>
+    internal int PipelineDepth => _pipelineDepth;
+
+    /// <summary>
+    /// 判定に応じた、次の走査で使う先行発行の深さ。少しずつしか返さないサーバーのときだけ、設定値から上げる (設定値より下げることは無い)。
+    /// 逐次に設定されている (1 以下)、先行発行が使えていない、上げた深さで一度失敗している、のいずれかなら設定値のまま。
+    /// </summary>
+    /// <remarks>
+    /// 一度に上げるのは 1 段 (2 倍) まで。直前の走査がいまの深さで最後まで成功した後にだけ呼ばれるので、
+    /// 「設定値 → 2 倍 → 4 倍」のように、成功を確かめながら上がる (上限 <see cref="PipelineDepthLimit"/>)。
+    /// </remarks>
+    /// <param name="profile">採用している判定。</param>
+    /// <param name="configured">設定値 (<see cref="WatchOptions.ListPipelineDepth"/>)。</param>
+    /// <param name="current">直前の走査で使った深さ。</param>
+    /// <param name="banned">上げた深さで失敗したことがあり、この監視の間はもう上げない。</param>
+    internal static int PipelineDepthFor(ServerProfile profile, int configured, int current, bool banned)
+    {
+        if (configured <= 1 || banned || !profile.SmallBatches || profile.Listing is not { Pipelined: true } listing)
+        {
+            return configured;
+        }
+
+        var wanted = (int)Math.Ceiling(PipelineTargetEntries / Math.Max(1.0, listing.AverageEntriesPerResponse));
+        wanted = Math.Clamp(wanted, configured, Math.Max(configured, PipelineDepthLimit));
+        return Math.Max(configured, Math.Min(wanted, Math.Max(configured, current) * 2));
+    }
+
+    /// <summary>
+    /// 自動で上げた深さで一覧取得が失敗した。設定値へ戻し、この監視の間は二度と上げない (張り直した後も覚えておく)。
+    /// 設定値での先行発行は、そのまま使い続ける。
+    /// </summary>
+    private void PipelineRaiseFailed()
+    {
+        if (_pipelineDepth <= _options.ListPipelineDepth)
+        {
+            return;
+        }
+
+        _log.Warn($"一覧取得で先に出しておく要求の数を {_pipelineDepth} に上げたところ、一覧取得が失敗しました。設定値の {_options.ListPipelineDepth} に戻し、この監視の間はもう上げません。");
+        _pipelineDepth = _options.ListPipelineDepth;
+        _pipelineRaiseBanned = true;
+        SetAdjustment("pipeline", null);
+    }
+
+    /// <summary>採用している判定に合わせて、自動の調整を入れる・戻す。変えたときだけ、何を・なぜをログと状況に出す。</summary>
+    private void ApplyProfileAdjustments()
+    {
+        var depth = PipelineDepthFor(_profile, _options.ListPipelineDepth, _pipelineDepth, _pipelineRaiseBanned);
+        if (depth != _pipelineDepth)
+        {
+            if (depth > _options.ListPipelineDepth)
+            {
+                var average = _profile.Listing?.AverageEntriesPerResponse ?? 0;
+                _log.Warn($"サーバーが 1 回の応答で少しずつしか返さない (平均 {average:0.#} 件) ので、一覧取得で先に出しておく要求の数を {_pipelineDepth} から {depth} に上げました "
+                    + $"(上限 {PipelineDepthLimit}。成功を確かめながら 1 段ずつ上げます)。一覧の終わりで、空振りの要求が最大でこの数だけ余分に出ます。"
+                    + "上げた深さで失敗したら、設定値へ戻します。");
+                SetAdjustment("pipeline", $"一覧取得の先行発行を {depth} に上げています (サーバーが 1 応答に平均 {average:0.#} 件しか返さないため)");
+            }
+            else
+            {
+                _log.Info($"サーバーの判定が変わったので、一覧取得で先に出しておく要求の数を設定値の {depth} に戻しました。");
+                SetAdjustment("pipeline", null);
+            }
+
+            _pipelineDepth = depth;
+        }
+
+        if (_profile.SlowListing != _slowListing)
+        {
+            _slowListing = _profile.SlowListing;
+            _tracker.SetLinkRecheckDivisor(_slowListing ? SlowListingLinkRecheckDivisor : 1);
+            if (_slowListing)
+            {
+                _log.Warn("一覧の取得に時間がかかっているので、負荷を控える調整をしました: 走査の後は走査時間の半分を必ず休み (30 秒の頭打ちを外す)、"
+                    + $"取得済みリンクの確かめ直し (予定の枠と順繰りの枠) を 1/{SlowListingLinkRecheckDivisor} にします。"
+                    + "新しい画像の完成の確認、転送の前後の照合、取得した後の内容の読み直しは減らしていません。");
+                SetAdjustment("slow", $"走査の後の休みを長くし、取得済みリンクの確かめ直しを 1/{SlowListingLinkRecheckDivisor} に減らしています (一覧の取得に時間がかかっているため)");
+            }
+            else
+            {
+                _log.Info("サーバーの判定が変わったので、走査の後の休みと、取得済みリンクの確かめ直しの量を元へ戻しました。");
+                SetAdjustment("slow", null);
+            }
+        }
+    }
+
+    private readonly Dictionary<string, string> _adjustments = new(StringComparer.Ordinal);
+    private volatile string[] _adjustmentNotes = [];
+    private TimeSpan _reportedStability;
+    private bool _contentDropsLogged;
+
+    public RemoteDirectoryState DirectoryState { get; private set; }
+
+    /// <summary>直近の走査で、対象の名前に合うのにシンボリックリンクだったために取得しなかった件数。</summary>
+    public int SkippedSymlinks { get; private set; }
+
+    /// <summary>直近の走査で、対象の名前に合ったシンボリックリンクの件数 (取得の対象にしたもの)。</summary>
+    public int Symlinks { get; private set; }
+
+    /// <summary>
+    /// 直近の走査で、リンクの先を読めなかった・通常のファイルではなかったために取得できなかったリンクの件数
+    /// (リンク切れ、フォルダを指すリンク、たどれないリンクなど)。
+    /// </summary>
+    public int UnresolvedSymlinks { get; private set; }
+
+    /// <summary>
+    /// 1 項目の今の属性を取る。リンクとして追跡しているものは、リンクをたどった先の属性を返す。
+    /// </summary>
+    /// <remarks>
+    /// 通常のファイルには、リンクをたどらない問い合わせ (これまでと同じ経路) を使う。
+    /// リンクも対象にする設定が既定で有効でも、通常のファイルだけのフォルダでは動作が変わらないようにするため。
+    /// </remarks>
+    public async Task<RemoteEntry?> GetCurrentAttributesAsync(ISftpSession session, string name, CancellationToken cancellationToken)
+    {
+        if (_options.FollowSymlinks && _tracker.IsLink(name))
+        {
+            return await session.GetTargetAttributesAsync(PathOf(name), cancellationToken).ConfigureAwait(false);
+        }
+
+        var self = await session.GetAttributesAsync(PathOf(name), cancellationToken).ConfigureAwait(false);
+        if (self is { Kind: RemoteEntryKind.Symlink } && _options.FollowSymlinks)
+        {
+            // 通常のファイルとして見えていたものが、いまはリンクになっている。先の属性で答える。
+            return await session.GetTargetAttributesAsync(PathOf(name), cancellationToken).ConfigureAwait(false);
+        }
+
+        return self;
+    }
+
+    /// <summary>この接続で、走査が 1 回でも最後まで成功したか (再接続の待ち時間を元へ戻す判断に使う)。</summary>
+    public bool HadSuccessfulScan { get; private set; }
+
+    public string PathOf(string name) => _remoteDirectory == "/" ? "/" + name : _remoteDirectory + "/" + name;
+
+    /// <summary>新しい接続を試みる前に呼ぶ。前の接続での成功を、次の接続の成功と取り違えないため。</summary>
+    public void BeginConnectionAttempt() => HadSuccessfulScan = false;
+
+    private volatile Task? _scan;
+    private volatile Task? _confirm;
+
+    /// <summary>
+    /// 走査と、完成の個別確認のうち、まだ終わっていないもの。止めた後で、どちらの終わりを待っているのかを状態に出すために使う
+    /// (下の WhenAll には期限が無い。応答の無い接続で取り消しが効かないと、ここで待ち続ける)。
+    /// </summary>
+    internal IReadOnlyList<string> UnfinishedParts
+    {
+        get
+        {
+            var parts = new List<string>(2);
+            if (_scan is { IsCompleted: false })
+            {
+                parts.Add("走査");
+            }
+
+            if (_confirm is { IsCompleted: false })
+            {
+                parts.Add("完成の個別確認");
+            }
+
+            if (_discovery is { IsCompleted: false })
+            {
+                parts.Add("新しい画像の名前の問い合わせ");
+            }
+
+            return parts;
+        }
+    }
+
+    public async Task RunAsync(ISftpSession session, CancellationToken cancellationToken)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var scan = ScanLoopAsync(session, linked.Token);
+        var confirm = ConfirmLoopAsync(session, linked.Token);
+        var discovery = _fast.RunAsync(session, linked.Token);
+        _scan = scan;
+        _confirm = confirm;
+        _discovery = discovery;
+
+        // どれかが終わったら (接続断・キャンセル)、ほかも止めてから、先に終わったものの結果を返す。
+        var first = await Task.WhenAny(scan, confirm, discovery).ConfigureAwait(false);
+        linked.Cancel();
+        try
+        {
+            await Task.WhenAll(scan, confirm, discovery).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // 後から止めた方の例外 (キャンセル) は捨てる。
+        }
+
+        await first.ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 保存先に届くか (届かなければ false)。指定があれば、走査のたびに確かめ、届かないときは
+    /// <see cref="LocalDestinationUnavailableException"/> で走査をやめる。保存先が見えないまま走査を続けると、
+    /// 「手元のファイルが無くなった」と取り違えるため。
+    /// </summary>
+    internal Func<bool>? DestinationReachable { get; init; }
+
+    /// <summary>
+    /// 見張りの記録。保存先だけの処理 (届くかの確認、訂正の一覧の書き直し) に印を付ける — 保存先 (NAS・共有) が固まったとき、
+    /// 何も知らせが出ないまま走査が止まらないように。
+    /// </summary>
+    internal ActivityWatch? Watch { get; init; }
+
+    private void EnsureDestinationReachable()
+    {
+        if (DestinationReachable is not { } reachable)
+        {
+            return;
+        }
+
+        bool ok;
+        using (Watch?.Begin(ActivityStage.LocalCheck, "保存先", "保存先に届くかの確認"))
+        {
+            ok = reachable();
+        }
+
+        if (!ok)
+        {
+            throw new LocalDestinationUnavailableException("保存先に届きません (ドライブが外れているか、共有が切れています)。");
+        }
+    }
+
+    private async Task ScanLoopAsync(ISftpSession session, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            EnsureDestinationReachable();
+
+            var startedAt = _time.GetTimestamp();
+            var completed = await ScanCoreAsync(session, cancellationToken).ConfigureAwait(false);
+            var finishedAt = _time.GetTimestamp();
+            var duration = _time.GetElapsedTime(startedAt, finishedAt);
+
+            // 次の走査までの待ちは、走査そのものの時間から決める。取得した後の内容の読み直しは、その待ちの中で行う
+            // (読み直しに時間がかかっても、休みを延ばして新しい画像の発見を遅らせない)。
+            var (normalWait, earlyWait) = ComputeWaits(duration, _options.ScanInterval, _tracker.CurrentStabilityInterval, _slowListing);
+            normalWait = _fast.StretchWait(normalWait, duration);
+            BeginAuxiliaryCounts();
+            if (completed)
+            {
+                await RunAuxiliaryChecksAsync(session, cancellationToken).ConfigureAwait(false);
+            }
+
+            // 訂正の一覧の書き直しは、保存先だけの処理。一覧に失敗していても (リモートのフォルダが片付けられた後など) 行う。
+            EnsureDestinationReachable();
+            RetryLocalRecords();
+            LogScanSummary(normalWait, Min(normalWait, earlyWait));
+
+            var waited = _time.GetElapsedTime(finishedAt);
+            while (true)
+            {
+                var target = _tracker.HasBulkConfirmationsPending() ? earlyWait : normalWait;
+                if (waited >= target)
+                {
+                    break;
+                }
+
+                var step = Min(target - waited, ConfirmTick);
+                await Task.Delay(step, _time, cancellationToken).ConfigureAwait(false);
+                waited = _time.GetElapsedTime(finishedAt);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 走査が終わってから次の走査を始めるまでの待ち時間 (ふつうのとき / 安定待ちが大量にあって早めるとき)。
+    /// </summary>
+    /// <remarks>
+    /// 走査が長引いても重ねて始めず、直前の走査時間の半分は必ず空ける (サーバーへの負荷が全体の 2/3 を超えない)。
+    /// この休みは、ふつうは 30 秒で頭打ちにする。一覧を作るのが遅いサーバーと判定したときは頭打ちにしない —
+    /// 走査に数分かかるサーバーで 30 秒しか休まないと、ほぼ休みなく一覧を作らせ続けることになる。
+    /// 早めるときも、設定した間隔の半分と上の休みよりは詰めない。したがって、走査時間が設定の間隔を超えているときは、
+    /// 早めるときの待ちもふつうの待ち (= 上の休み) と同じになり、早まらない (特別な分岐は要らない)。
+    /// </remarks>
+    internal static (TimeSpan Normal, TimeSpan Early) ComputeWaits(TimeSpan duration, TimeSpan scanInterval, TimeSpan stability, bool slowListing)
+    {
+        var half = duration.Ticks / 2;
+        var breather = TimeSpan.FromTicks(slowListing ? half : Math.Min(half, TimeSpan.FromSeconds(30).Ticks));
+        var normal = Max(scanInterval - duration, breather);
+
+        // 初回の走査などで安定待ちが大量にあるときは、次の走査を早めてまとめて確認する。
+        // 早めるといっても、設定した間隔の半分よりは詰めない (走査の頻度が、設定から大きく外れないように)。
+        var early = Max(Max(stability, breather), scanInterval / 2);
+        return (normal, Min(normal, early));
+    }
+
+    /// <summary>
+    /// 走査を 1 回行い、最後まで成功したら、続けて取得した後の内容の読み直しを行う (試験と、単発の呼び出し用)。
+    /// </summary>
+    internal async Task ScanOnceAsync(ISftpSession session, CancellationToken cancellationToken)
+    {
+        if (await ScanCoreAsync(session, cancellationToken).ConfigureAwait(false))
+        {
+            await RunAuxiliaryChecksAsync(session, cancellationToken).ConfigureAwait(false);
+        }
+
+        RetryLocalRecords();
+    }
+
+    /// <summary>
+    /// 1 回の走査の後で、補助の確認 (取得した後の内容の読み直し、取り直しのための内容の見本) に使ってよい時間:
+    /// 走査の間隔の半分か、10 秒の、小さい方。
+    /// </summary>
+    /// <remarks>
+    /// 補助の確認は、一覧を読み終えた後、次の一覧の前に、同じ流れの中で行う。サーバーの応答が遅いと、ここで何十秒も待ってしまい、
+    /// その間は新しい画像に気付けない。そこで、この時間を過ぎたら新しい読み取りを始めず、残りは次の走査の後へ回す
+    /// (始めていた読み取りは、1 件ごとの期限まで待つ。途中で打ち切ると、遅いサーバーでは 1 件も終わらなくなるため)。
+    /// どの回でも、それぞれ少なくとも 1 件は読むので、後回しが続いても止まりはしない。
+    /// </remarks>
+    internal static TimeSpan AuxiliaryBudget(TimeSpan scanInterval) =>
+        Min(TimeSpan.FromTicks(Math.Max(1, scanInterval.Ticks / 2)), TimeSpan.FromSeconds(10));
+
+    private bool _auxiliaryDeferLogged;
+
+    /// <summary>走査の後の、補助の確認をまとめて行う (時間の予算の中で)。</summary>
+    private async Task RunAuxiliaryChecksAsync(ISftpSession session, CancellationToken cancellationToken)
+    {
+        var begunAt = _time.GetTimestamp();
+        var budget = AuxiliaryBudget(_options.ScanInterval);
+
+        // 内容の読み直しに使うのは、予算の半分まで。残りは、取り直しのための見本に取っておく
+        // (読み直しが早く済めば、その分も見本に使える)。
+        var deferred = await RecheckContentsAsync(session, begunAt, budget / 2, cancellationToken).ConfigureAwait(false);
+        StartAutoRefetches();
+        deferred += await ProbeRefetchesAsync(session, begunAt, budget, cancellationToken).ConfigureAwait(false);
+        Volatile.Write(ref _auxiliaryDeferred, deferred);
+        _auxDeferredCount = deferred;
+        _auxRan = _auxSame + _auxDifferent + _auxUnavailable + _auxProbes + deferred > 0;
+        Interlocked.Exchange(ref _auxTicks, _time.GetElapsedTime(begunAt).Ticks);
+        if (deferred > 0 && !_auxiliaryDeferLogged)
+        {
+            _auxiliaryDeferLogged = true;
+            _log.Warn($"サーバーの応答が遅く、走査のたびに行う補助の確認 (取得した後の内容の読み直しなど) が {budget.TotalSeconds:0.#} 秒の枠に収まりません。"
+                + "新しい画像の発見を遅らせないよう、残りは次の機会に回します (確かめ切れていない件数は、状況に出ます)。");
+        }
+    }
+
+    /// <summary>補助の確認の 1 件を、いま始めてよいか (その回の 1 件目は、時間に関わらず始める)。</summary>
+    private bool MayStartAuxiliary(ref int started, long begunAt, TimeSpan allowance) =>
+        Interlocked.Increment(ref started) == 1 || _time.GetElapsedTime(begunAt) < allowance;
+
+    private int _auxiliaryDeferred;
+
+    /// <summary>
+    /// 直近の走査の後の補助の確認 (取得した後の内容の読み直し、取り直しのための内容の見本) で、時間の予算を使い切ったために
+    /// 次の機会へ回した件数 (回していなければ 0)。
+    /// </summary>
+    public int AuxiliaryChecksDeferred => Volatile.Read(ref _auxiliaryDeferred);
+
+    private bool _correctionsUnwrittenLogged;
+
+    /// <summary>
+    /// 走査のたびの、保存先だけの後始末: 照合して採用した既存ファイルの知らせと、訂正の一覧に書けなかった差し替えの書き直し。
+    /// サーバーには問い合わせない。入れ替えから手を引いた版 (pending) には触れない (自動では試し直さない)。
+    /// </summary>
+    private void RetryLocalRecords()
+    {
+        // 照合して採用した既存ファイルの知らせのうち、まだ出していない分 (まとめて 1 行)。
+        if (_tracker.TakeAdoptionSummary() is { } adopted)
+        {
+            _log.Info(adopted.ToString());
+        }
+
+        if (_store is null)
+        {
+            return;
+        }
+
+        // 訂正の一覧の書き出しは、保存先が固まると戻らない。見張りに出す。
+        using var activity = Watch?.Begin(ActivityStage.CorrectionRetry, "保存先", "訂正の一覧の書き直し");
+
+        // 訂正の一覧に書けなかった差し替えを、書き直す (解析ソフトが一覧を開いていた、など)。
+        _store.RetryUnwrittenCorrections();
+        var unwritten = _store.UnwrittenCorrectionCount;
+        if (unwritten > 0 && !_correctionsUnwrittenLogged)
+        {
+            _correctionsUnwrittenLogged = true;
+            _log.Error($"要対応: 完成名を差し替えた {unwritten:N0} 件を、訂正の一覧 ({_store.CorrectionsPath}) に書けていません (ほかのプログラムが開いているか、保存先に書けません)。"
+                + "解析の側には、差し替えたことが伝わっていません。書けるようになるまで、走査のたびに書き直します。");
+        }
+        else if (unwritten == 0 && _correctionsUnwrittenLogged)
+        {
+            _correctionsUnwrittenLogged = false;
+            _log.Info("訂正の一覧に、書けていなかった差し替えを書きました。");
+        }
+    }
+
+    /// <summary>
+    /// 自動の取り直しで安定待ちにあるものについて、サーバー側の内容の見本 (先頭・中央・末尾) を読む。
+    /// 待ちの始めと終わりの 2 回が同じであって初めて、書き終わったとみなす (大きさと日時が動かなくても、中身を書いている最中のことがある)。
+    /// </summary>
+    /// <remarks>
+    /// 内容の読み直しと同じく、1 件ごとに期限を付け、時間切れと接続断以外の失敗は「読めなかった」として扱う
+    /// (新しい画像の発見と転送を巻き添えにしない)。
+    /// </remarks>
+    /// <returns>時間の予算を使い切ったために、次の機会へ回した件数。</returns>
+    private async Task<int> ProbeRefetchesAsync(ISftpSession session, long begunAt, TimeSpan allowance, CancellationToken cancellationToken)
+    {
+        // 自動の取り直しを止めていても、利用者が指示した取り直しのために読む (同じ確認を通す)。
+        var tickets = _tracker.TakeRefetchProbes();
+        if (tickets.Count == 0)
+        {
+            return 0;
+        }
+
+        var started = 0;
+        var deferred = 0;
+        await Parallel.ForEachAsync(
+            tickets,
+            new ParallelOptions { MaxDegreeOfParallelism = ContentRecheckConcurrency, CancellationToken = cancellationToken },
+            async (ticket, token) =>
+            {
+                if (!MayStartAuxiliary(ref started, begunAt, allowance))
+                {
+                    // 時間の予算を使い切った。この見本は読まず、次の走査の後に回す (読めなかった、とは数えない)。
+                    Interlocked.Increment(ref deferred);
+                    return;
+                }
+
+                ContentSample[]? samples = null;
+                using var limit = new CancellationTokenSource(ContentRecheckTimeout, _time);
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, limit.Token);
+                try
+                {
+                    samples = await ReadSamplesAsync(session, ticket.File.Name, ticket.Size, linked.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                {
+                    // この 1 件が期限を過ぎた。
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException and not SftpConnectionLostException and not OutOfMemoryException)
+                {
+                    // 読めなかった。
+                }
+
+                Interlocked.Increment(ref _auxProbes);
+                Report(ticket.File.Name, _tracker.ApplyRefetchProbe(ticket, samples));
+            }).ConfigureAwait(false);
+        return deferred;
+    }
+
+    /// <summary>サーバー側のファイルの、先頭・中央・末尾の見本を読む。読めなければ (短い・無い) null。</summary>
+    private async Task<ContentSample[]?> ReadSamplesAsync(ISftpSession session, string name, long size, CancellationToken cancellationToken)
+    {
+        var ranges = ContentSampler.RangesFor(size);
+        var data = await session.ReadRangesAsync(PathOf(name), ranges, cancellationToken).ConfigureAwait(false);
+        if (data is null || data.Length != ranges.Length)
+        {
+            return null;
+        }
+
+        var samples = new ContentSample[ranges.Length];
+        for (var i = 0; i < ranges.Length; i++)
+        {
+            if (data[i].Length != ranges[i].Length)
+            {
+                return null;
+            }
+
+            samples[i] = new ContentSample(ranges[i].Offset, ranges[i].Length, ContentSampler.HashOf(data[i]));
+        }
+
+        return samples;
+    }
+
+    private int _autoRefetchLogged;
+    private int _revertLogged;
+
+    /// <summary>
+    /// 取得した後でサーバー側が変わったと分かったファイルのうち、自動の取り直しの時刻が来たものを、取り直しの経路へ入れる。
+    /// 変化の検出 (一覧の見比べ、リンクの確かめ直し、内容の読み直し) が済んだ後で呼ぶ。
+    /// </summary>
+    private void StartAutoRefetches()
+    {
+        // 自動の取り直しを止めていても呼ぶ: 利用者が指示した取り直しを保留した知らせも、ここで受け取る
+        // (止めているときは、始める予定が無いので、何も始まらない)。
+        var batch = _tracker.StartDueAutoRefetches();
+        foreach (var name in batch.Started)
+        {
+            const int Limit = 20;
+            if (++_autoRefetchLogged <= Limit)
+            {
+                _log.Warn($"{name} を自動で取り直します (サーバー側が、取得した後で変わっていたため。書き終わったことを確かめてから転送し、古い方は消さずに退避します)。");
+            }
+            else if (_autoRefetchLogged == Limit + 1)
+            {
+                _log.Warn("自動で取り直すファイルが多いため、以降は取り直しの開始を個別に記録しません (結果は 1 件ずつ記録します)。");
+            }
+        }
+
+        foreach (var name in batch.GivenUp)
+        {
+            _metrics.ErrorOccurred();
+            _log.Error($"{name} は、自動で {FileStateTracker.AutoRefetchLimit} 回取り直した後も、サーバー側で変わり続けています。自動の取り直しをやめました (画面の「要確認」の一覧から、手動で取り直せます)。");
+        }
+
+        foreach (var name in batch.Reverted)
+        {
+            const int Limit = 20;
+            if (++_revertLogged <= Limit)
+            {
+                _log.Info($"{name}: サーバー側が、取得したときの大きさと更新日時に戻ったので、取り直しを取りやめました (手元の版は、そのままです)。");
+            }
+            else if (_revertLogged == Limit + 1)
+            {
+                _log.Info("取り直しを取りやめたファイルが多いため、以降は個別に記録しません。");
+            }
+        }
+
+        const int HeldLogLimit = 20;
+        var heldLogged = 0;
+        foreach (var (name, note) in batch.Held)
+        {
+            // 自動では置き換えなかった。理由を残し、利用者の確認に回す (一度に多いときは、先頭の分だけを 1 件ずつ記録する)。
+            _metrics.ErrorOccurred();
+            if (++heldLogged <= HeldLogLimit)
+            {
+                _log.Error($"要確認: {name} — {note}");
+            }
+        }
+
+        if (heldLogged > HeldLogLimit)
+        {
+            _log.Error($"要確認: ほか {heldLogged - HeldLogLimit:N0} 件も、自動では置き換えていません (理由は、画面の「要確認」の一覧にあります)。");
+        }
+
+        if (batch.SuspendedCount > 0)
+        {
+            _metrics.ErrorOccurred();
+            _log.Error($"自動の取り直しを止めました (この監視の間): {batch.SuspendReason}。全件を取り直すと、退避した古い版で保存先が大きく膨らむためです。"
+                + $"まだ取り直していない {batch.SuspendedCount:N0} 件を含め、変わったファイルは画面の「要確認」の一覧に残っています。確認し、必要なら手動で取り直してください。");
+        }
+    }
+
+    /// <summary>走査の本体 (一覧、リンク、種別不明の確認、走査の成功の記録まで)。</summary>
+    /// <returns>最後まで成功したら true。</returns>
+    private async Task<bool> ScanCoreAsync(ISftpSession session, CancellationToken cancellationToken)
+    {
+        long scanId;
+        lock (_scanIdGate)
+        {
+            scanId = ++_scanId;
+        }
+
+        var startedAt = _time.GetTimestamp();
+        var collected = _fast.WantsListingEntries ? new List<RemoteEntry>() : null;
+        var listingTime = TimeSpan.Zero;
+
+        // 走査のあいだ、自分の転送が動いていたか (一覧の時間が、回線の取り合いで延びていないかの材料)。
+        var transferring = _tracker.GetCounts().Downloading > 0;
+        var entries = 0;
+        var matched = 0;
+        var skippedLinks = 0;
+        var linkCount = 0;
+        var unresolvedLinks = 0;
+        Dictionary<string, LinkResolutionTicket>? links = null;
+        HashSet<string>? listedLinks = null;
+        HashSet<string>? deferredLinks = null;
+        SortedSet<string>? unknown = null;
+        var listed = false;
+        var listingDepth = 1;
+        var unknownUntracked = 0;
+        var unknownDeferred = 0;
+        _metrics.ScanStarted();
+
+        try
+        {
+            listingDepth = _fast.ListingDepth(ListingDepth, _profile.SlowListing);
+            await foreach (var entry in session.ListDirectoryAsync(_remoteDirectory, listingDepth, cancellationToken).ConfigureAwait(false))
+            {
+                entries++;
+                collected?.Add(entry);
+
+                if (entry.Kind == RemoteEntryKind.Symlink && _filter.IsMatch(entry.Name))
+                {
+                    if (!_options.FollowSymlinks)
+                    {
+                        // 既定ではリンクは取らない。黙って無視せず、件数を数えて後で知らせる。
+                        skippedLinks++;
+                        continue;
+                    }
+
+                    // 同じ名前を二度問い合わせない。通常ファイルの完全な一覧属性があればそちらを採る。
+                    if (_tracker.SawRegularFile(entry.Name, scanId) || !(listedLinks ??= new(StringComparer.Ordinal)).Add(entry.Name))
+                    {
+                        continue;
+                    }
+
+                    // 一覧で分かるのはリンクそのものの属性だけ。リンクの先の大きさと更新日時は、あとでまとめて問い合わせる。
+                    // 転送待ち以降のものは、ここでは「見えた」とだけ記録する (取得済みのものは、一覧の後で選んで確かめ直す)。
+                    matched++;
+                    linkCount++;
+                    _metrics.ScanProgressed(matched);
+                    if (_tracker.DeferUnresolvedLink(entry.Name, scanId))
+                    {
+                        (deferredLinks ??= new(StringComparer.Ordinal)).Add(entry.Name);
+                    }
+                    else if (_tracker.DeferOldLink(entry.Name, scanId))
+                    {
+                        // リンクの先が、指定の日時より前と分かっている。間隔を空けて確かめ直す (毎回は問い合わせない)。
+                    }
+                    else if (_tracker.NoteLinkSeen(entry.Name, scanId, out var ticket))
+                    {
+                        (links ??= new(StringComparer.Ordinal)).Add(entry.Name, ticket);
+                    }
+
+                    continue;
+                }
+
+                // ディレクトリ、"." と ".."、対象外の名前は取らない。
+                if (entry.Kind != RemoteEntryKind.File || !_filter.IsMatch(entry.Name))
+                {
+                    if (entry.Kind == RemoteEntryKind.Unknown && _filter.IsMatch(entry.Name) && listedLinks?.Contains(entry.Name) != true)
+                    {
+                        (unknown ??= new(StringComparer.Ordinal)).Add(entry.Name);
+                        _tracker.MarkSeen(entry.Name, scanId);
+                    }
+
+                    continue;
+                }
+
+                if (listedLinks?.Remove(entry.Name) == true)
+                {
+                    links?.Remove(entry.Name);
+                    deferredLinks?.Remove(entry.Name);
+                    linkCount--;
+                }
+                else
+                {
+                    matched++;
+                }
+
+                _metrics.ScanProgressed(matched);
+                Report(entry.Name, _tracker.Observe(entry, scanId));
+            }
+
+            listed = true;
+            listingTime = session.LastListing?.Total ?? _time.GetElapsedTime(startedAt);
+            ListingSucceeded(listingDepth);
+            if (unknown is { Count: > 0 })
+            {
+                // 一覧で種別を省く機器には LSTAT で確かめる (新着を先に、上限つきで)。
+                var (probed, untracked, deferred) = await ProbeUnknownAsync(session, unknown, cancellationToken).ConfigureAwait(false);
+                unknownDeferred = deferred;
+                foreach (var (name, found) in probed)
+                {
+                    if (found is not { } entry || entry.Kind == RemoteEntryKind.Unknown)
+                    {
+                        continue;
+                    }
+
+                    unknown.Remove(name);
+                    if (entry.Kind == RemoteEntryKind.File)
+                    {
+                        matched++;
+                        Report(name, _tracker.Observe(entry, scanId));
+                    }
+                    else if (entry.Kind == RemoteEntryKind.Symlink && _options.FollowSymlinks)
+                    {
+                        // 一覧のループの中のリンクと同じ扱い (同じ名前を二度問い合わせない、読めないものは間隔を空ける)。
+                        if ((listedLinks ??= new(StringComparer.Ordinal)).Add(name))
+                        {
+                            matched++;
+                            linkCount++;
+                            if (_tracker.DeferUnresolvedLink(name, scanId))
+                            {
+                                (deferredLinks ??= new(StringComparer.Ordinal)).Add(name);
+                            }
+                            else if (_tracker.DeferOldLink(name, scanId))
+                            {
+                                // リンクの先が、指定の日時より前と分かっている。間隔を空けて確かめ直す。
+                            }
+                            else if (_tracker.NoteLinkSeen(name, scanId, out var ticket))
+                            {
+                                (links ??= new(StringComparer.Ordinal)).Add(name, ticket);
+                            }
+                        }
+                    }
+                    else if (entry.Kind == RemoteEntryKind.Symlink)
+                    {
+                        skippedLinks++;
+                    }
+                }
+
+                // 取得を保留しているのは、確かめた後も種別が分からず、追跡を始められていないものだけ
+                // (追跡済みの名前は、一覧で種別が省かれていても取得の対象になっている)。
+                unknownUntracked = untracked.Count(unknown.Contains);
+                matched += unknown.Count;
+                _metrics.ScanProgressed(matched);
+            }
+
+            unresolvedLinks = deferredLinks?.Count ?? 0;
+            var early = links is not null && links.Count >= LinkConcurrency * 4
+                ? _tracker.TakeLinkRechecks(scanId)
+                : null;
+            if (links is not null && early is { Count: > 0 })
+            {
+                // 長い初期走査でも、既に取得済みのリンクの確認には独立した少数の枠を残す。
+                var recheckSlots = Math.Max(1, LinkConcurrency / 4);
+                var rechecks = RecheckCompletedLinksAsync(session, early, recheckSlots, cancellationToken);
+                var resolutions = ResolveLinksAsync(session, links.Values, LinkConcurrency - recheckSlots, cancellationToken);
+                await Task.WhenAll(rechecks, resolutions).ConfigureAwait(false);
+                unresolvedLinks += await resolutions.ConfigureAwait(false);
+            }
+            else
+            {
+                if (links is not null)
+                {
+                    unresolvedLinks += await ResolveLinksAsync(session, links.Values, LinkConcurrency, cancellationToken).ConfigureAwait(false);
+                }
+
+                // 確かめ直すかどうかは「この走査でリンクを数えたか」ではなく「追跡中のリンクがあるか」で決まる
+                // (無ければ TakeLinkRechecks は何も選ばず、通常のファイルだけのフォルダでは何も問い合わせない)。
+                // 一覧が種別を省く機器では、取得済みのリンクも種別不明として出るので、この走査で数えたリンクが 0 件でも確かめ直す。
+                await RecheckCompletedLinksAsync(session, _tracker.TakeLinkRechecks(scanId), LinkConcurrency, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (RemoteNotFoundException ex)
+        {
+            ScanFailed(RemoteDirectoryState.Missing, $"リモートディレクトリ {_remoteDirectory} がまだありません。現れるまで待ちます。", ex, scanId, _time.GetElapsedTime(startedAt));
+            return false;
+        }
+        catch (RemoteAccessDeniedException ex)
+        {
+            ScanFailed(RemoteDirectoryState.AccessDenied, $"リモートディレクトリ {_remoteDirectory} を読む権限がありません。", ex, scanId, _time.GetElapsedTime(startedAt));
+            return false;
+        }
+        catch (RemoteOperationException ex)
+        {
+            // 途中までの観測は活かすが、見えなかったファイルを「消えた」とはみなさない (CompleteScan を呼ばない)。
+            if (!listed)
+            {
+                PipelineRaiseFailed();
+            }
+
+            _log.Debug($"走査 #{scanId}: 一覧の途中までに {DiagnosticText.Count(entries)} 項目を受け取っていた (一覧を読み終えた {DiagnosticText.YesNo(listed)}、深さ {listingDepth})");
+            ScanFailed(RemoteDirectoryState.Failed, $"一覧取得に失敗しました: {ex.Message}", ex, scanId, _time.GetElapsedTime(startedAt));
+            return false;
+        }
+        catch (SftpConnectionLostException ex) when (!listed)
+        {
+            // 一覧の途中で接続が切れた。上げた深さのせいかどうかは分からないが、疑わしいので設定値へ戻しておく。
+            _log.Debug($"走査 #{scanId}: 一覧の途中で接続が使えなくなった ({DiagnosticText.Count(entries)} 項目を受け取った後、{DiagnosticText.Ms(_time.GetElapsedTime(startedAt))}、深さ {listingDepth}): {DiagnosticText.OneLine(ex.Message)}");
+            PipelineRaiseFailed();
+            ListingDropped(listingDepth);
+            throw;
+        }
+
+        if (_store?.TakeHistoryProblem() is { } historyProblem)
+        {
+            _metrics.ErrorOccurred();
+            _log.Error($"取得履歴を書き込めません ({historyProblem})。保存先の空き容量と書き込み権限を確認してください。");
+        }
+
+        SkippedSymlinks = skippedLinks;
+        if (skippedLinks > 0 && !_skippedLinksLogged)
+        {
+            _skippedLinksLogged = true;
+            _log.Warn($"対象の名前に合うシンボリックリンクが {skippedLinks:N0} 件ありますが、取得していません。リンクの先のファイルを取得するには、[設定] の「取得元と保存先」で「シンボリックリンクも取得する」を有効にしてください。");
+        }
+
+        Symlinks = linkCount;
+        UnresolvedSymlinks = unresolvedLinks;
+
+        // 作られたばかりで先がまだ無いリンクは、すぐに読めるようになる。何回か続けて読めないときだけ知らせる。
+        _unresolvedStreak = unresolvedLinks > 0 ? _unresolvedStreak + 1 : 0;
+        if (_unresolvedStreak == 3 && !_unresolvedLinksLogged)
+        {
+            _unresolvedLinksLogged = true;
+            _log.Warn($"対象の名前に合うシンボリックリンクのうち {unresolvedLinks:N0} 件は、リンクの先を読めないか、先が通常のファイルではないため、取得していません (リンク切れなど)。");
+        }
+
+        UnknownEntries = unknownUntracked;
+        UnknownDeferred = unknownDeferred;
+        ReportUnknown(unknownUntracked, unknownDeferred);
+        var gone = _tracker.CompleteScan(scanId, unknown);
+        var duration = _time.GetElapsedTime(startedAt);
+        _lastScan = new ScanNote(scanId, entries, matched, linkCount, unresolvedLinks, skippedLinks, unknownUntracked, unknownDeferred, gone,
+            listingDepth, listingTime, duration, session.LastListing, transferring);
+        _metrics.ScanSucceeded(duration, entries, matched);
+        _metrics.PipelinedListing = session.LastListingWasPipelined;
+        HadSuccessfulScan = true;
+        UpdateServerProfile(session.LastListing, linkCount, duration, transferring || _tracker.GetCounts().Downloading > 0);
+        _fast.ListingCompleted(collected, listingTime);
+
+        if (DirectoryState != RemoteDirectoryState.Ok)
+        {
+            if (DirectoryState is RemoteDirectoryState.Missing or RemoteDirectoryState.AccessDenied or RemoteDirectoryState.Failed)
+            {
+                _log.Info($"リモートディレクトリ {_remoteDirectory} を読めるようになりました。");
+            }
+
+            DirectoryState = RemoteDirectoryState.Ok;
+            _lastReportedState = RemoteDirectoryState.Ok;
+        }
+
+        if (!_firstScanLogged)
+        {
+            _firstScanLogged = true;
+            var counts = _tracker.GetCounts();
+            var mode = session.LastListingWasPipelined ? $"先行発行 (上限 {_options.ListPipelineDepth})" : "逐次";
+            var linkNote = linkCount > 0 ? $"、うちシンボリックリンク {linkCount:N0} 件" : string.Empty;
+            _log.Info($"最初の走査が終わりました: 対象 {matched:N0} 件 (全 {entries:N0} 項目{linkNote})、{duration.TotalSeconds:F2} 秒、一覧取得は{mode}。取得済み {counts.Completed:N0} 件、未取得 {counts.Pending:N0} 件。");
+            if (_tracker.ModifiedSinceUtc is { } since)
+            {
+                _log.Info($"更新日時が指定の日時 ({ModifiedSince.Text(since)}) より前のファイル {counts.OlderThanSince:N0} 件は、取得していません (設定の「指定した日時以降のファイルだけ取得する」)。");
+            }
+            if (linkCount > 0)
+            {
+                _log.Info("シンボリックリンクは、リンクの先のファイルを取得します。リンクの先の大きさと更新日時は 1 件ずつ問い合わせるので、最初の走査には件数に応じた時間がかかります。");
+            }
+            if (counts.AdoptedWithoutHistory > 0)
+            {
+                _log.Warn($"履歴に無い既存ファイル {counts.AdoptedWithoutHistory:N0} 件を、名前・サイズ・更新日時の一致を根拠に取得済みとして扱いました (中身は未検証)。");
+            }
+
+            if (counts.NeedsAttention > 0)
+            {
+                _log.Warn($"要確認のファイルが {counts.NeedsAttention:N0} 件あります。画面の「要確認」で理由を確認してください。");
+            }
+        }
+
+        if (gone > 0)
+        {
+            _log.Info($"リモートから消えた未取得ファイル {gone:N0} 件の追跡をやめました。");
+        }
+
+        return true;
+    }
+
+    /// <summary>種別不明の名前を個別に確かめる時間の区切り。走査 1 回が、設定した間隔を大きく超えて長引かないようにする。</summary>
+    private TimeSpan UnknownProbeTimeBox =>
+        Max(TimeSpan.FromSeconds(2), Min(_options.ScanInterval, TimeSpan.FromSeconds(30)));
+
+    /// <summary>
+    /// 一覧で種別の分からなかった名前を、LSTAT で個別に確かめる。全件を毎回は確かめられないので、順番を付けて上限まで問い合わせる:
+    /// <list type="number">
+    /// <item>追跡していない、まだ一度も確かめていない名前 (新着の候補) — 最優先。名前順。</item>
+    /// <item>完成の確認を待っている名前 (安定待ち) — 次。前回の続きから順繰り。</item>
+    /// <item>それ以外 (取得済み・転送待ち、確かめても種別が分からなかった・対象でなかった名前、リンクと分かっている名前) — 残りの枠で、前回の続きから順繰り。</item>
+    /// </list>
+    /// </summary>
+    /// <remarks>
+    /// 前に確かめて種別が分かっている名前は、確かめなかった走査でもその種別で扱う (結果に含めて返す):
+    /// リンクは、種別の分かる一覧に出たリンクと同じ経路へ流す (先の属性は STAT で取るので、LSTAT を毎回は要らない)。
+    /// フォルダなどは対象から外す。種別が後で変わっていても、順繰りの確かめ直しで気付く。
+    /// 取得済みの名前まで同じ順番で回すと、新着が初めて確かめられるまで「種別不明の総数 ÷ 枠」回の走査がかかり、
+    /// 件数が増えるほど遅れる。新着を先にすれば、新着が枠を超えない限り、次の走査で確かめられる。
+    /// 上限は件数 (<see cref="UnknownProbeLimit"/>) と時間 (<see cref="UnknownProbeTimeBox"/>) の両方で掛ける。
+    /// 時間の区切りを過ぎたら新しい問い合わせを出さず、残りは次の走査へ回す。
+    /// </remarks>
+    /// <returns>
+    /// Probed: 確かめた名前と結果 (読めなかった・無かったものは null)。前に分かった種別で扱う名前も、種別だけを入れて含める。
+    /// Untracked: 追跡していなかった名前。
+    /// Deferred: 上限か時間の区切りのために確かめられなかった、新着の候補と確認待ちの件数。
+    /// </returns>
+    private async Task<(List<(string Name, RemoteEntry? Entry)> Probed, HashSet<string> Untracked, int Deferred)> ProbeUnknownAsync(
+        ISftpSession session, SortedSet<string> unknown, CancellationToken cancellationToken)
+    {
+        // もう一覧に種別不明として出ていない名前 (消えた・種別が分かるようになった) は忘れる。次に現れたら新着として扱う。
+        foreach (var gone in _probedUnknown.Keys.Where(name => !unknown.Contains(name)).ToArray())
+        {
+            _probedUnknown.Remove(gone);
+        }
+
+        var untracked = new HashSet<string>(StringComparer.Ordinal);
+        var fresh = new List<string>();
+        var waiting = new List<string>();
+        var rest = new List<string>();
+        foreach (var name in unknown)
+        {
+            var priority = _tracker.UnknownProbePriority(name);
+            if (priority == 0)
+            {
+                untracked.Add(name);
+            }
+
+            if (name is "." or ".." || name.IndexOfAny(['/', '\\', '\0']) >= 0)
+            {
+                // パスとして問い合わせられない名前。確かめずに保留のままにする。
+                continue;
+            }
+
+            var probedBefore = _probedUnknown.TryGetValue(name, out var knownKind);
+            if (probedBefore && knownKind == RemoteEntryKind.Symlink && _options.FollowSymlinks)
+            {
+                // リンクと分かっている。先の属性は STAT で取るので、LSTAT は種別の確かめ直し (順繰り) だけでよい。
+                rest.Add(name);
+            }
+            else if (priority == 1)
+            {
+                waiting.Add(name);
+            }
+            else if (priority == 0 && (!probedBefore || knownKind == RemoteEntryKind.File))
+            {
+                // まだ確かめていない名前。通常ファイルと分かっていたのに追跡から外れた名前 (一度消えた) も、すぐ確かめ直す。
+                fresh.Add(name);
+            }
+            else
+            {
+                rest.Add(name);
+            }
+        }
+
+        var rotation = Math.Clamp(UnknownProbeLimit - fresh.Count - waiting.Count, UnknownRotationMin, UnknownRotationMax);
+        var urgent = UnknownProbeLimit - rotation;
+        var batch = new List<string>(Math.Min(UnknownProbeLimit, unknown.Count));
+        batch.AddRange(fresh.Take(urgent));
+        var freshTaken = batch.Count;
+        batch.AddRange(Rotate(waiting, _lastWaitingProbe).Take(urgent - freshTaken));
+        var urgentTaken = batch.Count;
+        batch.AddRange(Rotate(rest, _lastUnknownProbe).Take(rotation));
+
+        var results = new RemoteEntry?[batch.Count];
+        var done = new bool[batch.Count];
+        var begunAt = _time.GetTimestamp();
+        var timeBox = UnknownProbeTimeBox;
+        await Parallel.ForEachAsync(
+            Enumerable.Range(0, batch.Count),
+            new ParallelOptions { MaxDegreeOfParallelism = LinkConcurrency, CancellationToken = cancellationToken },
+            async (index, token) =>
+            {
+                if (_time.GetElapsedTime(begunAt) >= timeBox)
+                {
+                    // 時間の区切りを過ぎた。新しい問い合わせは出さない (残りは次の走査で)。
+                    return;
+                }
+
+                try
+                {
+                    results[index] = await session.GetAttributesAsync(PathOf(batch[index]), token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is RemoteOperationException or RemoteAccessDeniedException or RemoteNotFoundException)
+                {
+                    // 1 件を読めなくても走査全体は失敗にしない。種別不明のまま残り、順繰りの枠でまた確かめる。
+                }
+
+                done[index] = true;
+            }).ConfigureAwait(false);
+
+        var probed = new List<(string Name, RemoteEntry? Entry)>(batch.Count);
+        var answered = new HashSet<string>(StringComparer.Ordinal);
+        var urgentDone = 0;
+        for (var i = 0; i < batch.Count; i++)
+        {
+            if (!done[i])
+            {
+                continue;
+            }
+
+            var name = batch[i];
+            probed.Add((name, results[i]));
+            if (results[i] is { Kind: not RemoteEntryKind.Unknown } found)
+            {
+                _probedUnknown[name] = found.Kind;
+                answered.Add(name);
+            }
+            else
+            {
+                // 読めなかった・分からなかった。前に分かった種別があれば、それは捨てない (一時的な失敗で忘れない)。
+                _probedUnknown.TryAdd(name, RemoteEntryKind.Unknown);
+            }
+
+            if (i < urgentTaken)
+            {
+                urgentDone++;
+                if (i >= freshTaken)
+                {
+                    _lastWaitingProbe = name;
+                }
+            }
+            else
+            {
+                _lastUnknownProbe = name;
+            }
+        }
+
+        // この走査で答えを得られなかった名前のうち、前に種別が分かっているものは、その種別で扱う。
+        foreach (var name in rest)
+        {
+            if (answered.Contains(name) || !_probedUnknown.TryGetValue(name, out var kind))
+            {
+                continue;
+            }
+
+            if (kind == RemoteEntryKind.Symlink
+                || (kind is RemoteEntryKind.Directory or RemoteEntryKind.Other && untracked.Contains(name)))
+            {
+                probed.Add((name, new RemoteEntry(name, -1, DateTime.MinValue, kind)));
+            }
+        }
+
+        return (probed, untracked, fresh.Count + waiting.Count - urgentDone);
+    }
+
+    /// <summary>名前順の並びを、前回最後に確かめた名前の次から始まるように回す (先頭の同じ名前だけを毎回調べないため)。</summary>
+    private static IEnumerable<string> Rotate(List<string> names, string? last) =>
+        last is null
+            ? names
+            : names.Where(n => string.CompareOrdinal(n, last) > 0).Concat(names.Where(n => string.CompareOrdinal(n, last) <= 0));
+
+    /// <summary>種別不明のために保留しているもの・確かめ切れていないものを知らせる。解消するまで、間隔を空けて繰り返す。</summary>
+    private void ReportUnknown(int untracked, int deferred)
+    {
+        if (untracked == 0 && deferred == 0)
+        {
+            // 解消した。次に現れたときは、間隔を待たずにすぐ知らせる。
+            _unknownLogged = false;
+            return;
+        }
+
+        var now = _time.GetTimestamp();
+        if (_unknownLogged && _time.GetElapsedTime(_unknownLoggedAt, now) < UnknownLogInterval)
+        {
+            return;
+        }
+
+        _unknownLogged = true;
+        _unknownLoggedAt = now;
+        var message = untracked > 0
+            ? $"対象のうち種別または属性が不明なものが {untracked:N0} 件あります。個別に確認できるまで取得を保留します。"
+            : "一覧に種別または属性が含まれない対象を、個別に確認しています。";
+        if (deferred > 0)
+        {
+            message += $" {deferred:N0} 件は、1 回の走査で個別に確認する上限 ({UnknownProbeLimit:N0} 件・{UnknownProbeTimeBox.TotalSeconds:F0} 秒) を超えたため、次の走査以降に順に確認します (その分、取得が遅れます)。";
+        }
+
+        _log.Warn(message);
+    }
+
+    /// <summary>
+    /// まだ取得していないリンクについて、リンクの先の属性をまとめて問い合わせ、観測として反映する。
+    /// 1 件ずつの問い合わせになるので、同時に何本か並べて往復遅延の影響を抑える。
+    /// </summary>
+    /// <returns>先を読めなかった・通常のファイルではなかったリンクの件数。</returns>
+    private async Task<int> ResolveLinksAsync(ISftpSession session, IReadOnlyCollection<LinkResolutionTicket> links, int concurrency, CancellationToken cancellationToken)
+    {
+        var unresolved = 0;
+        await Parallel.ForEachAsync(
+            links,
+            new ParallelOptions { MaxDegreeOfParallelism = concurrency, CancellationToken = cancellationToken },
+            async (ticket, token) =>
+            {
+                RemoteEntry? target;
+                try
+                {
+                    target = await session.GetTargetAttributesAsync(PathOf(ticket.Name), token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is RemoteAccessDeniedException or RemoteOperationException)
+                {
+                    target = null;
+                }
+
+                var outcome = _tracker.ApplyLinkResolution(ticket, target, out var failed);
+                Report(ticket.Name, outcome);
+                if (failed)
+                {
+                    Interlocked.Increment(ref unresolved);
+                }
+            }).ConfigureAwait(false);
+        return unresolved;
+    }
+
+    private int LinkConcurrency => Math.Max(ConfirmConcurrency, _options.ListPipelineDepth);
+
+    /// <summary>
+    /// 取得済みのリンクのうち、状態管理が選んだもの (直近のもの・予定の来たもの・順繰りの分) について、
+    /// リンクの先を問い合わせ直し、取得したときから変わっていないかを確かめる。
+    /// </summary>
+    private async Task RecheckCompletedLinksAsync(ISftpSession session, IReadOnlyList<LinkRecheckTicket> tickets, int concurrency, CancellationToken cancellationToken)
+    {
+        if (tickets.Count == 0)
+        {
+            return;
+        }
+
+        await Parallel.ForEachAsync(
+            tickets,
+            new ParallelOptions { MaxDegreeOfParallelism = concurrency, CancellationToken = cancellationToken },
+            async (ticket, token) =>
+            {
+                RemoteEntry? target;
+                try
+                {
+                    target = await session.GetTargetAttributesAsync(PathOf(ticket.File.Name), token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is RemoteAccessDeniedException or RemoteOperationException)
+                {
+                    // 一件の失敗を記録し、次回はほかのリンクに枠を渡す。
+                    target = null;
+                }
+
+                Report(ticket.File.Name, _tracker.ApplyLinkRecheck(ticket, target is { Kind: RemoteEntryKind.File } ? target : null));
+            }).ConfigureAwait(false);
+    }
+
+    private void ScanFailed(RemoteDirectoryState state, string message, Exception? cause = null, long scanId = 0, TimeSpan duration = default)
+    {
+        _log.Debug($"走査 #{scanId} が失敗: {message} ({(cause is null ? "例外なし" : DiagnosticText.Kind(cause))}、{DiagnosticText.Ms(duration)}、同じ状態の続き {DiagnosticText.YesNo(_lastReportedState == state)})");
+        _metrics.ScanFailed();
+        DirectoryState = state;
+        if (_lastReportedState != state)
+        {
+            // 同じ状態が続く間は、走査のたびに同じ警告を繰り返さない。
+            _lastReportedState = state;
+            _log.Warn(message);
+        }
+    }
+
+    private void Report(string name, ObserveOutcome outcome)
+    {
+        const int Limit = 20;
+        CountOutcome(outcome);
+        switch (outcome)
+        {
+            case ObserveOutcome.NeedsAttention:
+                _metrics.ErrorOccurred();
+                if (++_attentionLogged <= Limit)
+                {
+                    _log.Warn($"要確認: {name} — 画面の「要確認」で理由を確認してください。");
+                }
+                else if (_attentionLogged == Limit + 1)
+                {
+                    _log.Warn("要確認のファイルが多いため、以降は個別に記録しません。");
+                }
+
+                break;
+
+            case ObserveOutcome.ChangedAfterCompletion:
+                if (++_changedLogged <= Limit)
+                {
+                    _log.Warn(_options.AutoRefetchChanged
+                        ? $"取得済みの {name} が、リモートで後から変わっています。"
+                        : $"取得済みの {name} が、リモートで後から変わっています (再取得はしません)。");
+                }
+                else if (_changedLogged == Limit + 1)
+                {
+                    _log.Warn("取得後に変わったファイルが多いため、以降は個別に記録しません。");
+                }
+
+                break;
+
+            case ObserveOutcome.ContentChangedAfterCompletion:
+                if (++_changedLogged <= Limit)
+                {
+                    _log.Warn(_options.AutoRefetchChanged
+                        ? $"取得済みの {name} の内容が、リモートで後から変わっています (大きさと更新日時は同じまま。書き込みの途中を取得した恐れがあります)。"
+                        : $"取得済みの {name} の内容が、リモートで後から変わっています (大きさと更新日時は同じまま。書き込みの途中を取得した恐れがあります。再取得はしません)。");
+                }
+                else if (_changedLogged == Limit + 1)
+                {
+                    _log.Warn("取得後に変わったファイルが多いため、以降は個別に記録しません。");
+                }
+
+                break;
+        }
+    }
+
+    private const int ContentRecheckConcurrency = 4;
+
+    /// <summary>内容の読み直し 1 件にかけてよい時間。過ぎたら「比べられなかった」として打ち切る。</summary>
+    internal static readonly TimeSpan ContentRecheckTimeout = TimeSpan.FromSeconds(10);
+
+    private long _contentRecheckTicks;
+    private int _contentAbandonedLogged;
+    private long _contentRecheckMaxTicks;
+
+    /// <summary>直近の内容の読み直しにかかった時間 (走査時間には含めない)。まだ行っていなければ null。</summary>
+    public TimeSpan? LastContentRecheckDuration =>
+        Interlocked.Read(ref _contentRecheckTicks) is var ticks and > 0 ? TimeSpan.FromTicks(ticks) : null;
+
+    /// <summary>この監視の中で、内容の読み直しにかかった時間の最大 (1 回の走査ぶん)。</summary>
+    public TimeSpan MaxContentRecheckDuration => TimeSpan.FromTicks(Interlocked.Read(ref _contentRecheckMaxTicks));
+
+    /// <summary>
+    /// この実行で取得したファイルのうち、状態管理が選んだもの (予定の来たもの、上限つき) について、リモートの先頭・中央・末尾
+    /// (各 4 KiB) を読み、転送したときに取っておいた見本のハッシュと比べる。違っていれば「取得した後で内容が変わった」として知らせる。
+    /// </summary>
+    /// <remarks>
+    /// 最終サイズを先に確保してから中身を書く方式では、大きさも更新日時も変わらないまま中身だけが後から埋まることがある。
+    /// 比べる相手は転送したときの内容で、手元の完成ファイルは読まない (解析ソフトや利用者が手元を書き換えても、誤って知らせない)。
+    /// 画像の形式は見ない。比べられなかったとき (リモートを読めない・無い) は、変わったとは扱わない。
+    /// 1 件あたりの要求は 6 往復 (OPEN、FSTAT、READ × 3、CLOSE)。同時 4 本なので、1 走査の上限 32 件で 48 往復ぶんの時間になる。
+    /// <para>
+    /// 走査の成功を記録した後に行う。読み直しは「取得済みのものの念のための確認」であり、これがうまくいかなくても、
+    /// 新しい画像の発見と転送を止めてはならない。そこで、1 件ごとに期限 (<see cref="ContentRecheckTimeout"/>) を付け、
+    /// 時間切れと、本当の接続断以外の失敗は、すべて「比べられなかった」として扱う — 走査の成否にも、接続にも、進行中の転送にも
+    /// 影響させない。かかった時間は、走査時間とは別に計測する。
+    /// </para>
+    /// </remarks>
+    /// <returns>時間の予算を使い切ったために、次の機会へ回した件数。</returns>
+    private async Task<int> RecheckContentsAsync(ISftpSession session, long begunAt, TimeSpan allowance, CancellationToken cancellationToken)
+    {
+        var deferred = 0;
+        var tickets = _tracker.TakeContentRechecks();
+        if (tickets.Count > 0)
+        {
+            var started = 0;
+            await Parallel.ForEachAsync(
+                tickets,
+                new ParallelOptions { MaxDegreeOfParallelism = ContentRecheckConcurrency, CancellationToken = cancellationToken },
+                async (ticket, token) =>
+                {
+                    if (!MayStartAuxiliary(ref started, begunAt, allowance))
+                    {
+                        // 時間の予算を使い切った。この 1 件は読まず、次の走査の後に回す (比べられなかった、とは数えない)。
+                        Interlocked.Increment(ref deferred);
+                        return;
+                    }
+
+                    ContentComparison result;
+                    using var limit = new CancellationTokenSource(ContentRecheckTimeout, _time);
+                    using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, limit.Token);
+                    try
+                    {
+                        result = await CompareSamplesAsync(session, ticket, linked.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                    {
+                        // この 1 件が期限を過ぎた (停止や走査全体の中断ではない)。
+                        result = ContentComparison.Unavailable;
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException and not SftpConnectionLostException and not OutOfMemoryException)
+                    {
+                        // 想定していない失敗も、読み直しの 1 件が比べられなかっただけとして扱う。
+                        result = ContentComparison.Unavailable;
+                    }
+
+                    switch (result)
+                    {
+                        case ContentComparison.Same:
+                            Interlocked.Increment(ref _auxSame);
+                            break;
+                        case ContentComparison.Different:
+                            Interlocked.Increment(ref _auxDifferent);
+                            _log.Debug($"内容の読み直しで違いを見つけた: {ticket.File.Name} (先頭・中央・末尾の見本のどれかのハッシュが、転送したときと違う)");
+                            break;
+                        default:
+                            Interlocked.Increment(ref _auxUnavailable);
+                            break;
+                    }
+
+                    Report(ticket.File.Name, _tracker.ApplyContentRecheck(ticket, result, out var abandoned));
+                    if (abandoned)
+                    {
+                        Interlocked.Increment(ref _auxAbandoned);
+                        // あきらめたことを記録する (黙ってやめない)。件数が多いときは、個別には繰り返さない。
+                        var count = Interlocked.Increment(ref _contentAbandonedLogged);
+                        if (count <= 20)
+                        {
+                            _log.Warn($"{ticket.File.Name} は、リモートの内容を {FileStateTracker.ContentRecheckAttempts} 回続けて読めなかったため、取得した後の内容の読み直しをあきらめました (変わったとは扱っていません)。");
+                        }
+                        else if (count == 21)
+                        {
+                            _log.Warn("内容の読み直しをあきらめたファイルが多いため、以降は個別に記録しません。");
+                        }
+                    }
+                }).ConfigureAwait(false);
+
+            var spent = Math.Max(1, _time.GetElapsedTime(begunAt).Ticks);
+            Interlocked.Exchange(ref _contentRecheckTicks, spent);
+            if (spent > Interlocked.Read(ref _contentRecheckMaxTicks))
+            {
+                Interlocked.Exchange(ref _contentRecheckMaxTicks, spent);
+            }
+        }
+
+        var stability = _tracker.CurrentStabilityInterval;
+        if (stability > _reportedStability)
+        {
+            // 延ばしたことと理由を、延ばすたびに 1 回ずつ知らせる。
+            var changed = _tracker.GetCounts().ContentChangesDetected;
+            _log.Warn($"取得した後で内容が変わったファイルが {changed:N0} 件ありました。このサーバーは、大きさが確定して見えても書き込みが続いていることがあるので、"
+                + $"以後の安定待ちを {_reportedStability.TotalSeconds:0.#} 秒から {stability.TotalSeconds:0.#} 秒へ自動で延ばしました (新しい画像の取得は、その分だけ遅れます)。");
+            _reportedStability = stability;
+            _stabilityNote = $"取得後に変化した画像があったため、取得前の待ち時間を {stability.TotalSeconds:0.#} 秒に延ばしています";
+        }
+
+        if (!_contentDropsLogged && _tracker.ContentRechecksDropped > 0)
+        {
+            _contentDropsLogged = true;
+            _log.Warn("取得が速く、取得した後の内容の読み直しが追いつきません。リモートの更新日時が新しいものを優先し、古いものの読み直しは省いています。");
+        }
+
+        return deferred;
+    }
+
+    private async Task<ContentComparison> CompareSamplesAsync(ISftpSession session, ContentRecheckTicket ticket, CancellationToken cancellationToken)
+    {
+        var ranges = new (long Offset, int Length)[ticket.Samples.Count];
+        for (var i = 0; i < ranges.Length; i++)
+        {
+            ranges[i] = (ticket.Samples[i].Offset, ticket.Samples[i].Length);
+        }
+
+        byte[][]? remote;
+        try
+        {
+            remote = await session.ReadRangesAsync(PathOf(ticket.File.Name), ranges, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is RemoteAccessDeniedException or RemoteOperationException or RemoteNotFoundException)
+        {
+            // 読めなかった。変わったとも変わっていないとも言えない。
+            return ContentComparison.Unavailable;
+        }
+
+        if (remote is null || remote.Length != ranges.Length)
+        {
+            return ContentComparison.Unavailable;
+        }
+
+        for (var i = 0; i < ranges.Length; i++)
+        {
+            if (remote[i].Length != ranges[i].Length)
+            {
+                // 短くなった (途中までしか読めない)。大きさの変化は、一覧やリンクの確かめ直しの側で拾う。
+                return ContentComparison.Unavailable;
+            }
+        }
+
+        for (var i = 0; i < ranges.Length; i++)
+        {
+            if (!string.Equals(ContentSampler.HashOf(remote[i]), ticket.Samples[i].Hash, StringComparison.Ordinal))
+            {
+                return ContentComparison.Different;
+            }
+        }
+
+        return ContentComparison.Same;
+    }
+
+    private TimeSpan? _roundTrip;
+    private ServerProfile _profile = ServerProfile.Classify(null, null);
+    private ServerProfileKind? _loggedKind;
+    private volatile string? _profileText;
+
+    // 性質ごとの「2 回続いたら採用」: いま採用している値と、それと違う観測が続いた回数。
+    private bool _slowConfirmed;
+    private int _slowStreak;
+    private bool _smallConfirmed;
+    private int _smallStreak;
+
+    /// <summary>判定を変えるのに必要な、同じ観測が続く回数。</summary>
+    internal const int ProfileConfirmations = 2;
+
+    /// <summary>サーバーの判定 (直近の走査までの計測による)。1 行の文。まだ計測が無ければ null。</summary>
+    public string? ServerProfileText => _profileText;
+
+    /// <summary>いま採用しているサーバーの判定。</summary>
+    internal ServerProfile Profile => _profile;
+
+    /// <summary>
+    /// 走査が最後まで終わるたびに、一覧取得の計測からサーバーを判定し直す。
+    /// 最初の走査の後と、判定が変わったときにログへ出す。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 「時間がかかっている」「少しずつしか返さない」は、同じ観測が <see cref="ProfileConfirmations"/> 回続いて初めて採用し、
+    /// 取り下げるときも同じだけ続くのを待つ。最初の走査はサーバー側のキャッシュが冷えていて遅いことが多く、1 回だけで調整に入ると
+    /// 外れやすい。境目の近くで判定と調整が行き来するのも防ぐ。
+    /// </para>
+    /// <para>
+    /// 「時間がかかっている」は、自分の転送で回線が埋まっているだけのときにも出うる。そこで、走査のあいだ転送が動いていて、
+    /// しかもその走査の往復時間がふだん (走査をまたいだ最小値) より大きく延びていたときは、その 1 回を「かかっている」の根拠に数えない。
+    /// それでも回線の混雑と見分けきれないので、文言は断定しない。
+    /// </para>
+    /// <para>往復時間の基準は、走査をまたいだ最小値 (たまたま遅れた 1 回に引きずられない)。</para>
+    /// </remarks>
+    private void UpdateServerProfile(ListingMeasurement? listing, int links, TimeSpan scanDuration, bool transferring)
+    {
+        if (listing is null)
+        {
+            // 計測を持たない接続、または今回の一覧の計測が無い。判定はそのままにする。
+            return;
+        }
+
+        if (listing.OpenRoundTrip is { } open && (_roundTrip is not { } best || open < best))
+        {
+            _roundTrip = open;
+        }
+
+        var raw = ServerProfile.Classify(listing, _roundTrip);
+        Confirm(ref _smallConfirmed, ref _smallStreak, raw.SmallBatches);
+        if (!(raw.SlowListing && transferring && IsCongested(listing.OpenRoundTrip, _roundTrip)))
+        {
+            Confirm(ref _slowConfirmed, ref _slowStreak, raw.SlowListing);
+        }
+
+        _profile = raw.WithConfirmed(_slowConfirmed, _smallConfirmed);
+
+        // 時間がかかっているときは、新しい画像が見つかるまでの時間の見積もりを添える:
+        // 次の走査が始まるまで (走査時間の 1.5 倍か設定の間隔の長い方) と、その走査が一覧を読み終えるまで。
+        TimeSpan? discovery = _profile.SlowListing
+            ? Max(_options.ScanInterval, scanDuration + (scanDuration / 2)) + scanDuration
+            : null;
+        var text = _profile.Describe(links, discovery);
+
+        // まだ採用していない観測があれば、そのことも添える (数字と判定が食い違って見えないように)。
+        var pending = raw.SlowListing && !_slowConfirmed ? "一覧の取得に時間がかかりました"
+            : raw.SmallBatches && !_smallConfirmed ? "サーバーが少しずつしか返しませんでした"
+            : null;
+        if (pending is not null)
+        {
+            text += $" [今回の走査では{pending}。続けて同じなら、判定を変えます]";
+        }
+
+        _profileText = text;
+        ApplyProfileAdjustments();
+        if (_loggedKind != _profile.Kind)
+        {
+            _loggedKind = _profile.Kind;
+            if (_profile.Kind is ServerProfileKind.Normal or ServerProfileKind.Undetermined)
+            {
+                _log.Info(text);
+            }
+            else
+            {
+                _log.Warn(text);
+            }
+        }
+    }
+
+    /// <summary>採用している値と違う観測が、決まった回数続いたら採用する。同じ観測が来たら、数え直す。</summary>
+    private static void Confirm(ref bool confirmed, ref int streak, bool observed)
+    {
+        if (observed == confirmed)
+        {
+            streak = 0;
+        }
+        else if (++streak >= ProfileConfirmations)
+        {
+            confirmed = observed;
+            streak = 0;
+        }
+    }
+
+    /// <summary>この走査の往復時間が、ふだんより大きく延びていたか (回線が埋まっている目安。3 倍以上、かつ 20 ms 以上の延び)。</summary>
+    internal static bool IsCongested(TimeSpan? now, TimeSpan? usual) =>
+        now is { } current && usual is { } best && current >= best * 3 && current - best >= TimeSpan.FromMilliseconds(20);
+
+    /// <summary>判定や検出に応じて自動で行った調整を、画面に出す文として覚える (同じ項目は上書き、null で取り消し)。</summary>
+    private void SetAdjustment(string key, string? text)
+    {
+        lock (_adjustments)
+        {
+            if (text is null)
+            {
+                _adjustments.Remove(key);
+            }
+            else
+            {
+                _adjustments[key] = text;
+            }
+
+            _adjustmentNotes = [.. _adjustments.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair => pair.Value)];
+        }
+    }
+
+    /// <summary>自動で行っている調整 (何を、なぜ)。無ければ空。安定待ちの延長は <see cref="StabilityNote"/> に分けて出す。</summary>
+    public IReadOnlyList<string> Adjustments => _adjustmentNotes;
+
+    private volatile string? _stabilityNote;
+
+    /// <summary>
+    /// 安定待ちを自動で延ばしているあいだ、そのことと理由。延ばしていなければ null。
+    /// 新しい画像の取得が遅れる調整なので、ほかの知らせがあっても常に見せるために、ほかの調整とは分けて持つ。
+    /// </summary>
+    public string? StabilityNote => _stabilityNote;
+
+    /// <summary>安定待ちが少ないとき、次の走査を待たずに個別の属性取得で完成を確認する。</summary>
+    private async Task ConfirmLoopAsync(ISftpSession session, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            await Task.Delay(ConfirmTick, _time, cancellationToken).ConfigureAwait(false);
+
+            var due = _tracker.TakeDueConfirmations();
+            if (due.Count == 0)
+            {
+                continue;
+            }
+
+            await Parallel.ForEachAsync(
+                due,
+                new ParallelOptions { MaxDegreeOfParallelism = ConfirmConcurrency, CancellationToken = cancellationToken },
+                async (ticket, token) =>
+                {
+                    RemoteEntry? observed;
+                    try
+                    {
+                        observed = await GetCurrentAttributesAsync(session, ticket.File.Name, token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is RemoteAccessDeniedException or RemoteOperationException)
+                    {
+                        // 個別の確認に失敗しても、次の走査でまた観測できる。
+                        return;
+                    }
+
+                    if (observed is { Kind: RemoteEntryKind.Unknown })
+                    {
+                        // 属性が分からない応答は、「消えた」とも「変わった」とも言えない。何も反映しない。
+                        return;
+                    }
+
+                    // 問い合わせている間に走査や転送が先へ進んでいたら、この結果は古いので状態管理の側で捨てられる。
+                    var entry = observed is { Kind: RemoteEntryKind.File } ? observed : null;
+                    Report(ticket.File.Name, _tracker.ApplyConfirmation(ticket, entry));
+                }).ConfigureAwait(false);
+        }
+    }
+
+    private static TimeSpan Max(TimeSpan a, TimeSpan b) => a > b ? a : b;
+
+    private static TimeSpan Min(TimeSpan a, TimeSpan b) => a < b ? a : b;
+}
