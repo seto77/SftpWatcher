@@ -1562,6 +1562,8 @@ internal sealed partial class RemoteMonitor
 
     public async Task RunAsync(ISftpSession session, CancellationToken cancellationToken)
     {
+        // 前の接続で答えを待っていた、変化の兆しの問い合わせは忘れる (新しい接続で、また問い合わせる。RemoteMonitor.EarlyScan.cs)。
+        _signInFlight = null;
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var scan = ScanLoopAsync(session, linked.Token);
         var confirm = ConfirmLoopAsync(session, linked.Token);
@@ -1619,6 +1621,10 @@ internal sealed partial class RemoteMonitor
 
     private async Task ScanLoopAsync(ISftpSession session, CancellationToken cancellationToken)
     {
+        // いつもの間隔の起点 (変化の兆しで早めずに始めた、最後の走査の終わり)。兆しで早めた走査の後も、次の走査を、この起点からの
+        // いつもの間隔より遅らせない — 早めた走査の直後に同じ秒のうちにできた名前は、フォルダの更新日時では気付けないため (codex2 k7 A1)。
+        var regularEnd = 0L;
+        var early = false;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -1628,6 +1634,12 @@ internal sealed partial class RemoteMonitor
             var completed = await ScanCoreAsync(session, cancellationToken).ConfigureAwait(false);
             var finishedAt = _time.GetTimestamp();
             var duration = _time.GetElapsedTime(startedAt, finishedAt);
+            if (!early)
+            {
+                regularEnd = finishedAt;
+            }
+
+            early = false;
 
             // 次の走査までの待ちは、走査そのものの時間から決める。取得した後の内容の読み直しは、その待ちの中で行う
             // (読み直しに時間がかかっても、休みを延ばして新しい画像の発見を遅らせない)。
@@ -1646,23 +1658,27 @@ internal sealed partial class RemoteMonitor
             LogScanSummary(normalWait, Min(normalWait, earlyWait));
 
             // 変化の兆し (取得元・いちばん新しいサブフォルダの更新日時) を見たら、待ちを切り上げて走査する (RemoteMonitor.EarlyScan.cs)。
-            // 早めるときも、走査の終わりから、直前の走査時間の半分と 0.5 秒の大きい方は空ける。
+            // 早めるときも、走査の終わりから、直前の走査時間の半分と 0.5 秒の大きい方は空ける。早めた走査の後も、いつもの間隔の起点からの
+            // 待ちが済んだら (上の空きは守って) 走査する。
             var signs = ChangeSignUsable(completed, duration);
-            var nextSign = Max(ChangeSignMinimumWait, duration / 2);
+            var floor = Max(ChangeSignMinimumWait, duration / 2);
+            var nextSign = floor;
             var waited = _time.GetElapsedTime(finishedAt);
             while (true)
             {
                 var target = _tracker.HasBulkConfirmationsPending() ? earlyWait : normalWait;
-                if (waited >= target)
+                var left = Min(target - waited, Max(target - _time.GetElapsedTime(regularEnd), floor - waited));
+                if (left <= TimeSpan.Zero)
                 {
                     break;
                 }
 
                 if (signs && waited >= nextSign)
                 {
-                    if (await FindChangeSignAsync(session, target - waited, cancellationToken).ConfigureAwait(false) is { } where)
+                    if (await FindChangeSignAsync(session, left, cancellationToken).ConfigureAwait(false) is { } where)
                     {
                         _log.Debug($"{where}の更新日時が変わったので、間隔を待たずに走査します (前の走査の終わりから {DiagnosticText.Ms(waited)})。");
+                        early = true;
                         break;
                     }
 
@@ -1672,7 +1688,7 @@ internal sealed partial class RemoteMonitor
                     continue;
                 }
 
-                var step = Min(target - waited, ConfirmTick);
+                var step = Min(left, ConfirmTick);
                 if (signs)
                 {
                     step = Min(step, Max(nextSign - waited, TimeSpan.FromMilliseconds(1)));

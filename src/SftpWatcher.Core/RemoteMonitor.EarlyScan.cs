@@ -28,9 +28,14 @@ internal sealed partial class RemoteMonitor
     private DateTime? _rootListed;
     private (string Folder, DateTime Modified)? _newestListed;
 
-    // 走査と走査の間の問い合わせで、最後に見た更新日時 (走査をまたいで残す)。
+    // 走査と走査の間の問い合わせで、最後に見た更新日時 (走査をまたいで残す)。サブフォルダの日時が null なら、消えていた・フォルダとして
+    // 答えなかった。
     private DateTime? _rootAsked;
-    private (string Folder, DateTime Modified)? _newestAsked;
+    private (string Folder, DateTime? Modified)? _newestAsked;
+
+    // 期限までに答えが無かった問い合わせ。期限で待つのをやめても、SSH ライブラリの中では答えを待ち続ける (接続ごとに数の限られた
+    // 働き手を 1 つ使う)。答えが来る (または接続が切れる) までは、次の問い合わせを出さない (codex2 k7 B)。
+    private Task? _signInFlight;
 
     // 取得元の更新日時を確かめられなかった (サーバーのエラー、フォルダとして答えない)。この監視の間は、兆しを見ない。
     private bool _changeSignOff;
@@ -82,21 +87,24 @@ internal sealed partial class RemoteMonitor
     /// </summary>
     private async Task<string?> FindChangeSignAsync(ISftpSession session, TimeSpan limit, CancellationToken cancellationToken)
     {
-        using var timeout = new CancellationTokenSource(Min(limit, ChangeSignTimeout), _time);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
+        if (_signInFlight is { IsCompleted: false })
+        {
+            return null;
+        }
+
+        _signInFlight = null;
+        var began = _time.GetTimestamp();
+        var budget = Min(limit, ChangeSignTimeout);
         try
         {
-            var root = await session.GetTargetAttributesAsync(_remoteDirectory, linked.Token).ConfigureAwait(false);
+            var root = await AskFolderAsync(session, _remoteDirectory, budget, cancellationToken).ConfigureAwait(false);
             if (root is not { Kind: RemoteEntryKind.Directory } current)
             {
-                if (_rootAsked is null)
-                {
-                    // 初めから、フォルダとして答えない (この仕組みを使えないサーバー)。
-                    ChangeSignFailed("取得元の更新日時の問い合わせに、フォルダとして答えませんでした");
-                    return null;
-                }
-
-                return "取得元";
+                // フォルダとして答えない (初めからなら、この仕組みを使えないサーバー。途中からなら、取得元が消えた — 走査が知らせる)。
+                // どちらでも、この監視の間はやめる (答えが変わらないまま、早め続けないため)。
+                var seen = _rootAsked is not null;
+                ChangeSignFailed(seen ? "取得元の更新日時の問い合わせに、フォルダとして答えなくなりました" : "取得元の更新日時の問い合わせに、フォルダとして答えませんでした");
+                return seen ? "取得元" : null;
             }
 
             var rootChanged = ChangedSinceListing(current.LastWriteTimeUtc, _rootListed, _rootAsked);
@@ -107,24 +115,26 @@ internal sealed partial class RemoteMonitor
             }
 
             // いちばん新しいサブフォルダ。中を読むと続けて接続が切れて、間を空けているフォルダには、問い合わせない (codex2 k6 B)。
-            if (_newestListed is { } newest && DropHoldOf(newest.Folder) == DropHold.None)
+            var left = budget - _time.GetElapsedTime(began);
+            if (_newestListed is { } newest && DropHoldOf(newest.Folder) == DropHold.None && left > TimeSpan.Zero)
             {
-                var asked = _newestAsked is { } last && last.Folder == newest.Folder ? last.Modified : (DateTime?)null;
-                var now = await session.GetTargetAttributesAsync(PathOf(newest.Folder), linked.Token).ConfigureAwait(false);
+                var last = _newestAsked is { } previous && previous.Folder == newest.Folder ? previous : default((string Folder, DateTime? Modified)?);
+                var now = await AskFolderAsync(session, PathOf(newest.Folder), left, cancellationToken).ConfigureAwait(false);
                 if (now is not { Kind: RemoteEntryKind.Directory } folder)
                 {
-                    _newestAsked = null;
-                    return "サブフォルダ " + PathOf(newest.Folder) + " ";
+                    // 消えた・フォルダとして答えない。同じフォルダで続けて見たときは早めない (答えが変わらないまま、早め続けないため。codex2 k7 B)。
+                    _newestAsked = (newest.Folder, null);
+                    return last is { Modified: null } ? null : "サブフォルダ " + PathOf(newest.Folder) + " ";
                 }
 
                 _newestAsked = (newest.Folder, folder.LastWriteTimeUtc);
-                if (ChangedSinceListing(folder.LastWriteTimeUtc, newest.Modified, asked))
+                if (ChangedSinceListing(folder.LastWriteTimeUtc, newest.Modified, last?.Modified))
                 {
                     return "サブフォルダ " + PathOf(newest.Folder) + " ";
                 }
             }
         }
-        catch (OperationCanceledException) when (timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        catch (TimeoutException)
         {
             // 期限までに答えが無かった。早めずに、いつもの間隔で走査する。
         }
@@ -134,6 +144,25 @@ internal sealed partial class RemoteMonitor
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// フォルダの更新日時を問い合わせる (たどる問い合わせ)。期限 (<paramref name="limit"/>) までに答えが無ければ <see cref="TimeoutException"/>。
+    /// そのときは、問い合わせを取り消さずに残し、答えが来るまで次を出さない (<see cref="_signInFlight"/>)。
+    /// </summary>
+    private async Task<RemoteEntry?> AskFolderAsync(ISftpSession session, string path, TimeSpan limit, CancellationToken cancellationToken)
+    {
+        var ask = session.GetTargetAttributesAsync(path, cancellationToken);
+        try
+        {
+            return await ask.WaitAsync(limit, _time, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            _signInFlight = ask;
+            _ = ask.ContinueWith(static task => _ = task.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            throw;
+        }
     }
 
     private void ChangeSignFailed(string why)

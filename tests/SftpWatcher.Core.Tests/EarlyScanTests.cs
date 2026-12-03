@@ -121,9 +121,13 @@ public sealed class EarlyScanTests : IDisposable
         Assert.True(rig.Tracker.IsTracked("100002/a.img"), "新しい Run のファイルを見つける");
         Assert.True(Detail("取得元の更新日時が変わったので"), "早めた理由を記録する");
 
-        // 早めた後は、変化が無ければ、早めない (次は、早めた走査から 5 秒後)。
-        await Until(6.0);
+        // 早めた後は、変化が無ければ早めない。いつもの走査は、いつもの間隔どおり (最初の走査から 5 秒後)。
+        await Until(4.8);
         Assert.Equal(2, Scans());
+        await Until(5.5);
+        Assert.Equal(3, Scans());
+        await Until(9.8);
+        Assert.Equal(3, Scans());
         await StopAsync();
     }
 
@@ -184,21 +188,31 @@ public sealed class EarlyScanTests : IDisposable
     }
 
     [Fact]
-    public async Task 問い合わせの答えが返らなくても_いつもの走査は遅れない()
+    public async Task 問い合わせの答えが返らなくても_いつもの走査は遅れず_答えが来るまで次を出さない()
     {
         _remote.Put("100001/a.img", 100);
         var rig = await CreateAsync();
-        var holds = Enumerable.Range(0, 40).Select(_ => _remote.HoldNextTarget("")).ToList();
+        var hold = _remote.HoldNextTarget("");
         await RunAsync(rig);
         await Until(4.8);
-        Assert.True(holds[0].Started.IsCompleted, "取得元の更新日時を問い合わせた");
+        Assert.True(hold.Started.IsCompleted, "取得元の更新日時を問い合わせた");
         Assert.Equal(1, Scans());
+
+        // 期限 (2 秒) で待つのはやめるが、答えが来るまでは、次の問い合わせを出さない (サーバーの中で詰まった問い合わせを重ねない)。
+        Assert.Equal(1, _remote.FolderSignLookups);
         await Until(5.5);
         Assert.Equal(2, Scans());
+        await Until(9.8);
+        Assert.Equal(2, Scans());
+        Assert.Equal(1, _remote.FolderSignLookups);
+
+        // 答えが来たら、また確かめる。
+        hold.Release();
         await Until(10.5);
         Assert.Equal(3, Scans());
+        await Until(12.0);
+        Assert.True(_remote.FolderSignLookups > 1, "答えが来た後は、また確かめる");
         await StopAsync();
-        holds.ForEach(hold => hold.Release());
     }
 
     [Fact]
@@ -213,8 +227,10 @@ public sealed class EarlyScanTests : IDisposable
         _remote.Put("100002/a.img", 100);
         await Until(2.5);
         Assert.Equal(2, Scans());
-        await Until(6.0);
+        await Until(4.8);
         Assert.Equal(2, Scans());
+        await Until(5.5);
+        Assert.Equal(3, Scans());
         await StopAsync();
     }
 
@@ -229,18 +245,22 @@ public sealed class EarlyScanTests : IDisposable
         await Until(1.5);
         Assert.Equal(2, Scans());
 
-        // 次は、早めた走査 (0.5 秒) から、いつもの間隔 (5 秒) の後。
-        await Until(5.3);
+        // 次は、いつもの間隔どおり (最初の走査から 5 秒後)。
+        await Until(4.8);
         Assert.Equal(2, Scans());
-        await Until(6.2);
+        await Until(5.5);
         Assert.Equal(3, Scans());
 
-        // 本当の変化では、早める。
+        // 本当の変化では、早める。その後のいつもの走査は、いつもの間隔どおり (10 秒)。
         _remote.Put("100002/a.img", 100);
-        await Until(7.5);
+        await Until(6.8);
         Assert.Equal(4, Scans());
-        await Until(11.2);
+        await Until(9.8);
         Assert.Equal(4, Scans());
+        await Until(10.5);
+        Assert.Equal(5, Scans());
+        await Until(14.8);
+        Assert.Equal(5, Scans());
         await StopAsync();
     }
 
@@ -259,6 +279,29 @@ public sealed class EarlyScanTests : IDisposable
         Assert.Equal(2, Scans());
         await Until(9.8);
         Assert.Equal(1, _remote.FolderSignLookups);
+        await StopAsync();
+    }
+
+    [Fact]
+    public async Task 取得元が途中からフォルダとして答えなくなったら_1回だけ早めて_その後はやめる()
+    {
+        _remote.Put("100001/a.img", 100);
+        var rig = await CreateAsync();
+        await RunAsync(rig);
+        await Until(1.2);
+        Assert.Equal(1, Scans());
+
+        // 取得元の問い合わせに、フォルダとして答えなくなる (消えた・置き場が外れた、など)。1 回早めて走査に知らせ、その後は早めない。
+        _remote.TargetAnswer = (name, answer) => name.Length == 0 ? null : answer;
+        await Until(2.0);
+        Assert.Equal(2, Scans());
+        Assert.True(Detail("フォルダとして答えなくなりました"), "やめたことを記録する");
+        var asked = _remote.FolderSignLookups;
+        await Until(4.8);
+        Assert.Equal(2, Scans());
+        await Until(9.8);
+        Assert.Equal(3, Scans());
+        Assert.Equal(asked, _remote.FolderSignLookups);
         await StopAsync();
     }
 
@@ -283,6 +326,42 @@ public sealed class EarlyScanTests : IDisposable
         await StopAsync();
         Assert.Contains("", _remote.FolderSignNames);
         Assert.DoesNotContain("100003", _remote.FolderSignNames);
+    }
+
+    [Fact]
+    public async Task 早めた走査の直後に同じ秒のうちにできた2件目も_いつもの間隔で見つける()
+    {
+        _remote.Put("100001/a.img", 100);
+        var rig = await CreateAsync();
+        await RunAsync(rig);
+
+        // 4.1 秒に新しい Run と 1 件目。4.5 秒の問い合わせで気付いて早める。4.7 秒の 2 件目は、Run の更新日時が同じ「4 秒」のままなので、
+        // 問い合わせでは気付けない。それでも、いつもの間隔の走査 (5 秒) は遅らせないので、そこで見つける (0.3.0 より遅くしない。codex2 k7 A1)。
+        await Until(4.1);
+        _remote.Put("100002/a.img", 100);
+        await Until(4.7);
+        Assert.Equal(2, Scans());
+        _remote.Put("100002/b.img", 100);
+        await Until(5.4);
+        Assert.Equal(3, Scans());
+        Assert.True(rig.Tracker.IsTracked("100002/b.img"), "2 件目を、いつもの間隔の走査で見つける");
+        await StopAsync();
+    }
+
+    [Fact]
+    public async Task いちばん新しいRunがフォルダとして答えなくても_早めるのは1回まで()
+    {
+        _remote.Put("100001/a.img", 100);
+        _remote.TargetAnswer = (name, answer) => name == "100001" && answer is { } entry ? entry with { Kind = RemoteEntryKind.Unknown } : answer;
+        var rig = await CreateAsync();
+        await RunAsync(rig);
+        await Until(1.2);
+        Assert.Equal(2, Scans());
+        await Until(4.8);
+        Assert.Equal(2, Scans());
+        await Until(9.8);
+        Assert.Equal(3, Scans());
+        await StopAsync();
     }
 
     [Theory]
