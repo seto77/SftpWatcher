@@ -52,6 +52,10 @@ public sealed class RunTarget
     public DateTime? ModifiedSinceUtc { get; set; }
 
     public bool FollowSymlinks { get; set; } = true;
+
+    /// <summary>フォルダを指すシンボリックリンクの中も取得する。この項目が無い古い記録は、取得しないとして読む。</summary>
+    public bool FollowFolderLinks { get; set; }
+
     public int ScanIntervalSeconds { get; set; } = 10;
     public double StabilitySeconds { get; set; } = 2;
     public long? ExpectedFileSize { get; set; }
@@ -85,6 +89,7 @@ public sealed class RunTarget
         FilePattern = SettingsRules.NormalizePattern(settings.FilePattern),
         ModifiedSinceUtc = ModifiedSince.ToUtc(settings.ModifiedSinceUtc),
         FollowSymlinks = settings.FollowSymlinks,
+        FollowFolderLinks = settings.FollowFolderLinks,
         ScanIntervalSeconds = settings.ScanIntervalSeconds,
         StabilitySeconds = settings.StabilitySeconds,
         ExpectedFileSize = settings.ExpectedFileSize,
@@ -116,6 +121,7 @@ public sealed class RunTarget
         settings.FilePattern = FilePattern;
         settings.ModifiedSinceUtc = ModifiedSince.ToUtc(ModifiedSinceUtc);
         settings.FollowSymlinks = FollowSymlinks;
+        settings.FollowFolderLinks = FollowFolderLinks;
         settings.ScanIntervalSeconds = ScanIntervalSeconds;
         settings.StabilitySeconds = StabilitySeconds;
         settings.ExpectedFileSize = ExpectedFileSize;
@@ -166,6 +172,11 @@ public sealed class RunTarget
         if (FollowSymlinks != other.FollowSymlinks)
         {
             differences.Add(("シンボリックリンク", FollowSymlinks ? "取得する" : "取得しない", other.FollowSymlinks ? "取得する" : "取得しない"));
+        }
+
+        if (FollowFolderLinks != other.FollowFolderLinks)
+        {
+            differences.Add(("フォルダへのシンボリックリンク", FollowFolderLinks ? "中も取得する" : "中は取得しない", other.FollowFolderLinks ? "中も取得する" : "中は取得しない"));
         }
 
         if (ExpectedFileSize != other.ExpectedFileSize)

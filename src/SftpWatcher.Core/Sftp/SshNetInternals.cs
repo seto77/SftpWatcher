@@ -6,7 +6,7 @@ using Renci.SshNet.Sftp;
 namespace SftpWatcher.Core.Sftp;
 
 /// <summary>
-/// SSH.NET の公開 API に無い SFTP の低水準操作 (OPENDIR / READDIR / CLOSE / LSTAT) を、内部メソッド経由で呼ぶ。
+/// SSH.NET の公開 API に無い SFTP の低水準操作 (OPENDIR / READDIR / CLOSE / LSTAT / REALPATH) を、内部メソッド経由で呼ぶ。
 /// </summary>
 /// <remarks>
 /// <para>
@@ -23,7 +23,8 @@ namespace SftpWatcher.Core.Sftp;
 /// null を返し、呼び出し側は公開 API へ戻る。依存はこのクラスだけに閉じ込めてある。
 /// </para>
 /// <para>
-/// 使うのは OPENDIR・READDIR・CLOSE・LSTAT だけで、いずれも読み取り系の操作である。
+/// 使うのは OPENDIR・READDIR・CLOSE・LSTAT (と、リンクの先を調べる STAT・REALPATH) だけで、いずれも読み取り系の操作である。
+/// REALPATH は、フォルダを指すリンクの中へ入る設定 (既定はオフ) のときだけ使う。束縛できなくても、ほかの操作は使える。
 /// </para>
 /// </remarks>
 internal sealed partial class SshNetInternals : IAsyncDisposable
@@ -51,6 +52,8 @@ internal sealed partial class SshNetInternals : IAsyncDisposable
 
     private delegate SftpFileAttributes StatDelegate(string path);
 
+    private delegate Task<KeyValuePair<string, SftpFileAttributes>[]?> RealPathDelegate(string path, bool nullOnError, CancellationToken cancellationToken);
+
     private static readonly FieldInfo? SessionField =
         typeof(SftpClient).GetField("_sftpSession", BindingFlags.Instance | BindingFlags.NonPublic);
 
@@ -59,22 +62,27 @@ internal sealed partial class SshNetInternals : IAsyncDisposable
     private readonly CloseDelegate _close;
     private readonly LStatDelegate _lstat;
     private readonly StatDispatcher<SftpFileAttributes>? _stat;
+    private readonly RealPathDelegate? _realPath;
 
-    private SshNetInternals(OpenDirDelegate openDir, ReadDirDelegate readDir, CloseDelegate close, LStatDelegate lstat, StatDelegate? stat)
+    private SshNetInternals(OpenDirDelegate openDir, ReadDirDelegate readDir, CloseDelegate close, LStatDelegate lstat, StatDelegate? stat, RealPathDelegate? realPath)
     {
         _openDir = openDir;
         _readDir = readDir;
         _close = close;
         _lstat = lstat;
         _stat = stat is null ? null : new StatDispatcher<SftpFileAttributes>(path => stat(path));
+        _realPath = realPath;
     }
 
     /// <summary>試験用: SSH.NET の内部メソッドの代わりに、渡した関数で作る (一覧と後始末の動きを確かめるため)。</summary>
     internal static SshNetInternals ForTests(OpenDirDelegate openDir, ReadDirDelegate readDir, CloseDelegate close) =>
-        new(openDir, readDir, close, (_, _) => Task.FromException<SftpFileAttributes>(new NotSupportedException()), stat: null);
+        new(openDir, readDir, close, (_, _) => Task.FromException<SftpFileAttributes>(new NotSupportedException()), stat: null, realPath: null);
 
     /// <summary>リンクをたどる属性取得 (STAT) を使えるか。</summary>
     public bool CanStat => _stat is not null;
+
+    /// <summary>パスの正規の形の問い合わせ (REALPATH) を使えるか。</summary>
+    public bool CanRealPath => _realPath is not null;
 
     /// <summary>直近の <see cref="TryCreate"/> が失敗した理由 (ログ用)。</summary>
     public static string? UnavailableReason { get; private set; }
@@ -110,7 +118,10 @@ internal sealed partial class SshNetInternals : IAsyncDisposable
 
             // リンクをたどる STAT は、非同期の版が内部に無いので同期の版を束縛する (呼ぶ側で別スレッドに載せる)。
             var stat = Bind<StatDelegate>(type, session, "RequestStat", typeof(string));
-            return new SshNetInternals(openDir, readDir, close, lstat, stat);
+
+            // REALPATH は、フォルダを指すリンクの中へ入る設定のときだけ使う。束縛できなければ、その設定でも入らないだけ。
+            var realPath = Bind<RealPathDelegate>(type, session, "RequestRealPathAsync", typeof(string), typeof(bool), typeof(CancellationToken));
+            return new SshNetInternals(openDir, readDir, close, lstat, stat, realPath);
         }
         catch (Exception ex) when (ex is ArgumentException or MemberAccessException or TargetInvocationException or NotSupportedException)
         {
@@ -141,6 +152,17 @@ internal sealed partial class SshNetInternals : IAsyncDisposable
 
     /// <summary>指定したパスそのものの属性を 1 往復で取る (リンクはたどらない)。</summary>
     public Task<SftpFileAttributes> LStatAsync(string path, CancellationToken cancellationToken) => _lstat(path, cancellationToken);
+
+    /// <summary>
+    /// パスの正規の形 (絶対パス) を 1 往復で問い合わせる (REALPATH)。サーバーが失敗を返したときは、SSH.NET の例外になる。
+    /// 答えが空のときは null。
+    /// </summary>
+    public async Task<string?> RealPathAsync(string path, CancellationToken cancellationToken)
+    {
+        var request = _realPath ?? throw new NotSupportedException("REALPATH を使えません。");
+        var answer = await request(path, false, cancellationToken).ConfigureAwait(false);
+        return answer is { Length: > 0 } ? answer[0].Key : null;
+    }
 
     /// <summary>
     /// ディレクトリを列挙する。応答 1 回分 (100 件程度) ずつまとめて返す。
@@ -175,14 +197,27 @@ internal sealed partial class SshNetInternals : IAsyncDisposable
         var completed = false;   // 終端まで読み、発行した要求の応答もすべて受け取った
         try
         {
-            // 小さいディレクトリで無駄な要求を出さないよう、1 から始めて応答が来るたびに倍にする。
-            var depth = 1;
+            // まず 2 件をまとめて出す。小さいディレクトリ (応答 1 回で全部が返る) では、1 件目がデータ、2 件目が終端になり、往復 1 回で読み終わる
+            // (1 件ずつ出すと、終端を確かめるのに、もう 1 往復かかる)。Run のフォルダが何千個も並ぶ形で、フォルダ 1 個あたりの往復が
+            // 4 回から 3 回に減る (2026-12-03)。最初にまとめて出した要求の応答を見終えるまでは、次の要求を出さない
+            // (2 件目が終端なのに、その前に余分な要求を出して、その応答を待つ 1 往復を足さないため)。その後は、応答が来るたびに倍にする
+            // (大きいディレクトリで無駄な要求を出さないよう、少しずつ増やすのは、これまでと同じ)。
+            var depth = Math.Min(Math.Max(1, maxDepth), 2);
+            var held = -1; // 最初にまとめて出した要求のうち、まだ応答を見ていない数 (-1 は、まだ出していない)
             var reachedEnd = false;
             while (true)
             {
-                while (!reachedEnd && pending.Count < depth)
+                if (held <= 0)
                 {
-                    pending.Enqueue(_readDir(handle, cancellationToken));
+                    while (!reachedEnd && pending.Count < depth)
+                    {
+                        pending.Enqueue(_readDir(handle, cancellationToken));
+                    }
+
+                    if (held < 0)
+                    {
+                        held = pending.Count;
+                    }
                 }
 
                 if (pending.Count == 0)
@@ -197,6 +232,11 @@ internal sealed partial class SshNetInternals : IAsyncDisposable
                 }
 
                 var files = await pending.Dequeue().ConfigureAwait(false);
+                if (held > 0)
+                {
+                    held--;
+                }
+
                 if (files is null)
                 {
                     // 終端。新しい要求は出さないが、既に出した要求の応答は最後まで受け取る。
@@ -224,7 +264,7 @@ internal sealed partial class SshNetInternals : IAsyncDisposable
                     }
                 }
 
-                if (!reachedEnd)
+                if (!reachedEnd && held == 0)
                 {
                     depth = Math.Min(maxDepth, depth * 2);
                 }

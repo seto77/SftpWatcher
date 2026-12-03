@@ -75,6 +75,7 @@ partial class SettingsForm
         txtPattern = new TextBox();
         lblPatternNote = new Label();
         chkFollowLinks = new CheckBox();
+        chkFollowFolderLinks = new CheckBox();
         btnTest = new Button();
         lblTestNote = new Label();
         tabWatch = new TabPage();
@@ -125,6 +126,7 @@ partial class SettingsForm
         lblLocalNote = new Label();
         lblSubfolderNote = new Label();
         lblFollowLinksNote = new Label();
+        lblFollowFolderLinksNote = new Label();
         chkSince = new CheckBox();
         dtpSince = new DateTimePicker();
         lblSinceNote = new Label();
@@ -492,6 +494,7 @@ partial class SettingsForm
         tabFolders.Controls.Add(txtPattern);
         tabFolders.Controls.Add(lblPatternNote);
         tabFolders.Controls.Add(chkFollowLinks);
+        tabFolders.Controls.Add(chkFollowFolderLinks);
         tabFolders.Controls.Add(chkSince);
         tabFolders.Controls.Add(dtpSince);
         tabFolders.Controls.Add(lblSinceNote);
@@ -501,6 +504,7 @@ partial class SettingsForm
         tabFolders.Controls.Add(lblLocalNote);
         tabFolders.Controls.Add(lblSubfolderNote);
         tabFolders.Controls.Add(lblFollowLinksNote);
+        tabFolders.Controls.Add(lblFollowFolderLinksNote);
         tabFolders.Location = new Point(4, 24);
         tabFolders.Name = "tabFolders";
         tabFolders.AutoScroll = true;
@@ -545,7 +549,7 @@ partial class SettingsForm
         lblLocal.Name = "lblLocal";
         lblLocal.Size = new Size(300, 15);
         lblLocal.TabIndex = 3;
-        lblLocal.Text = "保存先: この PC の、取得した画像を保存するフォルダ";
+        lblLocal.Text = "保存先: この PC の、取得したファイルを保存するフォルダ";
         //
         // txtLocal
         //
@@ -584,25 +588,25 @@ partial class SettingsForm
         lblEffective.AutoSize = true;
         lblEffective.Location = new Point(16, 207);
         lblEffective.Name = "lblEffective";
-        lblEffective.Size = new Size(82, 15);
+        lblEffective.Size = new Size(140, 15);
         lblEffective.TabIndex = 7;
-        lblEffective.Text = "実際の保存先:";
+        lblEffective.Text = "ファイルが入るフォルダ:";
         //
         // txtEffective
         //
-        txtEffective.Location = new Point(110, 204);
+        txtEffective.Location = new Point(162, 204);
         txtEffective.Name = "txtEffective";
         txtEffective.ReadOnly = true;
-        txtEffective.Size = new Size(562, 23);
+        txtEffective.Size = new Size(510, 23);
         txtEffective.TabIndex = 8;
         txtEffective.TabStop = false;
         //
         // lblEffectiveWarning
         //
         lblEffectiveWarning.ForeColor = Color.Firebrick;
-        lblEffectiveWarning.Location = new Point(110, 229);
+        lblEffectiveWarning.Location = new Point(162, 229);
         lblEffectiveWarning.Name = "lblEffectiveWarning";
-        lblEffectiveWarning.Size = new Size(562, 32);
+        lblEffectiveWarning.Size = new Size(510, 32);
         lblEffectiveWarning.TabIndex = 9;
         //
         // lblPattern
@@ -620,7 +624,7 @@ partial class SettingsForm
         txtPattern.Name = "txtPattern";
         txtPattern.Size = new Size(160, 23);
         txtPattern.TabIndex = 11;
-        txtPattern.Text = "*.img";
+        txtPattern.Text = "*";
         //
         // lblPatternNote
         //
@@ -630,7 +634,7 @@ partial class SettingsForm
         lblPatternNote.Name = "lblPatternNote";
         lblPatternNote.Size = new Size(300, 15);
         lblPatternNote.TabIndex = 12;
-        lblPatternNote.Text = "通常は *.img。* は「何でも」の意味で、; で区切ると複数指定できます。";
+        lblPatternNote.Text = "通常は * (すべて)。絞るときは *.img のように書きます。";
         //
         // chkFollowLinks
         //
@@ -644,13 +648,23 @@ partial class SettingsForm
         chkFollowLinks.Text = "シンボリックリンク (別の場所にあるファイルへの参照) も取得する";
         chkFollowLinks.UseVisualStyleBackColor = true;
         //
+        // chkFollowFolderLinks
+        //
+        chkFollowFolderLinks.AutoSize = true;
+        chkFollowFolderLinks.Location = new Point(16, 346);
+        chkFollowFolderLinks.Name = "chkFollowFolderLinks";
+        chkFollowFolderLinks.Size = new Size(420, 19);
+        chkFollowFolderLinks.TabIndex = 14;
+        chkFollowFolderLinks.Text = "フォルダへのシンボリックリンク (別の場所にあるフォルダへの参照) の中も取得する";
+        chkFollowFolderLinks.UseVisualStyleBackColor = true;
+        //
         // chkSince
         //
         chkSince.AutoSize = true;
-        chkSince.Location = new Point(16, 346);
+        chkSince.Location = new Point(16, 397);
         chkSince.Name = "chkSince";
         chkSince.Size = new Size(260, 19);
-        chkSince.TabIndex = 14;
+        chkSince.TabIndex = 15;
         chkSince.Text = "指定した日時以降のファイルだけ取得する";
         chkSince.UseVisualStyleBackColor = true;
         chkSince.CheckedChanged += chkSince_CheckedChanged;
@@ -660,17 +674,17 @@ partial class SettingsForm
         dtpSince.CustomFormat = "yyyy/MM/dd HH:mm";
         dtpSince.Enabled = false;
         dtpSince.Format = DateTimePickerFormat.Custom;
-        dtpSince.Location = new Point(300, 343);
+        dtpSince.Location = new Point(300, 394);
         dtpSince.Name = "dtpSince";
         dtpSince.Size = new Size(150, 23);
-        dtpSince.TabIndex = 15;
+        dtpSince.TabIndex = 16;
         dtpSince.ValueChanged += dtpSince_ValueChanged;
         //
         // lblSinceNote
         //
         lblSinceNote.AutoSize = true;
         lblSinceNote.ForeColor = SystemColors.GrayText;
-        lblSinceNote.Location = new Point(34, 369);
+        lblSinceNote.Location = new Point(34, 420);
         lblSinceNote.MaximumSize = new Size(638, 0);
         lblSinceNote.Name = "lblSinceNote";
         lblSinceNote.Size = new Size(638, 15);
@@ -680,10 +694,10 @@ partial class SettingsForm
         //
         // btnTest
         //
-        btnTest.Location = new Point(16, 410);
+        btnTest.Location = new Point(16, 461);
         btnTest.Name = "btnTest";
         btnTest.Size = new Size(170, 30);
-        btnTest.TabIndex = 16;
+        btnTest.TabIndex = 17;
         btnTest.Text = "接続と保存先をテスト";
         btnTest.UseVisualStyleBackColor = true;
         btnTest.Click += btnTest_Click;
@@ -691,10 +705,10 @@ partial class SettingsForm
         // lblTestNote
         //
         lblTestNote.ForeColor = SystemColors.GrayText;
-        lblTestNote.Location = new Point(196, 409);
+        lblTestNote.Location = new Point(196, 460);
         lblTestNote.Name = "lblTestNote";
         lblTestNote.Size = new Size(476, 34);
-        lblTestNote.TabIndex = 17;
+        lblTestNote.TabIndex = 18;
         lblTestNote.Text = "いまの入力で、サーバーにつながるか、保存先に書けるかを確かめます (設定は保存しません)。";
         //
         // tabWatch
@@ -1168,7 +1182,7 @@ partial class SettingsForm
         lblRemoteNote.Name = "lblRemoteNote";
         lblRemoteNote.Size = new Size(656, 15);
         lblRemoteNote.TabIndex = 90;
-        lblRemoteNote.Text = "実験のフォルダを指定します。Run ごとのフォルダは、この中にできます。";
+        lblRemoteNote.Text = "まだ無いフォルダも指定できます。できるまで待ちます。";
         lblRemoteNote.UseMnemonic = false;
         //
         // lblLocalNote
@@ -1206,6 +1220,18 @@ partial class SettingsForm
         lblFollowLinksNote.TabIndex = 90;
         lblFollowLinksNote.Text = "通常はチェック (フォルダの中身がシンボリックリンクでも取得します)。";
         lblFollowLinksNote.UseMnemonic = false;
+        //
+        // lblFollowFolderLinksNote
+        //
+        lblFollowFolderLinksNote.AutoSize = true;
+        lblFollowFolderLinksNote.ForeColor = SystemColors.GrayText;
+        lblFollowFolderLinksNote.Location = new Point(34, 367);
+        lblFollowFolderLinksNote.MaximumSize = new Size(638, 0);
+        lblFollowFolderLinksNote.Name = "lblFollowFolderLinksNote";
+        lblFollowFolderLinksNote.Size = new Size(638, 15);
+        lblFollowFolderLinksNote.TabIndex = 90;
+        lblFollowFolderLinksNote.Text = "通常はチェックなし (チェックすると、フォルダへのシンボリックリンクの中のファイルも取得します)。";
+        lblFollowFolderLinksNote.UseMnemonic = false;
         //
         // lblStabilityNote
         //
@@ -1408,6 +1434,7 @@ partial class SettingsForm
     private TextBox txtPattern;
     private Label lblPatternNote;
     private CheckBox chkFollowLinks;
+    private CheckBox chkFollowFolderLinks;
     private Button btnTest;
     private Label lblTestNote;
     private TabPage tabWatch;
@@ -1461,6 +1488,7 @@ partial class SettingsForm
     private Label lblLocalNote;
     private Label lblSubfolderNote;
     private Label lblFollowLinksNote;
+    private Label lblFollowFolderLinksNote;
     private CheckBox chkSince;
     private DateTimePicker dtpSince;
     private Label lblSinceNote;

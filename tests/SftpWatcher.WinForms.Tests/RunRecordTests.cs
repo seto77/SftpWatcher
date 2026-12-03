@@ -20,7 +20,7 @@ public sealed class RunRecordTests : IDisposable
     {
         Host = "xhpcfep.hpc.spring8.or.jp", Port = 22, UserName = "tanaka",
         RemotePath = "/xustrg0/2026A8001/123456", LocalDirectory = @"D:\SACLA\Data", LocalSubfolder = true,
-        FilePattern = "*.img;*.tif", FollowSymlinks = false, ScanIntervalSeconds = 7, StabilitySeconds = 3.5,
+        FilePattern = "*.img;*.tif", FollowSymlinks = false, FollowFolderLinks = true, ScanIntervalSeconds = 7, StabilitySeconds = 3.5,
         ExpectedFileSize = 29495296, TreatEmptyAsIncomplete = false, UniformFileSize = false,
         TransferConcurrency = 4, TransferConnections = 2, TransferOrder = TransferOrder.OldestFirst, FastListing = false,
         PrivateKeyPath = @"C:\keys\SECRET-KEY-FILE", SavePassword = true, AutoRefetchChanged = false,
@@ -71,6 +71,7 @@ public sealed class RunRecordTests : IDisposable
         Assert.Equal(@"D:\SACLA\Data\123456", t.LocalDirectory); // 実際の保存先 (フォルダ名で分けた後)
         Assert.Equal("*.img;*.tif", t.FilePattern);
         Assert.False(t.FollowSymlinks);
+        Assert.True(t.FollowFolderLinks);
         Assert.Equal(7, t.ScanIntervalSeconds);
         Assert.Equal(3.5, t.StabilitySeconds);
         Assert.Equal(29495296, t.ExpectedFileSize);
@@ -381,8 +382,10 @@ public sealed class RunRecordTests : IDisposable
         other.LocalDirectory = @"D:\SACLA\Data\123457";
         other.FilePattern = "*.img";
         other.FollowSymlinks = true;
+        other.FollowFolderLinks = false;
         var differences = previous.Differences(other);
-        Assert.Equal(["接続先", "取得元", "保存先", "取得するファイルの名前", "シンボリックリンク"], differences.Select(d => d.Label));
+        Assert.Equal(["接続先", "取得元", "保存先", "取得するファイルの名前", "シンボリックリンク", "フォルダへのシンボリックリンク"], differences.Select(d => d.Label));
+        Assert.Equal(("中も取得する", "中は取得しない"), (differences[5].This, differences[5].Other));
         Assert.Equal(("/xustrg0/2026A8001/123456", "/xustrg0/2026A8001/123457"), (differences[1].This, differences[1].Other));
         Assert.False(previous.SameRunAs(other));
     }
@@ -411,6 +414,8 @@ public sealed class RunRecordTests : IDisposable
         Assert.Equal(expected.LocalDirectory, actual.LocalDirectory);
         Assert.Equal(expected.FilePattern, actual.FilePattern);
         Assert.Equal(expected.FollowSymlinks, actual.FollowSymlinks);
+        Assert.True(actual.FollowFolderSymlinks);
+        Assert.Equal(expected.FollowFolderSymlinks, actual.FollowFolderSymlinks);
         Assert.Equal(expected.ScanInterval, actual.ScanInterval);
         Assert.Equal(expected.StabilityInterval, actual.StabilityInterval);
         Assert.Equal(expected.ExpectedFileSize, actual.ExpectedFileSize);

@@ -341,7 +341,7 @@ public sealed class ResumeDestinationFlowTests : IDisposable
         File.WriteAllBytes(Path.Combine(Data, "a.img"), FakeRemote.ContentFor("a.img", 100));
         File.WriteAllBytes(Path.Combine(Data, "x.img"), [7, 7, 7]);
         File.WriteAllText(Path.Combine(Data, "memo.txt"), "対象の名前ではない");
-        WriteSettings("/data/runA");
+        WriteSettings("/data/runA", change: s => s.FilePattern = "*.img"); // 名前で絞る設定 (0.2.0 までの既定) のときの確かめ
     }
 
     [Fact]
@@ -402,7 +402,7 @@ public sealed class ResumeDestinationFlowTests : IDisposable
         _remote.Put("a.img", 100);
         Directory.CreateDirectory(Data);
         File.WriteAllText(Path.Combine(Data, "memo.txt"), "対象の名前ではない");
-        WriteSettings("/data/runA");
+        WriteSettings("/data/runA", change: s => s.FilePattern = "*.img"); // 名前で絞る設定 (0.2.0 までの既定) のときの確かめ
         using (var window = new Window(this, "record.json"))
         {
             window.Start();
@@ -426,6 +426,13 @@ public sealed class ResumeDestinationFlowTests : IDisposable
         Assert.Equal(0, LocalFileStore.FindUnownedImages(Data, "*.img").Count);
         Directory.Delete(Path.Combine(Data, LocalFileStore.StateDirectoryName), recursive: true);
         Assert.Equal(2, LocalFileStore.FindUnownedImages(Data, "*.IMG").Count);
+
+        // すべてのファイルを取得するとき (既定の「*」) は、メモも数える。エクスプローラーが作るファイル (desktop.ini・Thumbs.db) は数えない。
+        File.WriteAllText(Path.Combine(Data, "desktop.ini"), "[.ShellClassInfo]");
+        File.WriteAllBytes(Path.Combine(Data, "Thumbs.db"), [1]);
+        var all = LocalFileStore.FindUnownedImages(Data, "*");
+        Assert.Equal(3, all.Count);
+        Assert.Equal(["a.img", "y.img"], all.Examples);
     });
 
     /// <summary>このユーザーに、そのフォルダの権限 <paramref name="rights"/> を禁じる (共有フォルダにつながらない間の代わり)。破棄すると元に戻す。</summary>

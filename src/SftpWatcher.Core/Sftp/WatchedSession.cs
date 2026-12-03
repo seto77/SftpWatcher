@@ -150,6 +150,12 @@ internal sealed class WatchedSession : ISftpSession
         return await Inner.GetTargetAttributesAsync(path, cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<string?> GetRealPathAsync(string path, CancellationToken cancellationToken)
+    {
+        using var activity = _watch.Begin(ActivityStage.Attributes, Connection, path);
+        return await Inner.GetRealPathAsync(path, cancellationToken).ConfigureAwait(false);
+    }
+
     public Task DownloadAsync(string path, Stream output, CancellationToken cancellationToken) => Inner.DownloadAsync(path, output, cancellationToken);
 
     public async Task<byte[][]?> ReadRangesAsync(string path, IReadOnlyList<(long Offset, int Length)> ranges, CancellationToken cancellationToken)

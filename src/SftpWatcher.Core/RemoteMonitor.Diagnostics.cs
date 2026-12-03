@@ -50,7 +50,11 @@ internal sealed partial class RemoteMonitor
         TimeSpan Listing,
         TimeSpan Duration,
         ListingMeasurement? Measurement,
-        bool Transferring);
+        bool Transferring,
+        int Folders,
+        int SkippedFolders,
+        int RotatedFolders,
+        TimeSpan OldestIdle);
 
     private void CountOutcome(ObserveOutcome outcome) => Interlocked.Increment(ref _outcomes[(int)outcome]);
 
@@ -87,7 +91,11 @@ internal sealed partial class RemoteMonitor
                 + (m.FirstResponse is { } first ? $"、初回 {DiagnosticText.Ms(first)}" : string.Empty);
         var extras = (note.Links > 0 ? $"、リンク {note.Links} (先を読めない {note.UnresolvedLinks})" : string.Empty)
             + (note.SkippedLinks > 0 ? $"、取らないリンク {note.SkippedLinks}" : string.Empty)
-            + (note.UnknownUntracked + note.UnknownDeferred > 0 ? $"、種類不明 {note.UnknownUntracked} (次へ回した {note.UnknownDeferred})" : string.Empty);
+            + (note.UnknownUntracked + note.UnknownDeferred > 0 ? $"、種類不明 {note.UnknownUntracked} (次へ回した {note.UnknownDeferred})" : string.Empty)
+            + (note.Folders + note.SkippedFolders > 0
+                ? $"、フォルダ: 読んだ {DiagnosticText.Count(note.Folders)}{(note.RotatedFolders > 0 ? $" (うち順繰りの読み直し {note.RotatedFolders})" : string.Empty)}・変わらず省いた {DiagnosticText.Count(note.SkippedFolders)}"
+                    + (note.OldestIdle > TimeSpan.Zero ? $" (最後に読んでから最長 {note.OldestIdle.TotalMinutes:0.#} 分)" : string.Empty)
+                : string.Empty);
         var results = $"新規 {outcomes[(int)ObserveOutcome.Discovered]}・完成 {outcomes[(int)ObserveOutcome.Queued]}"
             + $"・履歴で済 {outcomes[(int)ObserveOutcome.AlreadyCompleted]}"
             + $"・取得後に変化 {outcomes[(int)ObserveOutcome.ChangedAfterCompletion] + outcomes[(int)ObserveOutcome.ContentChangedAfterCompletion]}"

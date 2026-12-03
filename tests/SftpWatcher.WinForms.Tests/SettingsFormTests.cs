@@ -51,7 +51,7 @@ public sealed class SettingsFormTests : IDisposable
             Host = "host-a", Port = 22, UserName = "user", RemotePath = "/data/run1", LocalDirectory = @"D:\Data",
             ScanIntervalSeconds = 7, StabilitySeconds = 3.5, ExpectedFileSize = 29495296, TreatEmptyAsIncomplete = false,
             UniformFileSize = false, TransferConcurrency = 4, TransferConnections = 2, TransferOrder = TransferOrder.OldestFirst,
-            FastListing = false, FollowSymlinks = false, LocalSubfolder = false, FilePattern = "*.tif", AlwaysOnTop = true,
+            FastListing = false, FollowSymlinks = false, FollowFolderLinks = true, LocalSubfolder = false, FilePattern = "*.tif", AlwaysOnTop = true,
             AutoRefetchChanged = false,
         };
         settings.TrustedHostKeys["host-a:22"] = ["SHA256:aaa"];
@@ -74,6 +74,7 @@ public sealed class SettingsFormTests : IDisposable
 
         // 既定値と違う値が、画面に出ている。
         Assert.False(form.Find<CheckBox>("chkAutoRefetch").Checked);
+        Assert.True(form.Find<CheckBox>("chkFollowFolderLinks").Checked);
 
         // 何も触らなければ、読み出した内容は開いたときの設定と同じで、未保存の変更も無い。
         Assert.True(SettingsRules.SameContent(before, form.ReadDraft(out var problems)));
@@ -235,7 +236,7 @@ public sealed class SettingsFormTests : IDisposable
         var notes = new[]
         {
             "lblHostNote", "lblPortNote", "lblUserNote", "lblPasswordNote", "lblKeyNote", "lblPassphraseNote", "lblHostKeysNote", "lblSharingNote",
-            "lblRemoteNote", "lblLocalNote", "lblSubfolderNote", "lblPatternNote", "lblFollowLinksNote", "lblSinceNote", "lblTestNote",
+            "lblRemoteNote", "lblLocalNote", "lblSubfolderNote", "lblPatternNote", "lblFollowLinksNote", "lblFollowFolderLinksNote", "lblSinceNote", "lblTestNote",
             "lblIntervalNote", "lblStabilityNote", "lblExpectedNote", "lblEmptyNote", "lblUniformNote", "lblAutoRefetchNote", "lblOrderNote",
             "lblConnectionsNote", "lblWatchRareNote", "lblViewerNote", "lblAlwaysOnTopNote", "lblPreventSleepNote",
         };
@@ -484,6 +485,7 @@ public sealed class SettingsFormTests : IDisposable
         Assert.False(form.Find<Button>("btnBrowseRemote").Enabled);
         Assert.False(form.Find<Button>("btnTest").Enabled);
         Assert.False(form.Find<CheckBox>("chkFollowLinks").Enabled);
+        Assert.False(form.Find<CheckBox>("chkFollowFolderLinks").Enabled);
         Assert.False(form.Find<CheckBox>("chkAutoRefetch").Enabled);
         Assert.True(form.Find<CheckBox>("chkAlwaysOnTop").Enabled);
         Assert.False(form.Find<TextBox>("txtViewer").ReadOnly);

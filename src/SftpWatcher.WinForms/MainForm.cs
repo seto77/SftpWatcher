@@ -212,8 +212,8 @@ public partial class MainForm : Form
         toolTip.SetToolTip(lblCScan, "サーバー確認: サーバー側のフォルダの一覧を、最後まで読み終えてからの時間です。");
         toolTip.SetToolTip(lblSave, "新着保存: 監視中に新しく見つけた画像が、この PC に保存されてからの時間です。\r\n監視を始めたときに溜まっていた分や、取り直しでは進みません。\r\n測定が休みの間は、正常に監視していても伸びていきます。");
         toolTip.SetToolTip(lblCSave, "新着保存: 監視中に新しく見つけた画像が、この PC に保存されてからの時間です。");
-        toolTip.SetToolTip(lblCounts, "取得済: この PC に保存し終えた画像の数。未取得: 見つけたが、まだ保存し終えていない数。照合待ち・更新は、あるときだけ出ます (内訳は [詳細・ログ])。");
-        toolTip.SetToolTip(lblCCounts, "取得済: この PC に保存し終えた画像の数。未取得: 見つけたが、まだ保存し終えていない数。");
+        toolTip.SetToolTip(lblCounts, "取得済: この PC に保存し終えたファイルの数。未取得: 見つけたが、まだ保存し終えていない数。照合待ち・更新は、あるときだけ出ます (内訳は [詳細・ログ])。");
+        toolTip.SetToolTip(lblCCounts, "取得済: この PC に保存し終えたファイルの数。未取得: 見つけたが、まだ保存し終えていない数。");
         toolTip.SetToolTip(btnOpenReplaced, OpenReplacedTip);
         toolTip.SetToolTip(lblReplaced, "取り直しで置き換えた画像の、古い方の数と合計の大きさです (監視を始めたときに数え、その後は退避するたびに足しています)。");
         toolTip.SetToolTip(btnCorrections, "取得した後でサーバー側が更新されたので、新しい版に入れ替えた画像の一覧を開きます (いつ・どの画像が・古い版の場所)。\r\nこの一覧にある画像を使った解析は、やり直しが要るかもしれません。");
@@ -559,21 +559,21 @@ public partial class MainForm : Form
 
     private ExistingImagesChoice AskExistingImagesDialog(ExistingImagesQuestion question)
     {
-        var same = new TaskDialogButton("同じ取得元の画像なので続ける");
+        var same = new TaskDialogButton("同じ取得元のファイルなので続ける");
         var cancel = new TaskDialogButton("やめる");
         TaskDialogButton? fresh = question.NewDirectory is null ? null : new TaskDialogButton("新しいフォルダで始める");
         var examples = question.Examples.Count > 0 ? $" (例: {string.Join("、", question.Examples)})" : string.Empty;
         var page = new TaskDialogPage
         {
             Caption = "SftpWatcher",
-            Heading = "保存先に、もう画像があります",
-            Text = $"保存先: {question.Directory}\r\n画像: {question.Count:N0} 枚{examples}\r\n\r\n"
-                   + $"これから取得するフォルダ ({question.RunName}) の画像を、WinSCP などで取得したものですか。",
+            Heading = "保存先に、もうファイルがあります",
+            Text = $"保存先: {question.Directory}\r\nファイル: {question.Count:N0} 個{examples}\r\n\r\n"
+                   + $"これから取得するフォルダ ({question.RunName}) のファイルを、WinSCP などで取得したものですか。",
             Footnote = new TaskDialogFootnote(
-                "同じ取得元の画像なら、同じ名前の画像はサーバーと中身を照合してから「取得済」に数えます。"
+                "同じ取得元のファイルなら、同じ名前のものはサーバーと中身を照合してから「取得済」に数えます。"
                 + (question.NewDirectory is { } directory
-                    ? $"別の実験の画像なら [新しいフォルダで始める] を押してください。{directory} に保存し、元の画像には触れません。"
-                    : "別の実験の画像なら [やめる] を押して、[設定] で保存先を選び直してください。")),
+                    ? $"別の実験のファイルなら [新しいフォルダで始める] を押してください。{directory} に保存し、元のファイルには触れません。"
+                    : "別の実験のファイルなら [やめる] を押して、[設定] で保存先を選び直してください。")),
             Icon = TaskDialogIcon.Warning,
             AllowCancel = true,
             SizeToContent = true,
@@ -1756,15 +1756,15 @@ public partial class MainForm : Form
             return null;
         }
 
-        _log.Info($"保存先 {directory} には、このアプリの記録が無く、対象の画像が {count:N0} 枚あります。同じ取得元の画像かを尋ねます (新しいフォルダの候補 {fresh ?? "なし"})。");
+        _log.Info($"保存先 {directory} には、このアプリの記録が無く、対象のファイルが {count:N0} 個あります。同じ取得元のファイルかを尋ねます (新しいフォルダの候補 {fresh ?? "なし"})。");
         var choice = AskExistingImages(new ExistingImagesQuestion(directory, count, examples, fresh, StatusText.RunName(source.RemotePath.Trim())));
         switch (choice)
         {
             case ExistingImagesChoice.SameRun:
-                _log.Info("保存先に画像があるときの確認で、同じ取得元の画像として、この保存先に続けることが選ばれました (同じ名前の画像は、サーバーと照合してから取得済みに数えます)。");
+                _log.Info("保存先にファイルがあるときの確認で、同じ取得元のファイルとして、この保存先に続けることが選ばれました (同じ名前のものは、サーバーと照合してから取得済みに数えます)。");
                 return source;
             case ExistingImagesChoice.NewFolder when fresh is not null:
-                _log.Warn($"保存先 {directory} の画像は別の取得元のものなので、利用者の選択で、新しいフォルダ {fresh} に保存します (元の画像には、触れていません)。");
+                _log.Warn($"保存先 {directory} のファイルは別の取得元のものなので、利用者の選択で、新しいフォルダ {fresh} に保存します (元のファイルには、触れていません)。");
                 var next = source.Clone();
                 next.LocalDirectory = fresh;
                 next.LocalSubfolder = false;

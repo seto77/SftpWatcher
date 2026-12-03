@@ -23,16 +23,17 @@ public sealed class LatestImageTests : IDisposable
         _dir.Dispose();
     }
 
-    private FileStateTracker Create()
+    private FileStateTracker Create(string pattern = "*.img;*.txt", long? expectedSize = null)
     {
         var options = new WatchOptions
         {
             Connection = new ConnectionSettings { Host = "h", UserName = "u", Password = "p" },
             RemoteDirectory = "/data",
             LocalDirectory = _dir.Path,
-            FilePattern = "*.img;*.txt",
+            FilePattern = pattern,
             ScanInterval = TimeSpan.FromSeconds(10),
             StabilityInterval = TimeSpan.FromSeconds(2),
+            ExpectedFileSize = expectedSize,
         };
         _store = new LocalFileStore(_dir.Path, "id");
         _store.Initialize();
@@ -65,6 +66,53 @@ public sealed class LatestImageTests : IDisposable
 
     private static string Sha256(byte[] content) =>
         Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(content)).ToLowerInvariant();
+
+    [Fact]
+    public void すべてのファイルを取得するときは_画像でないものを最新画像にしない()
+    {
+        // 既定 (「*」) では、実験情報のテキストやログも取得する。最新画像には、画像の拡張子のものだけを選ぶ。
+        var tracker = Create("*");
+        Fetch(tracker, ("run.log", 5));
+        Assert.Null(tracker.Latest);
+        Fetch(tracker, ("det_0001.img", 10));
+        Fetch(tracker, ("det_0001.txt", 11), ("notes", 12));
+        Assert.Equal("det_0001.img", tracker.Latest?.Name);
+    }
+
+    [Fact]
+    public void すべてのファイルを取得するときは_画像でない空のファイルを_1分変わらなければ空のまま取得する()
+    {
+        var tracker = Create("*");
+        for (var seconds = 0; seconds <= 59; seconds++)
+        {
+            // 毎秒の走査でも (走査の回数ではなく) 1 分たつまでは取得しない。
+            tracker.Observe(Entry("flag.txt", 0, 1), ++_scan);
+            tracker.Observe(Entry("a.img", 0, 1), ++_scan);
+            Assert.False(tracker.TryDequeue(out _, out _, out _), $"{seconds} 秒で取得した");
+            _time.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        _time.Advance(TimeSpan.FromSeconds(1));
+        tracker.Observe(Entry("flag.txt", 0, 1), ++_scan);
+        tracker.Observe(Entry("a.img", 0, 1), ++_scan);
+        Assert.True(tracker.TryDequeue(out var file, out _, out _));
+        Assert.Equal("flag.txt", file.Name);
+
+        // 空の画像は、待ち続ける。
+        _time.Advance(TimeSpan.FromMinutes(10));
+        tracker.Observe(Entry("a.img", 0, 1), ++_scan);
+        Assert.False(tracker.TryDequeue(out _, out _, out _));
+    }
+
+    [Fact]
+    public void すべてのファイルを取得するときは_期待サイズを画像にだけ当てる()
+    {
+        // 期待サイズ (画像の大きさ) に合わないテキストも、取得する。画像は、期待サイズになるまで待つ。
+        var tracker = Create("*", expectedSize: 200);
+        Fetch(tracker, ("run.txt", 5), ("a.img", 6));
+        Assert.True(System.IO.File.Exists(_dir.File("run.txt")));
+        Assert.False(System.IO.File.Exists(_dir.File("a.img")));
+    }
 
     [Fact]
     public void 画像の後に実験情報のテキストを保存しても_最新画像は画像のまま()

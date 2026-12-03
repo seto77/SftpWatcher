@@ -1,0 +1,1689 @@
+using Microsoft.Extensions.Time.Testing;
+using SftpWatcher.Core;
+using SftpWatcher.Core.Sftp;
+
+namespace SftpWatcher.Core.Tests;
+
+/// <summary>
+/// 変わっていないフォルダの中は、毎回は読まない (RemoteMonitor.FolderSkip.cs。2026-12-03 作者の指示: 標準の形 — 実験のフォルダの中に
+/// Run のフォルダが何千個も並び、それぞれに 2 件 — で、WinSCP より速くする)。時間はすべて試験の時計で進める。
+/// サーバー側のフォルダの更新日時は、本物のファイルシステムと同じく、中に名前を作る・消すと変わる (FakeRemote.FolderClock)。
+/// </summary>
+public sealed class FolderSkipTests : IDisposable
+{
+    private const string RootPath = "/xustrg0/2026A8001";
+
+    private readonly TempDirectory _dir = new();
+    private readonly FakeRemote _remote = new() { Root = RootPath };
+    private readonly ListLog _log = new();
+    private readonly FakeTimeProvider _time = new(new DateTimeOffset(2026, 12, 3, 0, 0, 0, TimeSpan.Zero));
+    private LocalFileStore? _store;
+
+    public FolderSkipTests() => _remote.FolderClock = () => _time.GetUtcNow().UtcDateTime;
+
+    public void Dispose()
+    {
+        _store?.Dispose();
+        _dir.Dispose();
+    }
+
+    private WatchOptions Options() => new()
+    {
+        Connection = new ConnectionSettings { Host = "fake", UserName = "u", Password = "p" },
+        RemoteDirectory = RootPath,
+        LocalDirectory = _dir.Path,
+        ScanInterval = TimeSpan.FromSeconds(5),
+        StabilityInterval = TimeSpan.FromSeconds(2),
+        MinimumFreeSpace = 0,
+        AutoRefetchChanged = false,
+        ContentRecheckDelays = [], // 取得した後の内容の読み直しは、ここでは使わない (「内容の読み直しが済むまでのフォルダは_毎回読む」で確かめる)
+    };
+
+    /// <summary>
+    /// 試験での既定: 「新しい方から数個は毎回読む」は使わない (それは、専用の試験で確かめる)。
+    /// 更新日時を初めて見てから覚えるまでの時間は、5 秒に縮める (既定は 90 秒)。
+    /// </summary>
+    private static readonly RemoteMonitor.FolderSkipTuning Tuning = new() { Newest = 0, Settle = TimeSpan.FromSeconds(5) };
+
+    private sealed record Rig(WatchOptions Options, FileStateTracker Tracker, RemoteMonitor Monitor, DownloadWorker Worker, ISftpSession Session, WatcherMetrics Metrics);
+
+    private async Task<Rig> CreateAsync(WatchOptions? options = null, RemoteMonitor.FolderSkipTuning? tuning = null)
+    {
+        options ??= Options();
+        _store = new LocalFileStore(_dir.Path, "id");
+        _store.Initialize();
+        var tracker = new FileStateTracker(options, _store, _time);
+        var metrics = new WatcherMetrics(_time);
+        var monitor = new RemoteMonitor(options, tracker, metrics, _log, _time, _store) { FolderSkip = tuning ?? Tuning };
+        var worker = new DownloadWorker(options, tracker, _store, metrics, _log, _time, monitor.PathOf, monitor.GetCurrentAttributesAsync, null);
+        var session = _remote.Create(options.Connection);
+        await session.ConnectAsync(default);
+        return new Rig(options, tracker, monitor, worker, session, metrics);
+    }
+
+    private static Task Scan(Rig rig) => rig.Monitor.ScanOnceAsync(rig.Session, default);
+
+    /// <summary>走査を 1 回行い、その走査で、このフォルダの中を読んだ回数を返す。</summary>
+    private async Task<int> ScanCounting(Rig rig, string folder)
+    {
+        _remote.ClearListedPaths();
+        await Scan(rig);
+        return _remote.ListingsOf(folder);
+    }
+
+    /// <summary>いま転送待ちにあるものを、すべて取得し終えるまで転送を動かす。</summary>
+    private static async Task Download(Rig rig, int completed)
+    {
+        using var stop = new CancellationTokenSource();
+        var run = rig.Worker.RunAsync(rig.Session, stop.Token, default);
+        var deadline = Environment.TickCount64 + 10000;
+        while (rig.Tracker.GetCounts().Completed < completed)
+        {
+            Assert.True(Environment.TickCount64 < deadline, "時間内に取得が終わりませんでした");
+            await Task.Delay(10);
+        }
+
+        stop.Cancel();
+        await run.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    /// <summary>走査 → 安定待ち → 走査 → 取得、までを進める (取得済みが completed 件になるまで)。</summary>
+    private async Task Fetch(Rig rig, int completed)
+    {
+        for (var i = 0; i < 6; i++)
+        {
+            await Scan(rig);
+            var counts = rig.Tracker.GetCounts();
+            if (counts.Queued + counts.Completed >= completed)
+            {
+                break;
+            }
+
+            _time.Advance(rig.Tracker.CurrentStabilityInterval + TimeSpan.FromSeconds(1));
+        }
+
+        await Download(rig, completed);
+    }
+
+    /// <summary>取得した後、落ち着くまで待ち、中身を覚えさせる (この後の走査では、変わっていないフォルダの中を読まない)。</summary>
+    private async Task Settle(Rig rig)
+    {
+        _time.Advance(rig.Monitor.FolderSkip.Quiet + TimeSpan.FromSeconds(1));
+        await Scan(rig);
+        _time.Advance(TimeSpan.FromSeconds(5));
+        await Scan(rig);
+    }
+
+    private string Local(string relative) => Path.Combine(_dir.Path, relative.Replace('/', Path.DirectorySeparatorChar));
+
+    private void AssertFetched(string relative, int size)
+    {
+        var path = Local(relative);
+        Assert.True(File.Exists(path), "保存先に無い: " + path);
+        Assert.Equal(FakeRemote.ContentFor(relative, size), File.ReadAllBytes(path));
+    }
+
+    [Fact]
+    public async Task 変わっていないフォルダの中は_読まない()
+    {
+        _remote.Put("100001/a.img", 100);
+        _remote.Put("100001/b.img", 100);
+        _remote.Put("100002/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 3);
+        await Settle(rig);
+
+        _remote.ClearListedPaths();
+        for (var i = 0; i < 3; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(5));
+            await Scan(rig);
+        }
+
+        Assert.Equal(0, _remote.ListingsOf("100001"));
+        Assert.Equal(0, _remote.ListingsOf("100002"));
+        Assert.Equal(3, _remote.ListedPaths.Count); // 実験のフォルダ (親) だけは、毎回読む
+        Assert.Equal(2, rig.Monitor.SkippedFolders);
+
+        // 読まなかったフォルダの中のファイルも、数に入ったまま (消えたとはみなさない)。
+        Assert.Equal(3, rig.Metrics.LastScanMatched);
+        Assert.Equal(3, rig.Tracker.GetCounts().Completed);
+        Assert.True(_log.Contains("読まずに済ませました"), "省き始めたことを、1 回知らせる");
+    }
+
+    [Fact]
+    public async Task ファイルが増えたフォルダは_読んで取得する()
+    {
+        _remote.Put("100001/a.img", 100);
+        _remote.Put("100002/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 2);
+        await Settle(rig);
+        Assert.Equal(2, rig.Monitor.SkippedFolders);
+
+        // 古い Run のフォルダに、後からファイルが増える (フォルダの更新日時が変わる)。
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.Put("100001/b.img", 120);
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        Assert.Equal(0, _remote.ListingsOf("100002"));
+
+        await Fetch(rig, 3);
+        AssertFetched("100001/b.img", 120);
+    }
+
+    [Fact]
+    public async Task 新しいRunのフォルダは_すぐ読んで取得する()
+    {
+        _remote.Put("100001/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 1);
+        await Settle(rig);
+
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.Put("100002/a.img", 130);
+        Assert.Equal(1, await ScanCounting(rig, "100002"));
+        Assert.Equal(0, _remote.ListingsOf("100001"));
+        await Fetch(rig, 2);
+        AssertFetched("100002/a.img", 130);
+    }
+
+    [Fact]
+    public async Task 同じ1秒の中で後から増えたファイルも_見落とさない()
+    {
+        // フォルダの更新日時は 1 秒刻み。フォルダを読んだ直後、同じ 1 秒の中でファイルが増えても、フォルダの更新日時は変わらない。
+        // 対象外のファイルだけのフォルダにする (追跡するファイルが無いので、「取得待ちがあるから読む」には当たらない)。
+        var rig = await CreateAsync(Options() with { FilePattern = "*.img" });
+        await Scan(rig);
+        _remote.Put("100001/note.txt", 10);
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        _remote.Put("100001/x.img", 100); // 同じ 1 秒 (時計を進めていない)
+
+        _time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+        await Fetch(rig, 1);
+        AssertFetched("100001/x.img", 100);
+    }
+
+    [Fact]
+    public async Task 更新日時を初めて見てから間もない読み取りでは_まだ省かない()
+    {
+        var rig = await CreateAsync(Options() with { FilePattern = "*.img" });
+        await Scan(rig);
+        _remote.Put("100001/note.txt", 10);
+        Assert.Equal(1, await ScanCounting(rig, "100001")); // 初めて見た。読むが、まだ覚えない
+        _time.Advance(TimeSpan.FromSeconds(2));
+        Assert.Equal(1, await ScanCounting(rig, "100001")); // 2 秒後。まだ覚えない
+        _time.Advance(TimeSpan.FromSeconds(4));
+        Assert.Equal(1, await ScanCounting(rig, "100001")); // 6 秒後。読んで、覚える
+        _time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, await ScanCounting(rig, "100001")); // 以後は読まない
+    }
+
+    [Fact]
+    public async Task 取得したばかりのフォルダは_しばらく毎回読む()
+    {
+        _remote.Put("100001/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 1);
+
+        _time.Advance(TimeSpan.FromSeconds(30));
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        _time.Advance(TimeSpan.FromSeconds(60));
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+
+        // 取得から 2 分たつと、読まなくなる。
+        _time.Advance(TimeSpan.FromSeconds(40));
+        Assert.Equal(0, await ScanCounting(rig, "100001"));
+    }
+
+    [Fact]
+    public async Task 取得の済んでいないファイルのあるフォルダは_毎回読む()
+    {
+        _remote.Put("100001/a.img", 100);
+        _remote.Put("100002/a.img", 100);
+        _remote.Put("100002/empty.img", 0); // 0 バイトは未完成として待ち続ける
+        var rig = await CreateAsync();
+        await Fetch(rig, 2);
+        await Settle(rig);
+
+        for (var i = 0; i < 3; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(30));
+            _remote.ClearListedPaths();
+            await Scan(rig);
+            Assert.Equal(0, _remote.ListingsOf("100001"));
+            Assert.Equal(1, _remote.ListingsOf("100002"));
+        }
+
+        // 中身が入れば (同じ名前の書き換えなので、フォルダの更新日時は変わらない)、次の走査で気付いて取得する。
+        _remote.Put("100002/empty.img", 90);
+        await Fetch(rig, 3);
+        AssertFetched("100002/empty.img", 90);
+    }
+
+    [Fact]
+    public async Task 更新日時の新しい方から数個のフォルダは_変わっていなくても毎回読む()
+    {
+        _remote.Put("100001/a.img", 100);
+        _time.Advance(TimeSpan.FromSeconds(10));
+        _remote.Put("100002/a.img", 100);
+        _time.Advance(TimeSpan.FromSeconds(10));
+        _remote.Put("100003/a.img", 100);
+        var rig = await CreateAsync(tuning: Tuning with { Newest = 2 });
+        await Fetch(rig, 3);
+        await Settle(rig);
+
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.ClearListedPaths();
+        await Scan(rig);
+        Assert.Equal(0, _remote.ListingsOf("100001"));
+        Assert.Equal(1, _remote.ListingsOf("100002"));
+        Assert.Equal(1, _remote.ListingsOf("100003"));
+        Assert.Equal(1, rig.Monitor.SkippedFolders);
+    }
+
+    [Fact]
+    public async Task 省いているフォルダも_順繰りに読み直し_同じ名前の書き換えに気付く()
+    {
+        _remote.Put("100001/a.img", 100);
+        _remote.Put("100002/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 2);
+        await Settle(rig);
+
+        // 同じ名前のまま書き換える (フォルダの更新日時は変わらない)。次の走査では、読まないので気付かない。
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.Put("100001/a.img", 150);
+        Assert.Equal(0, await ScanCounting(rig, "100001"));
+        Assert.Equal(0, rig.Tracker.GetCounts().ChangedAfterCompletion);
+
+        // 最後に読んでから 10 分たつと、読み直す。そこで気付く (取りこぼしにはならない)。
+        _time.Advance(rig.Monitor.FolderSkip.SweepPeriod);
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        Assert.Equal(1, _remote.ListingsOf("100002"));
+        Assert.Equal(1, rig.Tracker.GetCounts().ChangedAfterCompletion);
+
+        // 変わったファイルのあるフォルダは、落ち着くまで毎回読む。変わっていない方は、また読まなくなる。
+        _time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        Assert.Equal(0, _remote.ListingsOf("100002"));
+    }
+
+    [Fact]
+    public async Task 順繰りの読み直しは_時間の枠の中で_古いものから少しずつ進める()
+    {
+        for (var i = 0; i < 6; i++)
+        {
+            _remote.Put($"10000{i}/a.img", 100);
+        }
+
+        var rig = await CreateAsync();
+        await Fetch(rig, 6);
+        await Settle(rig);
+        Assert.Equal(6, rig.Monitor.SkippedFolders);
+
+        // 一覧 1 回に、試験の時計で 0.7 秒かかるサーバー (時間の枠は、走査の間隔 5 秒の 1/4 = 1.25 秒)。
+        _time.Advance(rig.Monitor.FolderSkip.SweepPeriod);
+        _remote.ListingEntries = entries =>
+        {
+            _time.Advance(TimeSpan.FromMilliseconds(700));
+            return entries;
+        };
+
+        // 6 個とも読み直す時期だが、1 回の走査で読むのは 2 個まで (2 個目を読み始めるときは、まだ枠の中)。残りは次の走査で。
+        _remote.ClearListedPaths();
+        await Scan(rig);
+        Assert.Equal(3, _remote.ListedPaths.Count); // 親と、2 個
+        Assert.Equal(4, rig.Monitor.SkippedFolders);
+        Assert.Equal(6, rig.Metrics.LastScanMatched);
+
+        await Scan(rig);
+        await Scan(rig);
+        Assert.Equal(9, _remote.ListedPaths.Count);
+        for (var i = 0; i < 6; i++)
+        {
+            Assert.Equal(1, _remote.ListingsOf($"10000{i}")); // どのフォルダも、1 回ずつ読み直された
+        }
+
+        // 読み直しが済めば、また読まない。
+        _remote.ClearListedPaths();
+        await Scan(rig);
+        Assert.Single(_remote.ListedPaths);
+    }
+
+    [Fact]
+    public async Task フォルダの更新日時が変わらないサーバーでは_省くのをやめる()
+    {
+        _remote.Put("100001/a.img", 100);
+        _remote.Put("100002/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 2);
+        await Settle(rig);
+
+        // ファイルが増えても、フォルダの更新日時が変わらないサーバー。読まないので、すぐには気付かない。
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.PutPreservingFolderTime("100001/b.img", 120);
+        Assert.Equal(0, await ScanCounting(rig, "100001"));
+
+        // 順繰りの読み直しで見つけ、取得する (取りこぼしにはならない)。
+        _time.Advance(rig.Monitor.FolderSkip.SweepPeriod);
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        await Fetch(rig, 3);
+        AssertFetched("100001/b.img", 120);
+        Assert.False(_log.Contains("フォルダの更新日時が変わりませんでした"));
+
+        // 2 分たってもフォルダの更新日時が変わらなければ、このサーバーでは当てにできない。以後は、全部のフォルダを毎回読む。
+        for (var i = 0; i < 5; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(30));
+            await Scan(rig);
+        }
+
+        Assert.True(_log.Contains("フォルダの更新日時が変わりませんでした"), "省くのをやめたことを知らせる");
+        Assert.Contains(rig.Monitor.Adjustments, note => note.Contains("全部のフォルダの中を読んでいます", StringComparison.Ordinal));
+        for (var i = 0; i < 3; i++)
+        {
+            _time.Advance(rig.Monitor.FolderSkip.Quiet);
+            _remote.ClearListedPaths();
+            await Scan(rig);
+            Assert.Equal(1, _remote.ListingsOf("100001"));
+            Assert.Equal(1, _remote.ListingsOf("100002"));
+            Assert.Equal(0, rig.Monitor.SkippedFolders);
+        }
+    }
+
+    [Fact]
+    public async Task フォルダの更新日時が遅れて変わるだけなら_省くのをやめない()
+    {
+        _remote.Put("100001/a.img", 100);
+        _remote.Put("100002/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 2);
+        await Settle(rig);
+
+        // ファイルが増えたが、フォルダの更新日時は、すぐには変わらない (サーバーが日時を遅れて知らせる)。
+        _time.Advance(rig.Monitor.FolderSkip.SweepPeriod);
+        _remote.PutPreservingFolderTime("100001/b.img", 120);
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        await Fetch(rig, 3);
+
+        // 1 分後に、フォルダの更新日時が変わる。
+        _time.Advance(TimeSpan.FromSeconds(60));
+        _remote.SetFolderModified("100001", _time.GetUtcNow().UtcDateTime);
+        for (var i = 0; i < 6; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(30));
+            await Scan(rig);
+        }
+
+        Assert.False(_log.Contains("フォルダの更新日時が変わりませんでした"));
+        _time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, await ScanCounting(rig, "100001"));
+        Assert.Equal(2, rig.Monitor.SkippedFolders);
+    }
+
+    [Fact]
+    public async Task 一覧から名前が一時的に欠けても_省くのをやめず_取得待ちは見つけ直す()
+    {
+        // サーバーが、属性を読めなかった項目を一覧から黙って落とすことがある (OpenSSH)。フォルダの更新日時は変わらない。
+        _remote.Put("100001/a.img", 100);
+        _remote.Put("100002/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 2);
+        await Settle(rig);
+
+        // 0 バイトのファイル (未完成として待ち続ける) ができる。その中身を覚えるところまで進める。
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.Put("100001/b.img", 0);
+        for (var i = 0; i < 3; i++)
+        {
+            await Scan(rig);
+            _time.Advance(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+
+        // 1 回だけ、一覧から b.img が欠ける。取得待ちの追跡は、消えたものとして外れる (これまでと同じ)。
+        var omit = 1;
+        _remote.ListingEntries = entries => entries.Any(e => e.Name == "b.img") && omit-- > 0 ? entries.Where(e => e.Name != "b.img") : entries;
+        await Scan(rig);
+        Assert.Equal(0, rig.Tracker.GetCounts().Pending);
+
+        // 次の走査で、そのフォルダをまた読み、見つけ直す (フォルダの更新日時は変わっていないが、省かない)。
+        _time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+
+        // 名前が元に戻ったので、「このサーバーの更新日時は当てにならない」とは判断しない。
+        for (var i = 0; i < 6; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(30));
+            await Scan(rig);
+        }
+
+        Assert.False(_log.Contains("フォルダの更新日時が変わりませんでした"));
+        Assert.Equal(1, rig.Monitor.SkippedFolders); // 100002 は省いたまま
+
+        _remote.Put("100001/b.img", 90);
+        await Fetch(rig, 3);
+        AssertFetched("100001/b.img", 90);
+    }
+
+    [Fact]
+    public async Task 一覧から名前が減ったままなら_省くのをやめずに_そのフォルダだけ毎回読む()
+    {
+        _remote.Put("100001/a.img", 100);
+        _remote.Put("100001/note.txt", 10);
+        _remote.Put("100002/a.img", 100);
+        var rig = await CreateAsync(Options() with { FilePattern = "*.img" });
+        await Fetch(rig, 2);
+        await Settle(rig);
+        Assert.Equal(2, rig.Monitor.SkippedFolders);
+
+        // note.txt が、一覧に出なくなる (フォルダの更新日時は変わらない)。順繰りの読み直しで気付く。
+        var hide = true;
+        _remote.ListingEntries = entries => hide ? entries.Where(e => e.Name != "note.txt") : entries;
+        _time.Advance(rig.Monitor.FolderSkip.SweepPeriod);
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        for (var i = 0; i < 6; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(30));
+            Assert.Equal(1, await ScanCounting(rig, "100001")); // 名前が戻るまで、毎回読む (2 分を過ぎても、減った中身では覚え直さない)
+        }
+
+        // 名前が増えたのではないので、省くのはやめない。ほかのフォルダは、省いたまま。
+        Assert.False(_log.Contains("フォルダの更新日時が変わりませんでした"));
+        Assert.Equal(1, rig.Monitor.SkippedFolders);
+
+        // 名前が戻る (欠けてから 2 分以上後)。「名前が増えた」とは取り違えず、また省く。
+        hide = false;
+        _time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        for (var i = 0; i < 5; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(30));
+            Assert.Equal(0, await ScanCounting(rig, "100001"));
+        }
+
+        Assert.False(_log.Contains("フォルダの更新日時が変わりませんでした"));
+        Assert.Equal(2, rig.Monitor.SkippedFolders);
+    }
+
+    [Fact]
+    public async Task 覚える前に一覧から欠けた名前があれば_欠けた中身では覚えず_毎回読む()
+    {
+        // 覚える前の読み取りでは見えていた名前が、その後の読み取りでは、続けて欠けている (フォルダの更新日時は変わらない)。
+        var rig = await CreateAsync(Options() with { FilePattern = "*.img" });
+        await Scan(rig);
+        _remote.Put("100001/note.txt", 10);
+        _remote.Put("100001/memo.txt", 10);
+        Assert.Equal(1, await ScanCounting(rig, "100001")); // note・memo を見た (まだ覚えない)
+
+        var hide = true;
+        _remote.ListingEntries = entries => hide ? entries.Where(e => e.Name != "memo.txt") : entries;
+
+        // 前の読み取りと同じ中身が続いても、欠けた中身では覚えない (毎回読む)。
+        for (var i = 0; i < 8; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(30));
+            Assert.Equal(1, await ScanCounting(rig, "100001"));
+        }
+
+        // memo が戻る (フォルダの更新日時は変わらない)。毎回読んでいるので、すぐ気付く。戻った中身で覚えて、省く。
+        hide = false;
+        _time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        _time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, await ScanCounting(rig, "100001")); // 前と同じ。戻った中身で覚える
+        for (var i = 0; i < 5; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(30));
+            Assert.Equal(0, await ScanCounting(rig, "100001"));
+        }
+
+        Assert.False(_log.Contains("フォルダの更新日時が変わりませんでした"));
+    }
+
+    [Fact]
+    public async Task 覚える前に欠けた名前が長く戻らなければ_欠けた中身で覚え_後で戻っても_省くのをやめない()
+    {
+        // 更新日時の刻みが粗いサーバーでは、同じ刻みの中で名前が消えても、フォルダの更新日時が変わらない。いつまでも毎回読み続けない。
+        var hold = TimeSpan.FromMinutes(2);
+        var rig = await CreateAsync(Options() with { FilePattern = "*.img" }, Tuning with { MissingHold = hold });
+        await Scan(rig);
+        _remote.Put("100001/note.txt", 10);
+        _remote.Put("100001/memo.txt", 10);
+        Assert.Equal(1, await ScanCounting(rig, "100001")); // note・memo を見た (まだ覚えない)
+
+        var hide = true;
+        _remote.ListingEntries = entries => hide ? entries.Where(e => e.Name != "memo.txt") : entries;
+        _time.Advance(TimeSpan.FromSeconds(6));
+        Assert.Equal(1, await ScanCounting(rig, "100001")); // memo が欠けたのに、気付いた
+        for (var i = 0; i < 3; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(30));
+            Assert.Equal(1, await ScanCounting(rig, "100001")); // 2 分たつまでは、欠けた中身では覚えない
+        }
+
+        _time.Advance(TimeSpan.FromSeconds(30));
+        Assert.Equal(1, await ScanCounting(rig, "100001")); // 2 分たった。欠けた中身で覚える
+        for (var i = 0; i < 3; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(30));
+            Assert.Equal(0, await ScanCounting(rig, "100001"));
+        }
+
+        // memo が戻る (フォルダの更新日時は変わらない)。順繰りの読み直しで気付くが、いまの更新日時のもとで前に見た名前なので、
+        // 「フォルダの更新日時を当てにできない」の証拠にはしない。
+        hide = false;
+        _time.Advance(rig.Monitor.FolderSkip.SweepPeriod);
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        _time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, await ScanCounting(rig, "100001")); // 戻った中身で覚え直す
+        for (var i = 0; i < 5; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(30));
+            Assert.Equal(0, await ScanCounting(rig, "100001"));
+        }
+
+        Assert.False(_log.Contains("フォルダの更新日時が変わりませんでした"));
+    }
+
+    [Fact]
+    public async Task 覚える前に_欠けた名前が後から増えたら_その名前についても待ってから覚える()
+    {
+        var hold = TimeSpan.FromMinutes(2);
+        var rig = await CreateAsync(Options() with { FilePattern = "*.img" }, Tuning with { MissingHold = hold });
+        await Scan(rig);
+        _remote.Put("100001/note.txt", 10);
+        _remote.Put("100001/memo.txt", 10);
+        _remote.Put("100001/list.txt", 10);
+        Assert.Equal(1, await ScanCounting(rig, "100001")); // 3 つとも見た (まだ覚えない)
+
+        // memo が、一覧から欠ける。
+        var hidden = new HashSet<string> { "memo.txt" };
+        _remote.ListingEntries = entries => entries.Where(e => !hidden.Contains(e.Name));
+        _time.Advance(TimeSpan.FromSeconds(6));
+        Assert.Equal(1, await ScanCounting(rig, "100001")); // memo が欠けたのに、気付いた
+        _time.Advance(TimeSpan.FromSeconds(90));
+        Assert.Equal(1, await ScanCounting(rig, "100001")); // 1 分 30 秒
+
+        // memo の 2 分が過ぎる直前に、list も欠ける。
+        hidden.Add("list.txt");
+        _time.Advance(TimeSpan.FromSeconds(20));
+        Assert.Equal(1, await ScanCounting(rig, "100001")); // 1 分 50 秒。list が欠けたのに、気付いた
+        _time.Advance(TimeSpan.FromSeconds(20));
+        Assert.Equal(1, await ScanCounting(rig, "100001")); // memo の 2 分は過ぎたが、list はまだ 20 秒。覚えない
+        _time.Advance(TimeSpan.FromSeconds(20));
+        Assert.Equal(1, await ScanCounting(rig, "100001")); // 覚えていないので、読む (memo の待ち時間で、list の無い中身を覚えない)
+
+        // list が欠けてから 2 分たてば、欠けた中身で覚える。
+        _time.Advance(TimeSpan.FromSeconds(80));
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        for (var i = 0; i < 3; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(30));
+            Assert.Equal(0, await ScanCounting(rig, "100001"));
+        }
+    }
+
+    [Fact]
+    public async Task 取得待ちのファイルが_一覧から続けて欠けた後で戻ったら_次の走査で見つけ直す()
+    {
+        // 古い Run のフォルダ。a.img は取得済みで、落ち着いている。
+        _remote.Put("100001/a.img", 100);
+        _remote.Put("100002/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 2);
+        await Settle(rig);
+        Assert.Equal(2, rig.Monitor.SkippedFolders);
+
+        // そこへ b.img が増える。1 回見えた (取得待ち) 後、一覧から 2 回続けて欠ける (サーバーが、属性を読めなかった項目を落とした)。
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.Put("100001/b.img", 120);
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+
+        var hide = true;
+        _remote.ListingEntries = entries => hide ? entries.Where(e => e.Name != "b.img") : entries;
+        for (var i = 0; i < 2; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(6));
+            Assert.Equal(1, await ScanCounting(rig, "100001"));
+        }
+
+        Assert.Equal(0, rig.Tracker.GetCounts().Pending); // 見えなくなった取得待ちは、追跡を外す
+
+        // b.img が、一覧に戻る (フォルダの更新日時は変わらない)。欠けた中身で覚えていないので、次の走査で読んで、見つけ直す
+        // (覚えてしまうと、順繰りの読み直しまで気付けない)。
+        hide = false;
+        _time.Advance(TimeSpan.FromSeconds(6));
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+        await Fetch(rig, 3);
+        AssertFetched("100001/b.img", 120);
+    }
+
+    [Fact]
+    public async Task 同じ数のまま名前が入れ替わっても_フォルダの更新日時が変わらなければ_省くのをやめる()
+    {
+        // 標準の形: Run のフォルダに 2 件。そのうち 1 件が別の名前に入れ替わったのに、フォルダの更新日時が変わらないサーバー。
+        _remote.Put("100001/a.img", 100);
+        _remote.Put("100001/b.img", 100);
+        _remote.Put("100002/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 3);
+        await Settle(rig);
+        Assert.Equal(2, rig.Monitor.SkippedFolders);
+
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.ListingEntries = entries => entries.Where(e => e.Name != "b.img"); // b.img は、もう一覧に出ない
+        _remote.PutPreservingFolderTime("100001/c.img", 120);
+        Assert.Equal(0, await ScanCounting(rig, "100001"));
+
+        // 順繰りの読み直しで見つけ、取得する (取りこぼしにはならない)。
+        _time.Advance(rig.Monitor.FolderSkip.SweepPeriod);
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        await Fetch(rig, 4);
+        AssertFetched("100001/c.img", 120);
+        Assert.False(_log.Contains("フォルダの更新日時が変わりませんでした"));
+
+        // 名前の数は 2 件のままだが、覚えたときに無かった名前がある。2 分たっても更新日時が変わらなければ、省くのをやめる。
+        for (var i = 0; i < 5; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(30));
+            await Scan(rig);
+        }
+
+        Assert.True(_log.Contains("フォルダの更新日時が変わりませんでした"), "省くのをやめたことを知らせる");
+        _time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, await ScanCounting(rig, "100002"));
+        Assert.Equal(0, rig.Monitor.SkippedFolders);
+    }
+
+    [Fact]
+    public async Task 続けて2回_同じ中身を読めるまでは_覚えない()
+    {
+        var rig = await CreateAsync(Options() with { FilePattern = "*.img" });
+        await Scan(rig);
+        _remote.Put("100001/note.txt", 10);
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+
+        // 5 秒以上たった読み取りでも、前の読み取りと中身が違えば、まだ覚えない。
+        _time.Advance(TimeSpan.FromSeconds(10));
+        _remote.PutPreservingFolderTime("100001/note2.txt", 10);
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        _time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, await ScanCounting(rig, "100001")); // 前と同じ。ここで覚える
+        _time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, await ScanCounting(rig, "100001"));
+    }
+
+    [Fact]
+    public async Task 追跡を外した名前のあるフォルダは_中を読み直すまで_毎回読む対象にする()
+    {
+        _remote.Put("100001/a.img", 100);
+        _remote.Put("100001/x.img", 0); // 未完成として待ち続ける
+        _remote.Put("100002/y.img", 0);
+        var rig = await CreateAsync();
+        await Fetch(rig, 1);
+        Assert.Equal(2, rig.Tracker.GetCounts().Pending);
+
+        // 1 回だけ、一覧から x.img が欠ける。取得待ちの追跡が外れる (フォルダの更新日時は変わらない)。
+        var omit = 1;
+        _remote.ListingEntries = entries => entries.Any(e => e.Name == "x.img") && omit-- > 0 ? entries.Where(e => e.Name != "x.img") : entries;
+        await Scan(rig);
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+
+        // そのフォルダは、残りの追跡が落ち着いていても、中を読み直すまで「落ち着いていない」に入れる。時間がたっても外さない
+        // (次の走査が、何分も後になることがある: 走査の間隔の設定・つなぎ直しの待ち・長い走査)。
+        _time.Advance(TimeSpan.FromMinutes(30));
+        Assert.Contains("100001", rig.Tracker.BusyFolders(TimeSpan.FromMinutes(2)));
+
+        // 次の走査で読み直し、見つけ直す。
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        Assert.Equal(2, rig.Tracker.GetCounts().Pending);
+
+        // フォルダごと無くなったときは、その次の走査で、印を片付ける。
+        _remote.Remove("100002/y.img");
+        await Scan(rig); // y.img の追跡が外れ、印が付く
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+        Assert.Contains("100002", rig.Tracker.BusyFolders(TimeSpan.FromMinutes(2)));
+        await Scan(rig); // 100002 は、もう無い
+        Assert.DoesNotContain("100002", rig.Tracker.BusyFolders(TimeSpan.FromMinutes(2)));
+    }
+
+    [Fact]
+    public async Task 追跡を外した後_次の走査が何分も後でも_そのフォルダを読んで見つけ直す()
+    {
+        // 覚え済みのフォルダの中の取得待ちが、転送のときの問い合わせで一時的に「無い」とされ、追跡が外れた。
+        // ファイルはサーバーに残っていて、フォルダの更新日時も変わらない。
+        _remote.Put("100001/a.img", 100);
+        _remote.Put("100002/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 2);
+        await Settle(rig);
+
+        // 新しいファイルができ、転送待ちになる。そのフォルダの中身を覚えるところまで進める (転送は、まだしない)。
+        _time.Advance(TimeSpan.FromSeconds(5));
+        var created = _time.GetUtcNow().UtcDateTime;
+        _remote.Put("100001/x.img", 100);
+        for (var i = 0; i < 3; i++)
+        {
+            await Scan(rig);
+            _time.Advance(TimeSpan.FromSeconds(4));
+        }
+
+        Assert.Equal(1, rig.Tracker.GetCounts().Queued);
+
+        // 転送のときだけ、サーバーが「無い」と答える (フォルダの更新日時は、元のまま)。
+        _remote.Remove("100001/x.img");
+        _remote.SetFolderModified("100001", created);
+        using (var stop = new CancellationTokenSource())
+        {
+            var run = rig.Worker.RunAsync(rig.Session, stop.Token, default);
+            var deadline = Environment.TickCount64 + 10000;
+            while (rig.Tracker.GetCounts().Pending > 0)
+            {
+                Assert.True(Environment.TickCount64 < deadline, "時間内に、追跡が外れませんでした");
+                await Task.Delay(10);
+            }
+
+            stop.Cancel();
+            await run.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        _remote.PutPreservingFolderTime("100001/x.img", 100);
+
+        // 次の走査は 5 分後 (取得してからしばらく = 2 分より後、順繰りの読み直し = 10 分より前)。それでも、そのフォルダは読んで、見つけ直す。
+        _time.Advance(TimeSpan.FromMinutes(5));
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        Assert.Equal(0, _remote.ListingsOf("100002"));
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+        await Fetch(rig, 3);
+        AssertFetched("100001/x.img", 100);
+    }
+
+    [Fact]
+    public async Task 中を読むと続けて接続が切れるフォルダは_間を空けて_ほかのフォルダを読んだ後で読む()
+    {
+        _remote.Put("100001/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 1);
+
+        // いちばん新しい Run のフォルダ。初めは読めて、first.img を見つける (取得待ち)。
+        _time.Advance(TimeSpan.FromSeconds(10));
+        _remote.Put("100003/first.img", 100);
+        await Scan(rig);
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+
+        // その後、中を読むと応答が返らず、接続が切れるようになる (ストレージの一部の不調など)。
+        _time.Advance(TimeSpan.FromSeconds(1));
+        _remote.Put("100002/b.img", 100);
+        _remote.SetFolderModified("100003", _time.GetUtcNow().UtcDateTime.AddSeconds(1));
+        var broken = true;
+        _remote.ListingEntries = entries => broken && entries.Any(e => e.Name == "first.img") ? throw new SftpConnectionLostException("応答がありません") : entries;
+
+        // 新しいものから読むので、初めの 2 回は 100003 で切れ、ほかの Run に届かない。
+        for (var i = 0; i < 2; i++)
+        {
+            _remote.ClearListedPaths();
+            await Assert.ThrowsAsync<SftpConnectionLostException>(() => Scan(rig));
+            Assert.Equal(0, _remote.ListingsOf("100002"));
+            _time.Advance(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.True(_log.Contains("続けて接続が切れました"), "間を空けて読むことを、1 回知らせる");
+
+        // 3 回目からは、100003 を読まずに、走査を最後まで終える。ほかの Run の画像は見つけて取得できる。
+        // 100003 の中の取得待ちは、読まない間も、消えたとはみなさない。
+        for (var i = 0; i < 3; i++)
+        {
+            _remote.ClearListedPaths();
+            await Scan(rig);
+            Assert.Equal(0, _remote.ListingsOf("100003"));
+            Assert.Equal(1, _remote.ListingsOf("100002"));
+            _time.Advance(rig.Tracker.CurrentStabilityInterval + TimeSpan.FromSeconds(1));
+        }
+
+        await Download(rig, 2);
+        AssertFetched("100002/b.img", 100);
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+
+        // 30 秒空けた後、ほかのフォルダを読んだ後で、読んでみる。また切れたら、次は 1 分空ける。
+        _time.Advance(RemoteMonitor.FolderDropRetry);
+        _remote.ClearListedPaths();
+        await Assert.ThrowsAsync<SftpConnectionLostException>(() => Scan(rig));
+        Assert.Equal(RootPath + "/100003", _remote.ListedPaths[^1]);
+        Assert.Equal(1, _remote.ListingsOf("100002"));
+        _time.Advance(RemoteMonitor.FolderDropRetry + TimeSpan.FromSeconds(5));
+        _remote.ClearListedPaths();
+        await Scan(rig);
+        Assert.Equal(0, _remote.ListingsOf("100003"));
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+
+        // 読めるようになれば、次に読んでみたときに読めて、中の画像を取得する。その後は、元の順 (新しいものから) に戻る。
+        broken = false;
+        _time.Advance(RemoteMonitor.FolderDropRetry);
+        _remote.ClearListedPaths();
+        await Scan(rig);
+        Assert.Equal(RootPath + "/100003", _remote.ListedPaths[^1]);
+        Assert.True(_log.Contains("100003 を読めるようになりました"), "読めるようになったことを知らせる");
+        await Fetch(rig, 3);
+        AssertFetched("100003/first.img", 100);
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.ClearListedPaths();
+        await Scan(rig);
+        Assert.Equal(RootPath + "/100003", _remote.ListedPaths[1]);
+    }
+
+    [Fact]
+    public async Task 続けて接続が切れたフォルダは_時間が来ても_そこを読まずに最後まで終わった走査があるまで_読み直さない()
+    {
+        _remote.Put("100001/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 1);
+        _time.Advance(TimeSpan.FromSeconds(10));
+        _remote.Put("100003/first.img", 100);
+        await Scan(rig);
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+
+        // 100003 の中を読むと、接続が切れるようになる。2 回続けて切れる。
+        _time.Advance(TimeSpan.FromSeconds(1));
+        _remote.SetFolderModified("100003", _time.GetUtcNow().UtcDateTime.AddSeconds(1));
+        _remote.ListingEntries = entries => entries.Any(e => e.Name == "first.img") ? throw new SftpConnectionLostException("応答がありません") : entries;
+        for (var i = 0; i < 2; i++)
+        {
+            await Assert.ThrowsAsync<SftpConnectionLostException>(() => Scan(rig));
+            _time.Advance(TimeSpan.FromSeconds(5));
+        }
+
+        // 次の走査が 100003 に届くのが、間を空ける時間 (最長 10 分) より後になった (走査に長くかかる取得元・つなぎ直しに手間取った、など)。
+        // 時間は来ているが、切れた後に、最後まで終わった走査がまだ無い。読まずに、この走査を最後まで終える
+        // (時間だけで決めると、毎回読んでは切れ、走査が一度も最後まで終わらない)。
+        _time.Advance(RemoteMonitor.FolderDropRetryLimit + TimeSpan.FromMinutes(1));
+        Assert.Equal(0, await ScanCounting(rig, "100003"));
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending); // 中の取得待ちは、消えたとはみなさない
+
+        // 最後まで終わった走査が 1 回あったので、次は、ほかのフォルダを読んだ後で読んでみる。
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.ClearListedPaths();
+        await Assert.ThrowsAsync<SftpConnectionLostException>(() => Scan(rig));
+        Assert.Equal(RootPath + "/100003", _remote.ListedPaths[^1]);
+    }
+
+    [Fact]
+    public async Task 途中で終わった走査で_消えたのを見た_指定の日時より前のファイルは_省いた走査でも数えない()
+    {
+        var since = _time.GetUtcNow().UtcDateTime.AddHours(-1);
+        _remote.Put("100001/a.img", FakeRemote.ContentFor("100001/a.img", 100), since.AddMinutes(10));
+        _remote.Put("100001/old.img", FakeRemote.ContentFor("100001/old.img", 100), since.AddDays(-1));
+        _remote.Put("100002/a.img", FakeRemote.ContentFor("100002/a.img", 100), since.AddMinutes(10));
+        var rig = await CreateAsync(Options() with { ModifiedSinceUtc = since });
+        await Fetch(rig, 2);
+        await Settle(rig);
+        Assert.Equal(1, rig.Tracker.GetCounts().OlderThanSince);
+
+        // old.img が、サーバーから消える。その後の走査は、100001 の中を読んだ後、別の Run で接続が切れて、最後まで終わらない。
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.Remove("100001/old.img");
+        _remote.Put("100002/drop.img", FakeRemote.ContentFor("100002/drop.img", 100), since.AddMinutes(10));
+        _remote.SetFolderModified("100001", _time.GetUtcNow().UtcDateTime.AddSeconds(1));
+        _remote.ListingEntries = entries => entries.Any(e => e.Name == "drop.img") ? throw new SftpConnectionLostException("応答がありません") : entries;
+        for (var i = 0; i < 2; i++)
+        {
+            _remote.ClearListedPaths();
+            await Assert.ThrowsAsync<SftpConnectionLostException>(() => Scan(rig));
+            Assert.Equal(1, _remote.ListingsOf("100001"));
+            _time.Advance(TimeSpan.FromSeconds(6));
+        }
+
+        // 次の走査は、100001 を省いて、最後まで終わる。消えた old.img を、「指定の日時より前のファイル」の数に戻さない。
+        Assert.Equal(0, await ScanCounting(rig, "100001"));
+        Assert.Equal(0, rig.Tracker.GetCounts().OlderThanSince);
+    }
+
+    [Fact]
+    public async Task 途中で終わった走査で_消えたのを見た取得済みの名前は_省いた走査でも数えない()
+    {
+        _remote.Put("100001/a.img", 100);
+        _remote.Put("100001/b.img", 100);
+        _remote.Put("100002/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 3);
+        await Settle(rig);
+        Assert.Equal(3, rig.Metrics.LastScanMatched);
+
+        // b.img が、サーバーから消える (フォルダの更新日時が変わる)。その後の走査は、100001 の中を読んだ後、別の Run で接続が切れて、
+        // 最後まで終わらない (100001 は、更新日時の新しい方なので、先に読む)。
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.Remove("100001/b.img");
+        _remote.Put("100002/drop.img", 100);
+        _remote.SetFolderModified("100001", _time.GetUtcNow().UtcDateTime.AddSeconds(1));
+        _remote.ListingEntries = entries => entries.Any(e => e.Name == "drop.img") ? throw new SftpConnectionLostException("応答がありません") : entries;
+        for (var i = 0; i < 2; i++)
+        {
+            _remote.ClearListedPaths();
+            await Assert.ThrowsAsync<SftpConnectionLostException>(() => Scan(rig));
+            Assert.Equal(1, _remote.ListingsOf("100001"));
+            _time.Advance(TimeSpan.FromSeconds(6));
+        }
+
+        // 次の走査は、100001 を省いて、最後まで終わる (100002 は、間を空ける)。消えた b.img を、「見えた」に戻さない
+        // (数えるのは、100001/a.img と、読まなかった 100002 の下の a.img)。
+        Assert.Equal(0, await ScanCounting(rig, "100001"));
+        Assert.Equal(0, _remote.ListingsOf("100002"));
+        Assert.Equal(1, rig.Metrics.LastScanMatched);
+        Assert.Equal(2, rig.Tracker.GetCounts().RemoteCountAtLastScan);
+        Assert.Equal(3, rig.Tracker.GetCounts().Completed);
+    }
+
+    [Fact]
+    public async Task サーバーから消えた取得済みのファイルは_省いた走査でも数えない()
+    {
+        _remote.Put("100001/a.img", 100);
+        _remote.Put("100001/b.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 2);
+        await Settle(rig);
+        Assert.Equal(2, rig.Metrics.LastScanMatched);
+
+        // b.img が、サーバーから消える (フォルダの更新日時が変わる)。取得済みの追跡は、消えても外さない。
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.Remove("100001/b.img");
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        Assert.Equal(1, rig.Metrics.LastScanMatched);
+
+        // 覚え直して、また省く。省いた走査でも、消えた名前は「見えた」に戻さない (件数が、走査ごとに増減しない)。
+        await Settle(rig);
+        for (var i = 0; i < 3; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(5));
+            Assert.Equal(0, await ScanCounting(rig, "100001"));
+            Assert.Equal(1, rig.Metrics.LastScanMatched);
+            Assert.Equal(1, rig.Tracker.GetCounts().RemoteCountAtLastScan);
+            Assert.Equal(2, rig.Tracker.GetCounts().Completed);
+        }
+    }
+
+    [Fact]
+    public async Task サーバーから消えた取得済みのリンクのために_そのフォルダを読み続けない()
+    {
+        _remote.Put("100001/a.img", 100);
+        _remote.PutLink("100001/link.img", FakeRemote.ContentFor("target", 50));
+        var rig = await CreateAsync();
+        await Fetch(rig, 2);
+
+        // リンクが、サーバーから消える (確かめ直しの予定が、まだ残っているうちに)。
+        _time.Advance(TimeSpan.FromSeconds(30));
+        _remote.Remove("100001/link.img");
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+
+        // 落ち着けば、省く。消えたリンクを確かめに行かない (「確かめ直せないもの」に数えない)。
+        _time.Advance(rig.Monitor.FolderSkip.Quiet + TimeSpan.FromSeconds(1));
+        await Scan(rig);
+        _time.Advance(TimeSpan.FromSeconds(5));
+        await Scan(rig);
+        for (var i = 0; i < 3; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(30));
+            Assert.Equal(0, await ScanCounting(rig, "100001"));
+            Assert.Equal(0, rig.Tracker.UnverifiedCompletedLinks);
+            Assert.Equal(1, rig.Metrics.LastScanMatched);
+        }
+    }
+
+    [Fact]
+    public async Task 更新日時が変わったのを見た後_読む前に接続が切れ_更新日時が元に戻っていても_読む()
+    {
+        var original = _time.GetUtcNow().UtcDateTime;
+        _remote.Put("100001/a.img", 100);
+        _remote.Put("100002/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 2);
+        await Settle(rig);
+        Assert.Equal(2, rig.Monitor.SkippedFolders);
+
+        // ファイルが増える (フォルダの更新日時が変わる)。親の一覧では見えたが、中を読む途中で接続が切れる。
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.Put("100001/b.img", 120);
+        _remote.ListingEntries = entries => entries.Any(e => e.Name == "b.img") ? throw new SftpConnectionLostException("切れました") : entries;
+        await Assert.ThrowsAsync<SftpConnectionLostException>(() => Scan(rig));
+
+        // 失敗した走査では、省いたフォルダの下の追跡も、そのまま残る。
+        Assert.Equal(2, rig.Tracker.GetCounts().Completed);
+
+        // つなぎ直すまでの間に、フォルダの更新日時が元に戻る (日時を保つ写し直しなど)。前の覚えでは省かず、読んで取得する。
+        _remote.ListingEntries = null;
+        _remote.SetFolderModified("100001", original);
+        _time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        Assert.Equal(0, _remote.ListingsOf("100002"));
+        await Fetch(rig, 3);
+        AssertFetched("100001/b.img", 120);
+    }
+
+    [Fact]
+    public async Task 取得元のフォルダが無くなって作り直されたら_前の覚えを引き継がない()
+    {
+        _remote.Put("100001/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 1);
+        await Settle(rig);
+        Assert.Equal(1, rig.Monitor.SkippedFolders);
+
+        _remote.DirectoryExists = false;
+        _time.Advance(TimeSpan.FromSeconds(5));
+        await Scan(rig);
+        Assert.Equal(RemoteDirectoryState.Missing, rig.Monitor.DirectoryState);
+
+        // 同じ名前・同じ更新日時のフォルダが戻っても、中を読む。
+        _remote.DirectoryExists = true;
+        _time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+    }
+
+    [Fact]
+    public async Task 親の一覧の後で増えたファイルは_次の走査が遅れても_更新日時を当てにできない証拠にしない()
+    {
+        _remote.Put("100001/a.img", 100);
+        _remote.Put("100002/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 2);
+        await Settle(rig);
+
+        // 順繰りの読み直しの走査で、親の一覧を返した後・100001 の中を読む前に、100001 にファイルが増える (ふつうの競合)。
+        _time.Advance(rig.Monitor.FolderSkip.SweepPeriod);
+        var added = false;
+        _remote.ListingEntries = entries =>
+        {
+            if (!added && entries.Any(e => e.Name == "100001"))
+            {
+                added = true;
+                _time.Advance(TimeSpan.FromSeconds(1));
+                _remote.Put("100001/b.img", 120);
+            }
+
+            return entries;
+        };
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        Assert.True(added);
+
+        // 次の走査は、3 分後 (つなぎ直しの待ち・PC のスリープなど)。親の一覧に新しい更新日時が出ているので、証拠にはしない。
+        _time.Advance(rig.Monitor.FolderSkip.LagLimit + TimeSpan.FromMinutes(1));
+        await Fetch(rig, 3);
+        AssertFetched("100001/b.img", 120);
+        Assert.False(_log.Contains("フォルダの更新日時が変わりませんでした"));
+        await Settle(rig);
+        Assert.Equal(2, rig.Monitor.SkippedFolders);
+    }
+
+    [Fact]
+    public async Task 省くのをやめた走査に_順繰り待ちが残っていても_走査は最後まで終わる()
+    {
+        for (var i = 1; i <= 4; i++)
+        {
+            _remote.Put($"10000{i}/a.img", 100);
+        }
+
+        // 順繰りの読み直しの間隔を、見分けの猶予と同じ 2 分にする (やめる走査で、ほかのフォルダが読み直しの時期になるように)。
+        var rig = await CreateAsync(tuning: Tuning with { SweepPeriod = TimeSpan.FromMinutes(2) });
+        await Fetch(rig, 4);
+        await Settle(rig);
+        Assert.Equal(4, rig.Monitor.SkippedFolders);
+
+        // 100001 に、フォルダの更新日時が変わらないままファイルが増える。順繰りの読み直しで見つけて取得する。
+        _time.Advance(TimeSpan.FromMinutes(2));
+        _remote.PutPreservingFolderTime("100001/b.img", 120);
+        await Fetch(rig, 5);
+
+        // 2 分後。100001 を読んだところで省くのをやめる。同じ走査に、読み直しの時期の来たフォルダが 3 個残っている
+        // (一覧 1 回に 0.7 秒かかるので、時間の枠 1.25 秒の中で読めるのは 2 個)。
+        _time.Advance(TimeSpan.FromMinutes(2));
+        _remote.ListingEntries = entries =>
+        {
+            _time.Advance(TimeSpan.FromMilliseconds(700));
+            return entries;
+        };
+        _remote.ClearListedPaths();
+        await Scan(rig);
+        Assert.True(_log.Contains("フォルダの更新日時が変わりませんでした"));
+        Assert.Equal(4, _remote.ListedPaths.Count); // 親・100001・読み直しの 2 個
+        Assert.Equal(1, rig.Monitor.SkippedFolders);
+        Assert.Equal(5, rig.Tracker.GetCounts().Completed);
+        Assert.Equal(5, rig.Metrics.LastScanMatched);
+
+        // 次の走査からは、全部読む。
+        _remote.ListingEntries = null;
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.ClearListedPaths();
+        await Scan(rig);
+        Assert.Equal(5, _remote.ListedPaths.Count);
+        Assert.Equal(0, rig.Monitor.SkippedFolders);
+    }
+
+    [Fact]
+    public async Task 順繰りの読み直しで接続が切れるフォルダは_次の走査では選び直さない()
+    {
+        _remote.Put("100001/only1.img", 100);
+        _remote.Put("100002/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 2);
+        await Settle(rig);
+
+        // 100001 は、中を読むと応答が返らず、接続が切れる (ストレージの一部の不調など)。
+        _remote.ListingEntries = entries => entries.Any(e => e.Name == "only1.img") ? throw new SftpConnectionLostException("応答がありません") : entries;
+        _time.Advance(rig.Monitor.FolderSkip.SweepPeriod);
+        var failed = 0;
+        for (var i = 0; i < 2; i++)
+        {
+            try
+            {
+                await Scan(rig);
+            }
+            catch (SftpConnectionLostException)
+            {
+                failed++;
+            }
+        }
+
+        // 切れるのは 1 回だけ。読もうとしたことを覚えているので、次の走査では選び直さず、走査は最後まで終わる。
+        Assert.Equal(1, failed);
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.Put("100003/a.img", 100);
+        _remote.ClearListedPaths();
+        await Fetch(rig, 3); // 新しい Run の取得は止まらない
+        Assert.Equal(0, _remote.ListingsOf("100001"));
+        AssertFetched("100003/a.img", 100);
+    }
+
+    [Fact]
+    public async Task 指定した日時より前のファイルのあるフォルダを省いても_数は変わらない()
+    {
+        var since = _time.GetUtcNow().UtcDateTime.AddHours(-1);
+        _remote.Put("100001/old.img", FakeRemote.ContentFor("100001/old.img", 100), since.AddDays(-1));
+        _remote.Put("100002/new.img", FakeRemote.ContentFor("100002/new.img", 100), since.AddMinutes(10));
+        var rig = await CreateAsync(Options() with { ModifiedSinceUtc = since });
+        await Fetch(rig, 1);
+        await Settle(rig);
+        Assert.Equal(2, rig.Monitor.SkippedFolders);
+
+        for (var i = 0; i < 3; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(5));
+            Assert.Equal(0, await ScanCounting(rig, "100001"));
+            var counts = rig.Tracker.GetCounts();
+            Assert.Equal(1, counts.OlderThanSince);
+            Assert.Equal(1, counts.Completed);
+            Assert.Equal(2, rig.Metrics.LastScanMatched);
+        }
+    }
+
+    [Fact]
+    public async Task 読めなくなったフォルダは_覚えを捨て_読めるようになったら読み直す()
+    {
+        _remote.Put("100001/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 1);
+        await Settle(rig);
+
+        // 順繰りの読み直しのときに、読めなかった。
+        _remote.SetFolderUnreadable("100001", true);
+        _time.Advance(rig.Monitor.FolderSkip.SweepPeriod);
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        Assert.True(_log.Contains("読めませんでした"));
+        Assert.Equal(1, rig.Tracker.GetCounts().Completed);
+
+        // 読めない間は、毎回試す (覚えを捨てたので、省かない)。
+        _time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+
+        // 読めるようになったら読み、覚え直してから (更新日時を見てから 5 秒以上後の読み取りで)、また省く。
+        _remote.SetFolderUnreadable("100001", false);
+        _time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        Assert.True(_log.Contains("読めるようになりました"));
+        _time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        _time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, await ScanCounting(rig, "100001"));
+    }
+
+    [Fact]
+    public async Task 種別を返さないサーバーでは_省かない()
+    {
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.Put("100001/a.img", 100);
+        var rig = await CreateAsync(Options() with { FilePattern = "*.img" });
+        await Fetch(rig, 1);
+        await Settle(rig);
+
+        for (var i = 0; i < 3; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, await ScanCounting(rig, "100001"));
+            Assert.Equal(0, rig.Monitor.SkippedFolders);
+        }
+    }
+
+    [Fact]
+    public async Task 更新日時を返さないサーバーでは_省かない()
+    {
+        _remote.Put("100001/a.img", 100);
+        _remote.SetFolderModified("100001", DateTime.MinValue);
+        var rig = await CreateAsync();
+        await Fetch(rig, 1);
+        await Settle(rig);
+
+        for (var i = 0; i < 3; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, await ScanCounting(rig, "100001"));
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task 一覧取得を高速化しない設定では_省かない(bool sequential)
+    {
+        _remote.Put("100001/a.img", 100);
+        var options = sequential ? Options() with { ListPipelineDepth = 1 } : Options() with { SkipUnchangedFolders = false };
+        var rig = await CreateAsync(options);
+        await Fetch(rig, 1);
+        await Settle(rig);
+
+        for (var i = 0; i < 3; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, await ScanCounting(rig, "100001"));
+            Assert.Equal(0, rig.Monitor.SkippedFolders);
+        }
+    }
+
+    [Fact]
+    public async Task サブフォルダのあるフォルダは毎回読み_その下の変わっていないフォルダは省く()
+    {
+        _remote.Put("groupA/100001/a.img", 100);
+        _remote.Put("groupA/100002/a.img", 100);
+        _remote.Put("groupB/100003/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 3);
+        await Settle(rig);
+
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.ClearListedPaths();
+        await Scan(rig);
+        Assert.Equal(1, _remote.ListingsOf("groupA"));
+        Assert.Equal(1, _remote.ListingsOf("groupB"));
+        Assert.Equal(0, _remote.ListingsOf("groupA/100001"));
+        Assert.Equal(0, _remote.ListingsOf("groupA/100002"));
+        Assert.Equal(0, _remote.ListingsOf("groupB/100003"));
+        Assert.Equal(3, rig.Monitor.SkippedFolders);
+
+        // 下の階層に新しい Run のフォルダができれば、見つけて取得する。
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.Put("groupB/100004/a.img", 110);
+        await Fetch(rig, 4);
+        AssertFetched("groupB/100004/a.img", 110);
+    }
+
+    [Fact]
+    public async Task 空のフォルダも保存先に作り_その後は省く()
+    {
+        _remote.PutFolder("100001");
+        _remote.Put("100002/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 1);
+        Assert.True(Directory.Exists(Local("100001")));
+        await Settle(rig);
+
+        _time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, await ScanCounting(rig, "100001"));
+        Assert.Equal(2, rig.Monitor.SkippedFolders);
+
+        // 空だったフォルダにファイルができれば、読んで取得する。
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.Put("100001/a.img", 140);
+        await Fetch(rig, 2);
+        AssertFetched("100001/a.img", 140);
+    }
+
+    [Fact]
+    public async Task 対象外のリンクのあるフォルダは_省かない()
+    {
+        // リンクを取得しない設定。フォルダの中のリンクは、数えて知らせるだけ。そのフォルダは、これまでどおり毎回読む。
+        _remote.Put("100001/a.img", 100);
+        _remote.PutLink("100001/link.img", FakeRemote.ContentFor("target", 50));
+        var rig = await CreateAsync(Options() with { FollowSymlinks = false });
+        await Fetch(rig, 1);
+        await Settle(rig);
+
+        for (var i = 0; i < 3; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, await ScanCounting(rig, "100001"));
+            Assert.Equal(1, rig.Monitor.SkippedSymlinks);
+        }
+    }
+
+    [Fact]
+    public async Task 取得済みのリンクだけのフォルダは省き_リンクの先が変わったら気付く()
+    {
+        _remote.PutLink("100001/link.img", FakeRemote.ContentFor("target", 50));
+        _remote.Put("100002/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 2);
+
+        // 取得してから日の浅いリンクは、間隔を広げながら確かめ直す (最後は 10 分後)。その間は、フォルダも毎回読む。
+        for (var i = 0; i < 24; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(30));
+            var read = await ScanCounting(rig, "100001");
+            if (i < 10)
+            {
+                Assert.Equal(1, read);
+            }
+        }
+
+        _time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, await ScanCounting(rig, "100001"));
+        Assert.Equal(2, rig.Monitor.SkippedFolders);
+        Assert.Equal(1, rig.Monitor.Symlinks);
+        Assert.Equal(2, rig.Metrics.LastScanMatched);
+
+        // リンクの先が変わる (フォルダの更新日時は変わらない)。フォルダの中は読まないが、リンクの先の確かめ直しで気付く。
+        _remote.PutLink("100001/link.img", FakeRemote.ContentFor("target2", 70));
+        _time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, await ScanCounting(rig, "100001"));
+        Assert.Equal(1, rig.Tracker.GetCounts().ChangedAfterCompletion);
+    }
+
+    [Fact]
+    public async Task つなぎ直しても_覚えは残る()
+    {
+        _remote.Put("100001/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 1);
+        await Settle(rig);
+
+        var session = _remote.Create(rig.Options.Connection);
+        await session.ConnectAsync(default);
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.ClearListedPaths();
+        await rig.Monitor.ScanOnceAsync(session, default);
+        Assert.Equal(0, _remote.ListingsOf("100001"));
+        Assert.Equal(1, rig.Monitor.SkippedFolders);
+    }
+
+    [Fact]
+    public async Task 消えたフォルダが同じ名前で作り直されたら_読む()
+    {
+        _remote.Put("100001/a.img", 100);
+        _remote.Put("100002/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 2);
+        await Settle(rig);
+
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.Remove("100001/a.img"); // フォルダごと無くなる
+        await Scan(rig);
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.Put("100001/b.img", 100);
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        Assert.Equal(0, _remote.ListingsOf("100002"));
+        await Fetch(rig, 3);
+        AssertFetched("100001/b.img", 100);
+    }
+
+    [Fact]
+    public async Task 監視を始めた直後は_更新日時の新しいフォルダから読む()
+    {
+        // Run の番号は増えていくので、名前順に読むと、いま測っている Run が最後になる。
+        _remote.Put("100001/a.img", 100);
+        _time.Advance(TimeSpan.FromSeconds(10));
+        _remote.Put("100002/a.img", 100);
+        _time.Advance(TimeSpan.FromSeconds(10));
+        _remote.Put("100003/a.img", 100);
+        var rig = await CreateAsync();
+        await Scan(rig);
+        Assert.Equal([RootPath, RootPath + "/100003", RootPath + "/100002", RootPath + "/100001"], _remote.ListedPaths);
+    }
+
+    [Fact]
+    public async Task 指定した日時より前のファイルが後から更新されたら_順繰りの読み直しで気付いて取得する()
+    {
+        // 弱くなった点 (受け入れ済み): 同じ名前のままの更新ではフォルダの更新日時が変わらないので、気付くのは順繰りの読み直しの後。
+        var since = _time.GetUtcNow().UtcDateTime.AddHours(-1);
+        _remote.Put("100001/old.img", FakeRemote.ContentFor("100001/old.img", 100), since.AddDays(-1));
+        _remote.Put("100002/new.img", FakeRemote.ContentFor("100002/new.img", 100), since.AddMinutes(10));
+        var rig = await CreateAsync(Options() with { ModifiedSinceUtc = since });
+        await Fetch(rig, 1);
+        await Settle(rig);
+        Assert.Equal(2, rig.Monitor.SkippedFolders);
+
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.Put("100001/old.img", FakeRemote.ContentFor("100001/old.img", 120), _time.GetUtcNow().UtcDateTime);
+        Assert.Equal(0, await ScanCounting(rig, "100001"));
+        Assert.Equal(1, rig.Tracker.GetCounts().OlderThanSince);
+
+        _time.Advance(rig.Monitor.FolderSkip.SweepPeriod);
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        await Fetch(rig, 2);
+        AssertFetched("100001/old.img", 120);
+    }
+
+    [Fact]
+    public async Task 内容の読み直しが済むまでのフォルダは_毎回読む()
+    {
+        // 取得した後の内容の読み直し (10 秒後と 60 秒後) を使う。「取得してからしばらく」は 5 秒に縮め、読み直しの予定だけが効く形にする。
+        _remote.Put("100001/a.img", 100);
+        var options = Options() with { ContentRecheckDelays = [TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(60)] };
+        var rig = await CreateAsync(options, Tuning with { Quiet = TimeSpan.FromSeconds(5) });
+        await Fetch(rig, 1);
+
+        for (var i = 0; i < 5; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(10));
+            Assert.Equal(1, await ScanCounting(rig, "100001")); // 取得から 50 秒まで。読み直しが残っているので、毎回読む
+        }
+
+        // 60 秒後の読み直しが済めば、省く。
+        var skipped = false;
+        for (var i = 0; i < 6 && !skipped; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(10));
+            skipped = await ScanCounting(rig, "100001") == 0;
+        }
+
+        Assert.True(skipped, "内容の読み直しが済んだ後は、省く");
+    }
+
+    [Fact]
+    public async Task 順繰りの読み直しで気付いた書き換えを_自動で取り直し_済めばまた省く()
+    {
+        _remote.Put("100001/a.img", 100);
+        _remote.Put("100002/a.img", 100);
+        var rig = await CreateAsync(Options() with { AutoRefetchChanged = true });
+        await Fetch(rig, 2);
+        await Settle(rig);
+
+        // 同じ名前のまま書き換える (フォルダの更新日時は変わらない)。順繰りの読み直しで気付く。
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.Put("100001/a.img", 150);
+        _time.Advance(rig.Monitor.FolderSkip.SweepPeriod);
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+
+        // 気付いた後は、取り直しが済むまで、そのフォルダを毎回読む (安定待ち → 転送)。
+        var path = Local("100001/a.img");
+        for (var i = 0; i < 12 && new FileInfo(path).Length != 150; i++)
+        {
+            _time.Advance(rig.Tracker.CurrentStabilityInterval + TimeSpan.FromSeconds(1));
+            Assert.Equal(1, await ScanCounting(rig, "100001"));
+            if (rig.Tracker.GetCounts().Queued > 0)
+            {
+                await Download(rig, 2);
+            }
+        }
+
+        AssertFetched("100001/a.img", 150);
+
+        // 落ち着けば、また省く。
+        await Settle(rig);
+        _time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, await ScanCounting(rig, "100001"));
+        Assert.Equal(2, rig.Monitor.SkippedFolders);
+    }
+
+    [Fact]
+    public async Task 順繰りの読み直しの時間は_新しい画像の発見が遅れるかの判定に入れない()
+    {
+        for (var i = 1; i <= 6; i++)
+        {
+            _remote.Put($"10000{i}/a.img", 100);
+        }
+
+        // 順繰りの読み直しが、毎回の走査で時間の枠を使い切る形にする (読み直しの間隔 10 秒、フォルダの一覧 1 回に 0.7 秒)。
+        var rig = await CreateAsync(tuning: Tuning with { SweepPeriod = TimeSpan.FromSeconds(10) });
+        _remote.ListingEntries = entries =>
+        {
+            if (entries.Any(e => e.Name.EndsWith(".img", StringComparison.Ordinal)))
+            {
+                _time.Advance(TimeSpan.FromMilliseconds(700));
+            }
+
+            return entries;
+        };
+
+        // 取得が済むまでは、全部のフォルダを読む (一覧に 4.2 秒)。「サーバーのフォルダの確認に時間がかかっている」と判定される。
+        await Fetch(rig, 6);
+        Assert.Equal(FastDiscoveryMode.SlowWithoutShortcut, rig.Monitor.FastDiscoveryStatus.Mode);
+
+        // 省き始めた後。毎回、順繰りの読み直しに 1.4 秒使うが、読むと決めたフォルダは無く、新しい画像の発見は遅れない。
+        // 判定は「速くなった」に戻る (1 秒未満が 10 回続く)。
+        _time.Advance(rig.Monitor.FolderSkip.Quiet + TimeSpan.FromSeconds(1));
+        var rotated = 0;
+        for (var i = 0; i < 14; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(5));
+            _remote.ClearListedPaths();
+            await Scan(rig);
+            rotated += _remote.ListedPaths.Count - 1;
+        }
+
+        Assert.True(rotated >= 20, $"順繰りの読み直しが、ほぼ毎回動いている (読んだ数 {rotated})");
+        Assert.Equal(FastDiscoveryMode.Off, rig.Monitor.FastDiscoveryStatus.Mode);
+    }
+
+    [Fact]
+    public async Task フォルダが多すぎるときは_名前順に読み_入らなかったフォルダの取得待ちを残す()
+    {
+        _remote.Put("100001/a.img", 100);
+        _remote.Put("100002/a.img", 100);
+        _remote.Put("100003/x.img", 0); // 未完成として待ち続ける
+        var rig = await CreateAsync();
+        rig.Monitor.FolderLimit = 3;
+        await Fetch(rig, 2);
+        await Settle(rig);
+
+        // 上限ちょうど。省く (取得待ちのある 100003 は、毎回読む)。
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.ClearListedPaths();
+        await Scan(rig);
+        Assert.Equal(2, rig.Monitor.SkippedFolders);
+        Assert.Equal(1, _remote.ListingsOf("100003"));
+        Assert.False(_log.Contains("サブフォルダが多すぎる"));
+
+        // 名前順で先頭になるフォルダが増え、上限を超える。名前順に 3 個読み、最後の 100003 には入らない。
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.Put("100000/a.img", 100);
+        for (var i = 0; i < 3; i++)
+        {
+            _remote.ClearListedPaths();
+            await Scan(rig);
+            Assert.Equal([RootPath, RootPath + "/100000", RootPath + "/100001", RootPath + "/100002"], _remote.ListedPaths);
+            Assert.Equal(0, rig.Monitor.SkippedFolders);
+
+            // 入らなかったフォルダの下の取得待ち (100003/x.img) は、消えたとはみなさない (もう 1 件は、新しく見つけた 100000/a.img)。
+            Assert.Equal(2, rig.Tracker.GetCounts().Pending);
+            _time.Advance(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.True(_log.Contains("サブフォルダが多すぎる"));
+        await Fetch(rig, 3);
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+
+        // 上限に収まれば、覚え直して、また省く。
+        _remote.Remove("100000/a.img");
+        await Settle(rig);
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.ClearListedPaths();
+        await Scan(rig);
+        Assert.Equal(0, _remote.ListingsOf("100001"));
+        Assert.Equal(0, _remote.ListingsOf("100002"));
+        Assert.Equal(1, _remote.ListingsOf("100003"));
+        Assert.Equal(2, rig.Monitor.SkippedFolders);
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+    }
+
+    [Fact]
+    public async Task フォルダが多すぎて_読み直し待ちのフォルダに入れなくても_その下の追跡は残る()
+    {
+        for (var i = 1; i <= 3; i++)
+        {
+            _remote.Put($"10000{i}/a.img", 100);
+        }
+
+        var rig = await CreateAsync();
+        rig.Monitor.FolderLimit = 4;
+        await Fetch(rig, 3);
+        await Settle(rig);
+        Assert.Equal(3, rig.Monitor.SkippedFolders);
+
+        // 3 個とも読み直しの時期。そこへ新しい Run が 2 個増える: 合計 5 個で上限を超えるので、この走査は名前順に読む。
+        _time.Advance(rig.Monitor.FolderSkip.SweepPeriod);
+        _remote.Put("100004/a.img", 100);
+        _remote.Put("100005/a.img", 100);
+        _remote.ClearListedPaths();
+        await Scan(rig);
+        Assert.Equal(5, _remote.ListedPaths.Count); // 親と、名前順の 4 個
+        Assert.Equal(0, _remote.ListingsOf("100005"));
+        Assert.Equal(3, rig.Tracker.GetCounts().Completed);
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+    }
+
+    [Fact]
+    public async Task フォルダが多すぎる取得元が2段のときは_更新日時の新しい親の下を先に読む()
+    {
+        // 実験のフォルダ A・B の下に、Run のフォルダが 2 個ずつ。上限は 5 個 (A・B と、Run 3 個まで)。
+        _remote.Put("A/100001/a.img", 100);
+        _remote.Put("A/100002/a.img", 100);
+        _time.Advance(TimeSpan.FromSeconds(10));
+        _remote.Put("B/100003/a.img", 100);
+        _remote.Put("B/100004/a.img", 100);
+        var rig = await CreateAsync();
+        rig.Monitor.FolderLimit = 5;
+
+        // B の方が新しい。B の下を先に読み、A の下の、名前順の最後 (A/100002) に入らない。
+        for (var i = 0; i < 2; i++)
+        {
+            _remote.ClearListedPaths();
+            await Scan(rig);
+            Assert.Equal(1, _remote.ListingsOf("B/100003"));
+            Assert.Equal(1, _remote.ListingsOf("B/100004"));
+            Assert.Equal(1, _remote.ListingsOf("A/100001"));
+            Assert.Equal(0, _remote.ListingsOf("A/100002"));
+            _time.Advance(TimeSpan.FromSeconds(5));
+        }
+
+        // A が新しくなる (いま測っている実験が A に移った)。今度は A の下を先に読み、B の下の最後に入らない。
+        _remote.SetFolderModified("A", _time.GetUtcNow().UtcDateTime);
+        _remote.ClearListedPaths();
+        await Scan(rig);
+        Assert.Equal(1, _remote.ListingsOf("A/100001"));
+        Assert.Equal(1, _remote.ListingsOf("A/100002"));
+        Assert.Equal(1, _remote.ListingsOf("B/100003"));
+        Assert.Equal(0, _remote.ListingsOf("B/100004"));
+    }
+}

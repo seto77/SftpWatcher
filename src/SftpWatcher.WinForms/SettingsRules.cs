@@ -34,8 +34,8 @@ public sealed record SettingsProblem(SettingsField Field, string Message);
 /// </summary>
 public static class SettingsRules
 {
-    /// <summary>ファイル名の条件が空のときに使う既定値。</summary>
-    public const string DefaultPattern = "*.img";
+    /// <summary>ファイル名の条件が空のときに使う既定値 (すべてのファイル。0.3.0 から。それまでは <c>*.img</c>)。</summary>
+    public const string DefaultPattern = FileNameFilter.AllFiles;
 
     /// <summary>
     /// 実際に保存するフォルダ。「リモートのフォルダ名で分ける」を選んでいれば、保存先の下に、
@@ -121,7 +121,7 @@ public static class SettingsRules
     public static string[] ParseFingerprints(string text) =>
         text.Split([',', ';', ' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
-    /// <summary>ファイル名の条件。空欄なら既定の <c>*.img</c>。</summary>
+    /// <summary>ファイル名の条件。空欄なら既定の <c>*</c> (すべてのファイル)。</summary>
     public static string NormalizePattern(string pattern) =>
         string.IsNullOrWhiteSpace(pattern) ? DefaultPattern : pattern.Trim();
 
@@ -218,7 +218,7 @@ public static class SettingsRules
         var problems = new List<SettingsProblem>();
         if (s.RemotePath.Trim().Length == 0)
         {
-            problems.Add(new(SettingsField.RemotePath, "サーバー側のフォルダ (実験のフォルダ) を指定してください。"));
+            problems.Add(new(SettingsField.RemotePath, "サーバー側のフォルダ (通常は実験のフォルダ) を指定してください。"));
         }
 
         if (s.LocalDirectory.Trim().Length == 0)
@@ -286,6 +286,7 @@ public static class SettingsRules
             TransferOrder = settings.TransferOrder,
             ListPipelineDepth = settings.FastListing ? 16 : 1,
             FollowSymlinks = settings.FollowSymlinks,
+            FollowFolderSymlinks = settings.FollowFolderLinks,
             AutoRefetchChanged = settings.AutoRefetchChanged,
             PredictNamesWhenListingSlow = settings.PredictNamesWhenListingSlow,
             NameOnlyListingWhenSlow = settings.NameOnlyListingWhenSlow,

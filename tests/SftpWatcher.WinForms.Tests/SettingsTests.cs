@@ -151,7 +151,7 @@ public sealed class SettingsTests : IDisposable
         var result = new SettingsStore(SettingsFile).Load();
         Assert.Equal(SettingsLoadKind.Loaded, result.Kind);
         Assert.Equal(string.Empty, result.Settings.UserName);
-        Assert.Equal("*.img", result.Settings.FilePattern);
+        Assert.Equal("*", result.Settings.FilePattern);
         Assert.Empty(result.Settings.TrustedFingerprintsForCurrentHost());
         Assert.Equal("@" + result.Settings.HostKeyId.ToLowerInvariant(), result.Settings.CurrentTarget);
     }
@@ -449,7 +449,7 @@ public sealed class SettingsTests : IDisposable
             Host = " host ", UserName = " user ", RemotePath = " /data/run1 ", LocalDirectory = @"D:\Data", FilePattern = "  ",
             ScanIntervalSeconds = 7, StabilitySeconds = 3.5, ExpectedFileSize = 100, TreatEmptyAsIncomplete = false,
             TransferConcurrency = 4, TransferConnections = 2, TransferOrder = TransferOrder.OldestFirst,
-            FastListing = false, FollowSymlinks = false, UniformFileSize = false, PrivateKeyPath = "  ", AutoRefetchChanged = false,
+            FastListing = false, FollowSymlinks = false, FollowFolderLinks = true, UniformFileSize = false, PrivateKeyPath = "  ", AutoRefetchChanged = false,
             PredictNamesWhenListingSlow = false, NameOnlyListingWhenSlow = false,
         };
         var options = SettingsRules.BuildOptions(settings, SettingsRules.BuildConnection(settings, "pw", "phrase", null));
@@ -462,7 +462,7 @@ public sealed class SettingsTests : IDisposable
         Assert.Null(options.Connection.PrivateKeyPath);
         Assert.Equal("/data/run1", options.RemoteDirectory);
         Assert.Equal(@"D:\Data\run1", options.LocalDirectory);
-        Assert.Equal("*.img", options.FilePattern);
+        Assert.Equal("*", options.FilePattern); // 空欄はすべてのファイル (0.3.0 から。それまでは *.img)
         Assert.Equal(TimeSpan.FromSeconds(7), options.ScanInterval);
         Assert.Equal(TimeSpan.FromSeconds(3.5), options.StabilityInterval);
         Assert.Equal(100, options.ExpectedFileSize);
@@ -472,6 +472,7 @@ public sealed class SettingsTests : IDisposable
         Assert.Equal(TransferOrder.OldestFirst, options.TransferOrder);
         Assert.Equal(1, options.ListPipelineDepth);
         Assert.False(options.FollowSymlinks);
+        Assert.True(options.FollowFolderSymlinks);
         Assert.Equal(1, options.UnusualSizeStabilityFactor);
         Assert.False(options.AutoRefetchChanged);
         Assert.Empty(WatcherController.Validate(options));
@@ -481,6 +482,7 @@ public sealed class SettingsTests : IDisposable
         Assert.Equal(16, defaults.ListPipelineDepth);
         Assert.Equal(5, defaults.UnusualSizeStabilityFactor);
         Assert.True(defaults.FollowSymlinks);
+        Assert.False(defaults.FollowFolderSymlinks); // フォルダへのリンクの中は、既定では取得しない (2026-12-03 作者の決定)
         Assert.True(defaults.AutoRefetchChanged);
         Assert.True(defaults.PredictNamesWhenListingSlow);
         Assert.True(defaults.NameOnlyListingWhenSlow);

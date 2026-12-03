@@ -342,7 +342,7 @@ internal static class Screenshot
                     new DemoRemote(scenario == "links-off" ? "links" : scenario),
                     connection,
                     path,
-                    "*.img",
+                    SettingsRules.DefaultPattern,
                     followSymlinks: scenario != "links-off");
             }
 

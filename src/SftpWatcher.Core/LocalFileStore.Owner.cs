@@ -393,6 +393,31 @@ public sealed partial class LocalFileStore
     /// 共有フォルダにつながらない・権限が無いなどで中を調べられないときは、0 枚とせず <see cref="UnownedImages.Problem"/> に理由を入れる
     /// (調べられないまま始めると、障害が直った時点で、確かめずに持ち主を登録してしまうため。codex2_261126b r7-out.md B)。
     /// </returns>
+    /// <summary>
+    /// Windows やエクスプローラー (と macOS) が自動で作るファイルか (desktop.ini・Thumbs.db・ehthumbs.db・.DS_Store、
+    /// または隠し属性とシステム属性の両方を持つもの)。保存先に「もうファイルがあるか」を尋ねるときに数えない。
+    /// </summary>
+    internal static bool IsShellFile(FileInfo file)
+    {
+        if (file.Name.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase)
+            || file.Name.Equals("Thumbs.db", StringComparison.OrdinalIgnoreCase)
+            || file.Name.Equals("ehthumbs.db", StringComparison.OrdinalIgnoreCase)
+            || file.Name.Equals(".DS_Store", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        try
+        {
+            const FileAttributes hiddenSystem = FileAttributes.Hidden | FileAttributes.System;
+            return (file.Attributes & hiddenSystem) == hiddenSystem;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     public static UnownedImages FindUnownedImages(string directory, string pattern)
     {
         string root;
@@ -422,7 +447,8 @@ public sealed partial class LocalFileStore
 
             var filter = new FileNameFilter(pattern);
             // サブフォルダの中の画像も数える (取得元のフォルダ構造ごと写すので)。名前は保存先からの相対パス。
-            var names = EnumerateLocalFiles(root, out var skipped).Select(file => file.Name).Where(filter.IsMatch).Order(StringComparer.Ordinal).ToList();
+            // Windows のエクスプローラーなどが作るファイル (desktop.ini・Thumbs.db など) は数えない (すべてのファイルを取得するときも)。
+            var names = EnumerateLocalFiles(root, out var skipped).Where(file => !IsShellFile(file.File)).Select(file => file.Name).Where(filter.IsMatch).Order(StringComparer.Ordinal).ToList();
             if (names.Count == 0 && skipped.Count > 0)
             {
                 // 読めない下のフォルダがあり、画像が無いとは言い切れない。0 枚とせず、調べられないとして知らせる (codex2 s1 B3)。

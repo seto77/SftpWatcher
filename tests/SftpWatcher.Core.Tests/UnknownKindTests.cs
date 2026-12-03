@@ -28,6 +28,7 @@ public sealed class UnknownKindTests : IDisposable
         Connection = new ConnectionSettings { Host = "fake", UserName = "u", Password = "p" },
         RemoteDirectory = "/data/run1",
         LocalDirectory = _dir.Path,
+        FilePattern = "*.img", // 名前で絞る設定 (0.2.0 までの既定) のときの確かめ
         ScanInterval = TimeSpan.FromSeconds(10),
         StabilityInterval = TimeSpan.FromSeconds(2),
         MinimumFreeSpace = 0,

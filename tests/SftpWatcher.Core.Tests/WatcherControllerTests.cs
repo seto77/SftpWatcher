@@ -85,7 +85,8 @@ public sealed class WatcherControllerTests : IDisposable
         // 対象の名前に合うシンボリックリンクは、既定で取得する (リンクの先の内容を、リンクの名前で保存する)。
         _remote.PutLink("link.img", [1, 2, 3, 4, 5]);
 
-        await using var controller = Start();
+        // 取得するファイルを *.img に絞ったとき (既定はすべてのファイル。SubfolderTests の「既定では…」)。
+        await using var controller = Start(o => o with { FilePattern = "*.img" });
         await Until(() => controller.GetStatus().Counts.Completed == 21, "通常ファイル 20 件とリンク 1 件の取得");
 
         for (var i = 0; i < 20; i++)
@@ -95,7 +96,8 @@ public sealed class WatcherControllerTests : IDisposable
 
         Assert.False(File.Exists(_dir.File("notes.txt")));
         Assert.False(File.Exists(_dir.File("sub.img")));
-        Assert.False(Directory.Exists(_dir.File("sub.img")));
+        // 名前が決まりに合うフォルダも、ファイルとしては取得しない。フォルダとして (空のまま) 写す。
+        await Until(() => Directory.Exists(_dir.File("sub.img")), "フォルダを写す");
         Assert.Equal(new byte[] { 1, 2, 3, 4, 5 }, File.ReadAllBytes(_dir.File("link.img")));
         AssertNoTempFiles();
         Assert.Equal(0, controller.GetStatus().Errors);

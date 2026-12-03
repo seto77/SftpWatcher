@@ -105,7 +105,7 @@ public sealed class CorrectionsTests : IDisposable
 
         Assert.DoesNotContain("Run:", text); // 取得元のフォルダの名前に「Run」と札を付けない (標準の取得元は実験のフォルダ)。
         Assert.Contains("取得元: tanaka@xhpcfep:22  /xustrg0/2026A8001/123456", text);
-        Assert.Contains(@"実際の保存先: D:\Data\123456", text);
+        Assert.Contains(@"ファイルが入るフォルダ: D:\Data\123456", text);
         Assert.Contains("状態: 停止処理中", text);
         Assert.Contains($"最後のサーバー確認: {now.AddSeconds(-40).ToLocalTime():yyyy-MM-dd HH:mm:ss}", text);
         Assert.Contains("取得済 240 件 / まだ取得していない 3 件 / 照合待ち 18 件 / 差し替え待ち 1 件 / 要確認 1 件 (合計 263 件)", text);

@@ -616,15 +616,19 @@ internal sealed partial class FastDiscovery
             await ProbeNameListingAsync(session, probeAgainst, cancellationToken).ConfigureAwait(false);
         }
 
-        bool active, names, stretching;
+        bool active, names, stretching, subfolders;
         lock (_gate)
         {
             active = _active;
             names = NameListingInUse();
             stretching = IsStretching();
+            subfolders = _subfolders;
         }
 
-        if (!active)
+        // サブフォルダがあるとき (取得元が実験のフォルダで、中に Run のフォルダがあるとき) は、この仕組みを使わない (ModeOf)。
+        // 名前だけの一覧と名前の予測は取得元の直下しか見ないので、「*」では Run のフォルダの名前を新しい名前とみなして、
+        // 遅いサーバーに問い合わせを重ねるだけになる。
+        if (!active || subfolders)
         {
             return;
         }

@@ -268,7 +268,7 @@ public sealed class ReviewFixTests : IDisposable
         var remote = dialog.Find<TextBox>("txtRemote");
         Assert.Equal("/data/runA", remote.Text);
         Assert.True(remote.ReadOnly);
-        Assert.Equal("*.img", dialog.Find<TextBox>("txtPattern").Text);
+        Assert.Equal("*", dialog.Find<TextBox>("txtPattern").Text);
         Assert.Equal(Path.Combine(Local, "runA"), dialog.Find<TextBox>("txtEffective").Text);
         Assert.Contains("保存してある設定とは違います", dialog.Find<Label>("lblBanner").Text);
 

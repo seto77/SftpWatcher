@@ -1150,14 +1150,16 @@ public static class StatusPresenter
             {
                 // 取得先やファイル名の条件を間違えていないかを、対象が現れるまで出し続ける。
                 var pattern = context.Options?.FilePattern ?? SettingsRules.DefaultPattern;
+                var all = new FileNameFilter(pattern).MatchesAll;
+                var noOthers = all ? "ほかに、ファイルはありません。" : $"ほかに、対象 [{pattern}] のファイルはありません。";
                 notices.Add(s.SkippedSymlinks > 0
-                    ? new AppNotice(StatusHelp.Join($"名前の合うシンボリックリンク {s.SkippedSymlinks:N0} 件は、設定で取得しないことにしているので、対象外です。", "取得するには、[設定] の「取得元と保存先」で「シンボリックリンクも取得する」を有効にしてください。", $"ほかに、対象 [{pattern}] のファイルはありません。"), Warning: true)
+                    ? new AppNotice(StatusHelp.Join($"名前の合うシンボリックリンク {s.SkippedSymlinks:N0} 件は、設定で取得しないことにしているので、対象外です。", "取得するには、[設定] の「取得元と保存先」で「シンボリックリンクも取得する」を有効にしてください。", noOthers), Warning: true)
                     : c.OlderThanSince > 0 && context.Options?.ModifiedSinceUtc is { } since
                         // 名前の合うファイルはあるが、どれも「指定した日時以降だけ取得する」の日時より前。見出しは「まだありません」のまま、理由をここで言う。
                         ? new AppNotice(StatusHelp.Join(StatusHelp.OlderThanSinceWhat(since, c.OlderThanSince), StatusHelp.OlderThanSince.Action), Warning: false)
                     : s.UnresolvedSymlinks > 0
-                        ? new AppNotice(StatusHelp.Join($"名前の合うシンボリックリンク {s.UnresolvedSymlinks:N0} 件は、リンクの先を読めないので取得できません (リンク切れなど)。", $"ほかに、対象 [{pattern}] のファイルはありません。"), Warning: true)
-                        : new AppNotice(StatusHelp.Join(StatusHelp.NothingYet.What, $"{StatusHelp.NothingYet.Action} (いまの条件: [{pattern}])"), Warning: false));
+                        ? new AppNotice(StatusHelp.Join($"名前の合うシンボリックリンク {s.UnresolvedSymlinks:N0} 件は、リンクの先を読めないので取得できません (リンク切れなど)。", noOthers), Warning: true)
+                        : new AppNotice(StatusHelp.Join(StatusHelp.NothingYet.What, all ? StatusHelp.NothingYet.Action : $"{StatusHelp.NothingYet.Action} (いまの条件: [{pattern}])"), Warning: false));
             }
 
             // 監視開始後に現れた画像が、転送待ちで 1 分を超えて待っている。追い付き中か、増え続けているかは、Core の見立てで言い分ける
@@ -1408,9 +1410,9 @@ public static class StatusPresenter
         text.AppendLine($"{previous}保存先: {(context.LocalDirectory.Length == 0 ? "(未設定)" : context.LocalDirectory)}");
         if (context.Options is { } options)
         {
-            text.AppendLine($"取得するファイル: {options.FilePattern}"
+            text.AppendLine($"取得するファイル: {FileNameFilter.Describe(options.FilePattern)}"
                 + (options.ModifiedSinceUtc is { } since ? $" (更新日時が {ModifiedSince.Text(since)} 以降のものだけ)" : string.Empty)
-                + $" / 監視間隔 {options.ScanInterval.TotalSeconds:F0} 秒 / シンボリックリンク: {(options.FollowSymlinks ? "取得する" : "取得しない")}");
+                + $" / 監視間隔 {options.ScanInterval.TotalSeconds:F0} 秒 / シンボリックリンク: {(options.FollowSymlinks ? "取得する" : "取得しない")}{(options.FollowFolderSymlinks ? " (フォルダへのリンクの中も取得する)" : string.Empty)}");
         }
 
         if (context.StartedUtc is { } started)
@@ -1666,7 +1668,7 @@ public static class StatusPresenter
         };
         text.AppendLine($"―― WinSCP に戻すための情報 ({nowUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss} 時点) ――");
         text.AppendLine($"取得元: {context.Identity}  {(context.RemoteDirectory.Length == 0 ? "(未設定)" : context.RemoteDirectory)}");
-        text.AppendLine($"実際の保存先: {(local.Length == 0 ? "(未設定)" : local)}");
+        text.AppendLine($"ファイルが入るフォルダ: {(local.Length == 0 ? "(未設定)" : local)}");
         text.AppendLine($"状態: {state}");
         text.AppendLine($"最後のサーバー確認: {Stamp(s?.LastSuccessfulScanUtc ?? context.PreviousScanUtc)} / 最後の新着の保存: {Stamp(s?.LastNewArrivalSavedUtc ?? context.PreviousSaveUtc)}");
         if (s is not null)

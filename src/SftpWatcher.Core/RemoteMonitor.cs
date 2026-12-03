@@ -345,8 +345,32 @@ internal sealed partial class RemoteMonitor
         /// <summary>中を読んだサブフォルダの数。</summary>
         public int Folders;
 
+        /// <summary>中を最後まで読めたサブフォルダ (取得元からの相対パスと、サーバー側の更新日時。親が先)。保存先に同じフォルダを作るのに使う。</summary>
+        public List<(string Folder, DateTime Modified)> Listed { get; } = [];
+
+        /// <summary>
+        /// 一覧で見えたサブフォルダ (の候補) の名前 (取得元からの相対パス)。中を読めなかったものも含む。
+        /// 大文字小文字だけが違う組を見分けるのに使う (片方が一時的に読めないあいだに、もう片方だけを保存先に作らないため。codex2 p1 B1)。
+        /// </summary>
+        public List<string> Seen { get; } = [];
+
         /// <summary>中を読めなかったサブフォルダ (取得元からの相対パス)。その下の名前は、消えたとはみなさない。</summary>
         public List<string> Unreadable { get; } = [];
+
+        /// <summary>
+        /// 中身が変わっていないので、中を読まずに済ませたサブフォルダ (RemoteMonitor.FolderSkip.cs)。その下の名前は、前と同じに「見えた」扱いにする。
+        /// 数の上限 (<see cref="RemoteFolders.MaxFolders"/>) には、読んだフォルダと同じに数える。
+        /// </summary>
+        public List<(string Folder, DateTime Modified)> Skipped { get; } = [];
+
+        /// <summary>変わっていないフォルダを省く判断の材料 (省く仕組みを使わない走査では null)。</summary>
+        public FolderPass? Skip { get; init; }
+
+        /// <summary>
+        /// いま中を読んでいるサブフォルダ (読んでいないときは null)。一覧の途中で接続が切れたとき、どのフォルダで切れたかを覚えるのに使う
+        /// (<see cref="NoteFolderDrop"/>)。
+        /// </summary>
+        public string? Current;
 
         /// <summary>数の上限 (<see cref="RemoteFolders.MaxFolders"/>) のために入らなかったサブフォルダ。その下の名前も、消えたとはみなさない。</summary>
         public List<string> NotEntered { get; } = [];
@@ -356,6 +380,21 @@ internal sealed partial class RemoteMonitor
 
         /// <summary>種別の分からない項目を、フォルダかどうか確かめた数 (1 回の走査の上限 <see cref="MaxFolderProbes"/>)。</summary>
         public int Probes;
+
+        /// <summary>
+        /// 入ると決まっていないリンク (先がフォルダか分からない・先の場所をまだ確かめていない・前に「入らない」と決めた)。
+        /// 読むと決めたフォルダを読んだ後で、最後に確かめたのが古いものから確かめる (<see cref="TakeLinkChecks"/>)。
+        /// </summary>
+        public List<FolderItem> LinkChecks { get; } = [];
+
+        /// <summary>入ると決まっていないリンクを、確かめた数 (1 回の走査の上限 <see cref="MaxFolderProbes"/>。種別の分からない項目とは別に数える)。</summary>
+        public int LinkProbes;
+
+        /// <summary>取得元のフォルダの正規のパス (この走査でサーバーに問い合わせた答え。リンクの先が取得元の外かを確かめるのに使う)。</summary>
+        public string? RootReal;
+
+        /// <summary>取得元のフォルダの正規のパスを、この走査で問い合わせたか (答えが無くても、同じ走査では問い合わせ直さない)。</summary>
+        public bool RootRealAsked;
 
         /// <summary>階層の上限 (<see cref="RemoteFolders.MaxDepth"/>) のために入らなかったサブフォルダの例。</summary>
         public string? TooDeep;
@@ -396,20 +435,53 @@ internal sealed partial class RemoteMonitor
     /// <summary>1 回の走査で、種別の分からない項目をフォルダか確かめる (LSTAT) 数の上限。残りは次の走査で確かめる。</summary>
     internal const int MaxFolderProbes = 256;
 
+    /// <summary>1 回の走査で中を見るサブフォルダの数の上限 (<see cref="RemoteFolders.MaxFolders"/>。試験で小さくする)。</summary>
+    internal int FolderLimit { get; set; } = RemoteFolders.MaxFolders;
+
     /// <summary>
-    /// この項目の中へ入るか。null: 入らない。false: フォルダとして入る。true: 種別が分からないが、フォルダか確かめる。
-    /// リンクはたどらない (フォルダを指すリンクの中へは入らない。輪になったリンクで走査が終わらなくならないように)。
+    /// この項目の中へ入るか。null: 入らない。入るなら、これから中へ入るサブフォルダ (の候補)。
+    /// <see cref="FolderItem.Probe"/> が true のものは、種別が分からないので、フォルダか確かめてから入る。
+    /// リンクは、ふつうはたどらない (フォルダを指すリンクの中へは入らない。輪になったリンクで走査が終わらなくならないように)。
+    /// <see cref="WatchOptions.FollowFolderSymlinks"/> のときだけ、リンクも候補にし、先が取得元の外のフォルダと確かめられたものの中へ入る
+    /// (<see cref="LinkLeadsOutsideAsync"/>)。
     /// </summary>
-    private bool? FolderCandidate(in RemoteEntry entry, string relative, TreeWalk walk)
+    /// <param name="underLink">親が、リンクの先のフォルダ (またはその下) か。その中のリンクには入らない。</param>
+    private FolderItem? FolderCandidate(in RemoteEntry entry, string relative, bool underLink, TreeWalk walk)
     {
         if (!RemoteFolders.IsFolderName(entry.Name))
         {
             return null;
         }
 
+        if (string.Equals(entry.Name, LocalFileStore.StateDirectoryName, StringComparison.OrdinalIgnoreCase))
+        {
+            // このアプリの作業用フォルダと同じ名前 (別の PC の保存先をサーバーへ写したもの、など)。中は取得しない (保存先に、その名前のフォルダは作れない)。
+            if (_stateNamedFolders.Add(relative))
+            {
+                _log.Warn($"取得元の中に、このアプリの作業用フォルダと同じ名前のフォルダ {PathOf(relative)} があります。その中は取得しません。");
+            }
+
+            return null;
+        }
+
         if (entry.Kind == RemoteEntryKind.Directory)
         {
-            return false;
+            if (_linkChecks.Count > 0 && _linkChecks.Remove(relative))
+            {
+                // リンクだった名前が、ふつうのフォルダになった。前のリンクについての判断は、引き継がない。後でまたリンクに置き換わったとき、
+                // 古い「取得元と重なる」の判断のまま待つと、その間、いまあるフォルダの中の取得待ちを「消えた」とみなしてしまう (codex2 k3 A5)。
+                ForgetLinkedFolder(relative);
+                _lstatLinks.Remove(relative);
+            }
+
+            // リンクの先の下のフォルダは、変わっていないフォルダを省く対象にしない (Plain = false。RemoteMonitor.FolderSkip.cs)。
+            return new FolderItem(relative, Probe: false, entry.LastWriteTimeUtc, entry.Size, Plain: !underLink, UnderLink: underLink);
+        }
+
+        if (_options.FollowFolderSymlinks && entry.Kind is RemoteEntryKind.Symlink or RemoteEntryKind.Unknown
+            && LinkCandidate(entry, relative, underLink) is { } linked)
+        {
+            return new FolderItem(relative, Probe: !linked, entry.LastWriteTimeUtc, entry.Size, Plain: false, Link: true);
         }
 
         if (entry.Kind != RemoteEntryKind.Unknown)
@@ -419,13 +491,30 @@ internal sealed partial class RemoteMonitor
 
         if (_knownFolders.Contains(relative))
         {
-            return false;
+            // リンクの先の下では、前にフォルダと確かめた名前でも、入る前に確かめ直す (Probe)。フォルダがリンクに置き換わっていたら、
+            // 開くと、リンクの先の中のリンクへ入ってしまう (codex2 k2 A4)。
+            return new FolderItem(relative, Probe: underLink, entry.LastWriteTimeUtc, entry.Size, Plain: false, UnderLink: underLink);
         }
 
         // 名前が対象の決まりに合うものは、ファイルとして LSTAT で確かめる (走査の後の ProbeUnknownAsync)。フォルダと分かれば、次の走査から中へ入る。
-        if (_filter.IsMatch(entry.Name) || (_notFolders.TryGetValue(relative, out var retryAt) && _time.GetTimestamp() < retryAt))
+        // LSTAT でも種別が分からなかったものは、フォルダとして開いてみる (「*」のとき、種別を返さないサーバーで、Run のフォルダへ入れなくならないように)。
+        var lstatUnknown = _probedUnknown.TryGetValue(relative, out var probedKind) && probedKind == RemoteEntryKind.Unknown;
+        if ((_filter.IsMatch(entry.Name) && !lstatUnknown) || (_notFolders.TryGetValue(relative, out var retryAt) && _time.GetTimestamp() < retryAt))
         {
             return null;
+        }
+
+        if (!underLink && _lstatLinks.Count > 0 && _options.FollowFolderSymlinks && _lstatLinks.TryGetValue(relative, out var linkTime))
+        {
+            if (linkTime == entry.LastWriteTimeUtc)
+            {
+                // 前の走査で、LSTAT でリンクと分かった名前。LSTAT し直さずに、リンクとして確かめる順番に入れる (先がフォルダかは、そこで確かめる。
+                // リンクでなくなっていたら、そこで分かる: ふつうのフォルダなら記録を捨ててフォルダとして読み、ファイルなら、しばらく候補にしない)。
+                return new FolderItem(relative, Probe: true, entry.LastWriteTimeUtc, entry.Size, Plain: false, Link: true);
+            }
+
+            // 一覧に載っている更新日時が変わった。別のもの (ふつうのフォルダなど) に置き換わったかもしれないので、LSTAT で確かめ直す。
+            _lstatLinks.Remove(relative);
         }
 
         if (_unsureFolders.TryGetValue(relative, out var unsureUntil) && _time.GetTimestamp() < unsureUntil)
@@ -435,8 +524,409 @@ internal sealed partial class RemoteMonitor
             return null;
         }
 
-        return true;
+        return new FolderItem(relative, Probe: true, entry.LastWriteTimeUtc, entry.Size, Plain: false, UnderLink: underLink);
     }
+
+    // ---- フォルダを指すリンクの中へ入る (2026-12-03 作者の決定: オプションとして付け、既定はオフ。WatchOptions.FollowFolderSymlinks) ----
+    //
+    // 入るのは、走査のたびに、次の 2 つをサーバーに確かめられたリンクだけ: (1) 先がフォルダ (STAT)、(2) 先の正規のパスが、取得元の
+    // 正規のパスの外 (REALPATH。取得元の中でも、取得元そのものでも、その上の階層でもない)。確かめられないときは入らない。
+    // リンクの先のフォルダの中で見つけたリンクには入らない (輪になったリンクで、走査が終わらなくならないように。階層と数の上限もそのまま効く)。
+    // リンクと、その先の下のフォルダは、変わっていないフォルダを省く対象にしない (毎回読む)。
+    //
+    // 先がフォルダと分かる経路は 2 つ。名前が対象の決まりに合うリンクは、ファイルのリンクとして先を調べたときに分かる (ResolveLinksAsync →
+    // NoteFolderLink)。次の走査から候補になる。それ以外のリンクは、サブフォルダを歩く中で調べる (1 回の走査の上限 MaxFolderProbes)。
+
+    // 先がフォルダと分かったリンク (取得元からの相対パス)。_folderLinksGate で守る。
+    private readonly HashSet<string> _linkedFolders = new(StringComparer.Ordinal);
+
+    // リンクごとの、確かめた記録。走査の中だけで触る。
+    private readonly Dictionary<string, LinkCheck> _linkChecks = new(StringComparer.Ordinal);
+
+    // 一覧に種別の無いサーバーで、LSTAT でリンクと分かった名前 (FollowFolderSymlinks のとき)。次の走査からは、LSTAT し直さずに、
+    // リンクとして確かめる順番に入れる (先を確かめられないリンクが、確かめる数の上限を毎回使い切り、後ろのフォルダに順番が回らなく
+    // ならないように。codex2 k3 A3)。値は、そのとき親の一覧に載っていた更新日時 (変わっていたら、別のものに置き換わったとみて、LSTAT し直す)。
+    // 走査の中だけで触る。
+    private readonly Dictionary<string, DateTime> _lstatLinks = new(StringComparer.Ordinal);
+    private bool _nestedLinkLogged;
+
+    /// <summary>リンク 1 個の、確かめた記録。</summary>
+    private sealed class LinkCheck
+    {
+        // 直近の判断と、そのときの先 (同じ知らせを繰り返さないため。まだ判断していなければ null)。
+        public LinkVerdict? Verdict;
+        public string? Target;
+
+        // 最後に確かめた時刻 (単調時計。0 なら、まだ)。確かめる数の上限は、最後に確かめたのが古いものから使う。
+        public long TriedAt;
+
+        // 「入らない」と決めた・確かめられなかったリンクを、次に確かめる時刻 (それまでは、問い合わせない)。
+        public long RetryAt;
+
+        // 続けて確かめられなかった回数 (確かめ直すまでの時間を、延ばしていく)。
+        public int Failures;
+    }
+
+    private enum LinkVerdict
+    {
+        Entered,
+        Overlapping,
+        Unverified,
+    }
+
+    private bool IsLinkedFolder(string name)
+    {
+        lock (_folderLinksGate)
+        {
+            return _linkedFolders.Count > 0 && _linkedFolders.Contains(name);
+        }
+    }
+
+    /// <summary>リンクの先がフォルダと確かめた。ファイルのリンクとしては、しばらく確かめ直さない (<see cref="IsFolderLink"/>)。</summary>
+    private void NoteLinkedFolder(string name)
+    {
+        lock (_folderLinksGate)
+        {
+            _linkedFolders.Add(name);
+            _folderLinks[name] = _time.GetTimestamp() + (long)(FolderLinkRetry.TotalSeconds * _time.TimestampFrequency);
+        }
+    }
+
+    /// <summary>リンクの先は、もうフォルダではない (無い・ファイルになった)。次の走査からは、ふつうのリンクとして扱う。</summary>
+    private void ForgetLinkedFolder(string name)
+    {
+        lock (_folderLinksGate)
+        {
+            _linkedFolders.Remove(name);
+            _folderLinks.Remove(name);
+        }
+
+        // 判断は捨てる (また フォルダを指すようになったら、知らせ直す)。最後に確かめた時刻は残す (確かめる順番に使う)。
+        if (_linkChecks.TryGetValue(name, out var check))
+        {
+            check.Verdict = null;
+            check.Target = null;
+            check.RetryAt = 0;
+            check.Failures = 0;
+        }
+    }
+
+    /// <summary>このリンクを、いま確かめた (確かめる順番に使う)。</summary>
+    private LinkCheck NoteLinkTried(string folder)
+    {
+        if (!_linkChecks.TryGetValue(folder, out var check))
+        {
+            check = new LinkCheck();
+            _linkChecks.Add(folder, check);
+        }
+
+        check.TriedAt = _time.GetTimestamp();
+        return check;
+    }
+
+    /// <summary>このリンクは、前の走査で「中へ入る」と確かめたか (そのリンクは、読むと決めたフォルダと同じ順で、毎回確かめて読む)。</summary>
+    private bool IsEnteredLink(string folder) =>
+        _linkChecks.Count > 0 && _linkChecks.TryGetValue(folder, out var check) && check.Verdict == LinkVerdict.Entered;
+
+    /// <summary>
+    /// 入ると決まっていないリンク (<see cref="TreeWalk.LinkChecks"/>) のうち、この走査で確かめるものを、読む順の列に入れる。
+    /// 少し前に「入らない」と決めた・確かめられなかったリンクは、次に確かめる時刻まで問い合わせない。残りを、最後に確かめたのが
+    /// 古いものから (まだ確かめていないものが先。同じなら、リンクの日時の新しいものから)、1 回の走査の上限 (<see cref="MaxFolderProbes"/>) まで。
+    /// </summary>
+    /// <remarks>
+    /// 一覧に出た順に上限を使うと、毎回確かめられないリンクが前に並んでいるとき、後ろのリンクに順番が回らない (codex2 k2 A6)。
+    /// 確かめられなかったリンクと、順番の回らなかったリンクの下の取得待ちは、消えたとはみなさない (<see cref="TreeWalk.Unsure"/>)。
+    /// </remarks>
+    private void TakeLinkChecks(TreeWalk walk, Queue<FolderItem> pending)
+    {
+        var now = _time.GetTimestamp();
+        var due = new List<(FolderItem Item, long TriedAt)>(walk.LinkChecks.Count);
+        foreach (var item in walk.LinkChecks)
+        {
+            _linkChecks.TryGetValue(item.Folder, out var check);
+            if (check is not null && now < check.RetryAt)
+            {
+                if (check.Verdict != LinkVerdict.Overlapping)
+                {
+                    walk.Unsure.Add(item.Folder);
+                }
+
+                continue;
+            }
+
+            var hold = DropHoldOf(item.Folder);
+            if (hold == DropHold.Held)
+            {
+                // 先を確かめている途中で、続けて接続が切れたリンク。間を空ける (毎回確かめると、走査がいつまでも最後まで終わらない。
+                // codex2 k3 A2)。その下の取得待ちは、消えたとはみなさない。
+                walk.Unsure.Add(item.Folder);
+                continue;
+            }
+
+            // 続けて切れたリンクを確かめ直すのは、ほかのリンクの後。
+            due.Add((item, hold == DropHold.Late ? long.MaxValue : check?.TriedAt ?? 0));
+        }
+
+        walk.LinkChecks.Clear();
+        due.Sort(static (a, b) =>
+        {
+            var byTried = a.TriedAt.CompareTo(b.TriedAt);
+            if (byTried != 0)
+            {
+                return byTried;
+            }
+
+            var byTime = b.Item.Modified.CompareTo(a.Item.Modified);
+            return byTime != 0 ? byTime : string.CompareOrdinal(a.Item.Folder, b.Item.Folder);
+        });
+        foreach (var (item, _) in due)
+        {
+            if (walk.LinkProbes < MaxFolderProbes)
+            {
+                walk.LinkProbes++;
+                pending.Enqueue(item);
+            }
+            else
+            {
+                // 順番待ち (残りは次の走査で)。
+                walk.Unsure.Add(item.Folder);
+            }
+        }
+    }
+
+    /// <summary>
+    /// リンク (または、種別の分からない項目) を、フォルダを指すリンクの候補にするか (<see cref="WatchOptions.FollowFolderSymlinks"/> のとき)。
+    /// null: しない。true: 先がフォルダと分かっているリンク。false: リンクだが、先がフォルダかは、これから確かめる。
+    /// </summary>
+    private bool? LinkCandidate(in RemoteEntry entry, string relative, bool underLink)
+    {
+        if (IsLinkedFolder(relative))
+        {
+            if (!underLink)
+            {
+                return true;
+            }
+
+            // リンクの先のフォルダの中で見つけたリンク。入らない。
+            if (!_nestedLinkLogged)
+            {
+                _nestedLinkLogged = true;
+                _log.Info($"シンボリックリンクの先のフォルダの中にも、フォルダを指すシンボリックリンクがあります (例: {PathOf(relative)})。その中へは入りません (取得しません)。");
+            }
+
+            return null;
+        }
+
+        if (underLink)
+        {
+            return null;
+        }
+
+        if (entry.Kind != RemoteEntryKind.Symlink
+            && !(_probedUnknown.TryGetValue(relative, out var probed) && probed == RemoteEntryKind.Symlink))
+        {
+            // 種別の分からない項目は、これまでどおりに扱う (リンクと分かったものだけを、ここで候補にする)。
+            return null;
+        }
+
+        if (_options.FollowSymlinks && _filter.IsMatch(entry.Name) && _tracker.FirstScanCompleted && _tracker.ResolvesLinkTarget(relative))
+        {
+            // 名前が対象の決まりに合うリンク。ファイルのリンクとして先を調べる (走査の中の ResolveLinksAsync)。
+            // 先がフォルダと分かれば、次の走査から候補になる。ここでは調べない (リンクが何千個もあるとき、同じ問い合わせを二重にしない)。
+            // 最初の走査だけは、ここでも調べる: 次の走査から入ると、リンクの中に監視の前からあったファイルを、監視中の新着として
+            // 数えてしまう (新着を保存した時刻、内容の読み直しの対象)。
+            // 転送に失敗して待っている・要確認になっているリンクも、ここで調べる: ファイルの側は、その状態のリンクの先を調べ直さないので、
+            // フォルダを指すように付け替えられても、気付けない (codex2 k3 A6)。
+            return null;
+        }
+
+        // 少し前に、先がフォルダではないと確かめたリンクは、しばらく確かめ直さない。
+        return _notFolders.TryGetValue(relative, out var retryAt) && _time.GetTimestamp() < retryAt ? null : false;
+    }
+
+    /// <summary>
+    /// リンクの中へ、入ってよいかを確かめる。入るのは、リンクの先がフォルダで、その正規のパスが取得元の外と、サーバーに確かめられたときだけ。
+    /// 走査のたびに確かめ直す (リンクは付け替えられることがある)。入らないと決めたものは false。
+    /// 確かめられなかったものは <see cref="TreeWalk.Unsure"/> に入れる (その下の取得待ちは、消えたとはみなさない)。
+    /// </summary>
+    private async Task<bool> LinkLeadsOutsideAsync(ISftpSession session, FolderItem item, TreeWalk walk, CancellationToken cancellationToken)
+    {
+        var folder = item.Folder;
+        NoteLinkTried(folder);
+        string? root;
+        string? real;
+        try
+        {
+            var target = await session.GetTargetAttributesAsync(PathOf(folder), cancellationToken).ConfigureAwait(false);
+            if (target is { Kind: RemoteEntryKind.Unknown })
+            {
+                // サーバーが、先の種別を答えなかった。フォルダでなくなった、とは決めない (リンクの記録を残し、その下の取得待ちも残す。codex2 k2 A4)。
+                walk.Unsure.Add(folder);
+                NoteLinkVerdict(folder, LinkVerdict.Unverified, null, "リンクの先の種別を、サーバーが答えませんでした");
+                return false;
+            }
+
+            if (target is not { Kind: RemoteEntryKind.Directory })
+            {
+                // 先が無い (リンク切れ)、またはフォルダではない。しばらくは確かめ直さない。先が無いリンクは、短い間隔で確かめ直す
+                // (リンクを付け替えた直後で、先のフォルダがまだ作られていないだけ、ということがある)。
+                var entered = IsEnteredLink(folder);
+                ForgetLinkedFolder(folder);
+                var retry = target is null ? BrokenLinkRetry : NotFolderRetry;
+                _notFolders[folder] = _time.GetTimestamp() + (long)(retry.TotalSeconds * _time.TimestampFrequency);
+                var what = target is { } other ? "フォルダではなくなりました (" + other.Kind + ")" : "無くなりました";
+                if (entered && ++_lostLinkNotices <= LinkNoticeLimit)
+                {
+                    // 中を取得していたリンク。黙って止めない。
+                    _log.Warn($"シンボリックリンク {PathOf(folder)} の先が、{what}。先のフォルダが戻るまで、その中は取得できません。");
+                }
+                else
+                {
+                    _log.Debug($"リンク {PathOf(folder)} の先が、{what}。");
+                }
+
+                return false;
+            }
+
+            NoteLinkedFolder(folder);
+            if (!walk.RootRealAsked)
+            {
+                walk.RootRealAsked = true;
+                walk.RootReal = await session.GetRealPathAsync(_remoteDirectory, cancellationToken).ConfigureAwait(false);
+            }
+
+            root = walk.RootReal;
+            real = root is null ? null : await session.GetRealPathAsync(PathOf(folder), cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is RemoteAccessDeniedException or RemoteOperationException)
+        {
+            walk.Unsure.Add(folder);
+            NoteLinkVerdict(folder, LinkVerdict.Unverified, null, ex is RemoteAccessDeniedException ? "読む権限がありません" : DiagnosticText.OneLine(ex.Message));
+            return false;
+        }
+
+        switch (root is null || real is null ? RemoteFolders.LinkTarget.Unknown : RemoteFolders.ClassifyLinkTarget(root, folder, real))
+        {
+            case RemoteFolders.LinkTarget.Outside:
+                NoteLinkVerdict(folder, LinkVerdict.Entered, real, null);
+                return true;
+
+            case RemoteFolders.LinkTarget.Overlapping:
+                // 取得元の中 (または取得元を含む場所) を指している。入ると、同じファイルを別の名前でもう 1 回取得することになる。
+                NoteLinkVerdict(folder, LinkVerdict.Overlapping, real, null);
+                return false;
+
+            default:
+                walk.Unsure.Add(folder);
+                if (await IsPlainFolderAsync(session, folder, cancellationToken).ConfigureAwait(false))
+                {
+                    // リンクだった名前が、ふつうのフォルダに置き換わっている (種別を省くサーバーでは、一覧からは分からない)。
+                    // リンクの記録を捨てる。次の走査から、ふつうのフォルダとして読む。
+                    ForgetLinkedFolder(folder);
+                    _linkChecks.Remove(folder);
+                    _lstatLinks.Remove(folder);
+                    _probedUnknown.Remove(folder);
+                    _knownFolders.Add(folder);
+                    _log.Debug($"リンクだった {PathOf(folder)} は、いまは、ふつうのフォルダです。次の走査から、フォルダとして読みます。");
+                    return false;
+                }
+
+                NoteLinkVerdict(folder, LinkVerdict.Unverified, null, null);
+                return false;
+        }
+    }
+
+    /// <summary>この項目は、いま、リンクではない、ふつうのフォルダか (LSTAT。確かめられなければ false)。</summary>
+    private async Task<bool> IsPlainFolderAsync(ISftpSession session, string folder, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await session.GetAttributesAsync(PathOf(folder), cancellationToken).ConfigureAwait(false) is { Kind: RemoteEntryKind.Directory };
+        }
+        catch (Exception ex) when (ex is RemoteNotFoundException or RemoteAccessDeniedException or RemoteOperationException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>リンクについての判断を知らせる (判断か、リンクの先が変わったときだけ)。</summary>
+    private void NoteLinkVerdict(string folder, LinkVerdict verdict, string? target, string? why)
+    {
+        var check = NoteLinkTried(folder);
+        switch (verdict)
+        {
+            case LinkVerdict.Entered:
+                // 入るリンクは、走査のたびに確かめる。
+                check.Failures = 0;
+                check.RetryAt = 0;
+                break;
+
+            case LinkVerdict.Overlapping:
+                // 入らないと決めた。しばらくは問い合わせない (取得元の中を指すリンクが何千個もあるとき、毎回は確かめない)。
+                check.Failures = 0;
+                check.RetryAt = check.TriedAt + (long)(FolderLinkRetry.TotalSeconds * _time.TimestampFrequency);
+                break;
+
+            default:
+                // 確かめられなかった。1 分、2 分、4 分、… と空けて確かめ直す (10 分まで)。
+                check.Failures++;
+                var wait = UnsureRetry * Math.Pow(2, Math.Min(check.Failures - 1, 16));
+                if (wait > FolderLinkRetry)
+                {
+                    wait = FolderLinkRetry;
+                }
+
+                check.RetryAt = check.TriedAt + (long)(wait.TotalSeconds * _time.TimestampFrequency);
+                break;
+        }
+
+        if (check.Verdict == verdict && check.Target == target)
+        {
+            return;
+        }
+
+        var moved = verdict == LinkVerdict.Entered && check.Verdict == LinkVerdict.Entered ? check.Target : null;
+        check.Verdict = verdict;
+        check.Target = target;
+        var (level, message, many) = verdict switch
+        {
+            LinkVerdict.Entered when moved is not null => (LogLevel.Info,
+                $"シンボリックリンク {PathOf(folder)} の先が、{moved} から {target} に変わりました。新しい先の中を取得します (保存先には、前の先から取得したファイルも残ります)。",
+                "中も取得するシンボリックリンクが多いため、以降は個別に記録しません。"),
+            LinkVerdict.Entered => (LogLevel.Info,
+                $"シンボリックリンク {PathOf(folder)} の先のフォルダ ({target}) の中も取得します。",
+                "中も取得するシンボリックリンクが多いため、以降は個別に記録しません。"),
+            LinkVerdict.Overlapping => (LogLevel.Info,
+                $"シンボリックリンク {PathOf(folder)} の先 ({target}) は、取得元のフォルダと重なっています。同じファイルを二重に取得しないよう、中へは入りません。",
+                "取得元のフォルダと重なるシンボリックリンクが多いため、以降は個別に記録しません。"),
+            _ => (LogLevel.Warning,
+                $"シンボリックリンク {PathOf(folder)} の先がどこにあるかを、サーバーに確かめられませんでした{(why is null ? string.Empty : $" ({why})")}。中へは入りません (取得しません)。中のファイルが要るときは、リンクの先のフォルダを取得元に指定してください。",
+                "先を確かめられないシンボリックリンクが多いため、以降は個別に記録しません。"),
+        };
+
+        // リンクが何千個もあるとき、同じ知らせで記録を埋めない (初めの数個だけを知らせ、残りは詳しい記録に回す)。
+        var count = ++_linkNotices[(int)verdict];
+        if (count <= LinkNoticeLimit)
+        {
+            _log.Write(level, message);
+            return;
+        }
+
+        if (count == LinkNoticeLimit + 1)
+        {
+            _log.Write(level, many);
+        }
+
+        _log.Debug(message);
+    }
+
+    /// <summary>リンクについての知らせを、判断の種類ごとに、個別に記録する数。</summary>
+    internal const int LinkNoticeLimit = 10;
+    private readonly int[] _linkNotices = new int[3];
+    private int _lostLinkNotices;
+
+    /// <summary>先の無いリンクを、次に確かめるまでの時間。</summary>
+    private static readonly TimeSpan BrokenLinkRetry = TimeSpan.FromMinutes(1);
 
     /// <summary>
     /// 種別の分からない項目が、フォルダかを LSTAT で確かめる (リンクをたどらない)。
@@ -472,21 +962,30 @@ internal sealed partial class RemoteMonitor
     /// </summary>
     private async IAsyncEnumerable<RemoteEntry> ListTreeAsync(ISftpSession session, int depth, TreeWalk walk, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        var pending = new Queue<(string Folder, bool Probe)>();
-        var found = new List<(string Folder, bool Probe)>();
+        var pending = new Queue<FolderItem>();
+
+        // 中を読んでいる途中で、続けて接続が切れたフォルダ。ほかの読むと決めたフォルダを読んだ後で読む (RemoteMonitor.FolderSkip.cs)。
+        var late = new Queue<FolderItem>();
+        var found = new List<FolderItem>();
+
+        // 変わっていないフォルダを省く判断の材料にする、中の名前 (名前ごとの要約。フォルダごとに使い回す)。
+        var names = new List<ulong>();
+        var batch = new List<FolderItem>();
         var rootCount = 0;
         await foreach (var entry in session.ListDirectoryAsync(_remoteDirectory, depth, cancellationToken).ConfigureAwait(false))
         {
             rootCount++;
-            if (entry.Name.Contains('/'))
+            if (entry.Name.Contains('/') || entry.Name is "." or "..")
             {
                 // 1 つの名前に区切りが入っている (普通のサーバーでは起きない)。サブフォルダの中の名前 (相対パス) と取り違えないよう、扱わない。
+                // "." と ".." も扱わない (種別を返さないサーバーで、「*」に合う種別不明の項目として残り続けないように)。
                 continue;
             }
 
-            if (FolderCandidate(entry, entry.Name, walk) is { } probe)
+            if (FolderCandidate(entry, entry.Name, underLink: false, walk) is { } candidate)
             {
-                found.Add((entry.Name, probe));
+                found.Add(candidate);
+                walk.Seen.Add(entry.Name);
             }
 
             yield return entry;
@@ -495,27 +994,75 @@ internal sealed partial class RemoteMonitor
         walk.Note(session.LastListing, rootCount);
         Enqueue();
 
-        while (pending.TryDequeue(out var item))
+        while (true)
         {
-            if (walk.Folders + walk.Unreadable.Count >= RemoteFolders.MaxFolders)
+            walk.Current = null;
+            if (!pending.TryDequeue(out var item) && !late.TryDequeue(out item))
+            {
+                if (walk.LinkChecks.Count > 0)
+                {
+                    // 読むと決めたフォルダを読み終えた。入ると決まっていないリンクを、最後に確かめたのが古いものから確かめる。
+                    TakeLinkChecks(walk, pending);
+                    continue;
+                }
+
+                // 読むと決めたフォルダを読み終えた。残りの時間で、変わっていないフォルダを、最後に読んだのが古いものから読み直す
+                // (RemoteMonitor.FolderSkip.cs)。
+                if (walk.Skip is not { } rotation || !rotation.Due.TryDequeue(out item, out _))
+                {
+                    break;
+                }
+
+                if (rotation.Rotated > 0 && rotation.RotationSpent >= rotation.RotationBudget)
+                {
+                    // 時間の枠を使い切った。残りは次の走査で (この走査では、変わっていないものとして扱う)。
+                    var at = _time.GetTimestamp();
+                    SkipFolder(walk, rotation, item, at);
+                    while (rotation.Due.TryDequeue(out var rest, out _))
+                    {
+                        SkipFolder(walk, rotation, rest, at);
+                    }
+
+                    break;
+                }
+
+                NoteRotationAttempt(item.Folder);
+            }
+
+            if (walk.Folders + walk.Skipped.Count + walk.Unreadable.Count >= FolderLimit)
             {
                 walk.NotEntered.Add(item.Folder);
                 walk.NotEntered.AddRange(pending.Select(p => p.Folder));
                 pending.Clear();
+                walk.NotEntered.AddRange(late.Select(p => p.Folder));
+                late.Clear();
+                while (walk.Skip is { } left && left.Due.TryDequeue(out var rest, out _))
+                {
+                    walk.NotEntered.Add(rest.Folder);
+                }
+
                 break;
             }
 
-            if (item.Probe)
+            // ここから先で接続が切れたら、このフォルダで切れたと覚える (続けて切れるフォルダは、次から後回しにする)。
+            walk.Current = item.Folder;
+            if (item.Probe && !item.Link)
             {
                 // 種別の分からない項目。開いてみる前に、LSTAT でフォルダかを確かめる (開くとリンクの先へ入ってしまうため)。
                 // 確かめる数には上限を置く (残りは次の走査で)。念のため、その下の取得待ちは消えたとはみなさない (codex2 s2 A4)。
-                if (walk.Probes >= MaxFolderProbes)
+                // リンクの先の下の、前にフォルダと確かめた項目の確かめ直しは、上限に数えない (毎回確かめるので、上限に当たると、いつまでも入れない)。
+                var recheck = item.UnderLink && _knownFolders.Contains(item.Folder);
+                if (!recheck)
                 {
-                    walk.Unsure.Add(item.Folder);
-                    continue;
+                    if (walk.Probes >= MaxFolderProbes)
+                    {
+                        walk.Unsure.Add(item.Folder);
+                        continue;
+                    }
+
+                    walk.Probes++;
                 }
 
-                walk.Probes++;
                 var kind = await ProbeFolderKindAsync(session, item.Folder, walk, cancellationToken).ConfigureAwait(false);
                 if (kind is not { } known)
                 {
@@ -525,20 +1072,54 @@ internal sealed partial class RemoteMonitor
                 if (known == RemoteEntryKind.Directory)
                 {
                     _knownFolders.Add(item.Folder);
-                    item = (item.Folder, false);
+                    item = item with { Probe = false };
+                }
+                else if (known == RemoteEntryKind.Symlink && _options.FollowFolderSymlinks && !item.UnderLink)
+                {
+                    // 一覧に種別の無かったリンク。先が取得元の外のフォルダかは、ほかのリンクと同じ順番で確かめる (TakeLinkChecks)。
+                    // リンクと分かったことは覚える (次の走査で、LSTAT し直さない)。
+                    _lstatLinks[item.Folder] = item.Modified;
+                    walk.LinkChecks.Add(item with { Link = true });
+                    continue;
                 }
                 else if (known != RemoteEntryKind.Unknown)
                 {
-                    // ファイル、またはリンク (フォルダを指すリンクの中へは入らない)。しばらくは確かめ直さない。
+                    // ファイル、またはリンク (フォルダを指すリンクの中へは、ふつうは入らない)。しばらくは確かめ直さない。
+                    _knownFolders.Remove(item.Folder);
                     NotFolder(item.Folder, known.ToString());
+                    continue;
+                }
+                else if (item.UnderLink)
+                {
+                    // LSTAT でも種別が分からない。リンクの先の下では、フォルダとして開いて確かめない (リンクなら、その先へ入ってしまう)。
+                    walk.Unsure.Add(item.Folder);
                     continue;
                 }
 
                 // LSTAT でも種別が分からない。これまでどおり、フォルダとして開けるかで確かめる。
             }
 
+            if (item.Link)
+            {
+                // フォルダを指す (かもしれない) リンク。先がフォルダで、取得元の外にあると確かめられたときだけ入る。
+                if (!await LinkLeadsOutsideAsync(session, item, walk, cancellationToken).ConfigureAwait(false))
+                {
+                    // 接続は切れずに、確かめ終えた (入らない)。続けて切れた記録があれば、消す。
+                    FolderDropCleared(item.Folder);
+                    continue;
+                }
+
+                item = item with { Probe = false };
+            }
+
             var listed = 0;
             var ok = true;
+
+            // 変わっていないフォルダを省く判断の材料: 中が通常のファイルだけか、中の名前、リンクの名前。
+            var leaf = true;
+            names.Clear();
+            List<string>? linkNames = null;
+            var began = _time.GetTimestamp();
             var enumerator = session.ListDirectoryAsync(PathOf(item.Folder), depth, cancellationToken).GetAsyncEnumerator(cancellationToken);
             try
             {
@@ -565,13 +1146,33 @@ internal sealed partial class RemoteMonitor
                     if (!RemoteFolders.IsFolderName(entry.Name))
                     {
                         // "." と ".."、パスの一部にできない名前 (区切りを含むなど) は、サブフォルダの中では扱わない。
+                        if (entry.Name is not ("." or ".."))
+                        {
+                            leaf = false;
+                        }
+
                         continue;
                     }
 
                     var relative = item.Folder + "/" + entry.Name;
-                    if (FolderCandidate(entry, relative, walk) is { } probe)
+                    if (FolderCandidate(entry, relative, item.Link || item.UnderLink, walk) is { } candidate)
                     {
-                        found.Add((relative, probe));
+                        found.Add(candidate);
+                        walk.Seen.Add(relative);
+                    }
+
+                    if (walk.Skip is not null)
+                    {
+                        names.Add(NameHashOf(entry.Name));
+                    }
+
+                    if (entry.Kind == RemoteEntryKind.Symlink)
+                    {
+                        (linkNames ??= []).Add(relative);
+                    }
+                    else if (entry.Kind != RemoteEntryKind.File)
+                    {
+                        leaf = false;
                     }
 
                     yield return entry with { Name = relative };
@@ -582,19 +1183,40 @@ internal sealed partial class RemoteMonitor
                 await enumerator.DisposeAsync().ConfigureAwait(false);
             }
 
+            // 接続は切れずに、読み終えた (読めた・読めなかった・無くなっていた)。
+            walk.Current = null;
+            var wasDropping = FolderDropCleared(item.Folder);
+            if (item.Rotation && walk.Skip is { } timed)
+            {
+                timed.Rotated++;
+                timed.RotationSpent += _time.GetElapsedTime(began);
+            }
+
             if (ok)
             {
                 walk.Folders++;
+                walk.Listed.Add((item.Folder, item.Modified));
                 walk.Note(session.LastListing, listed);
                 _notFolders.Remove(item.Folder);
                 _unsureFolders.Remove(item.Folder);
 
                 // 読めたフォルダは覚える。次の一覧で種別が省かれても、フォルダとして入り、読めなければ中の取得待ちを残す (codex2 s2 A4)。
-                _knownFolders.Add(item.Folder);
+                // リンクは覚えない (先の場所を、走査のたびに確かめてから入る。_linkedFolders)。
+                if (!item.Link)
+                {
+                    _knownFolders.Add(item.Folder);
+                }
 
-                if (_unreadableFolders.Remove(item.Folder))
+                if (_unreadableFolders.Remove(item.Folder) || wasDropping)
                 {
                     _log.Info($"サブフォルダ {PathOf(item.Folder)} を読めるようになりました。");
+                }
+
+                if (walk.Skip is { } pass)
+                {
+                    // リンクのあるフォルダは、どのリンクも取得済みのときだけ、省く対象にする (リンクの先の変化は、リンクの確かめ直しが拾う)。
+                    var settled = leaf && (linkNames is null || (_options.FollowSymlinks && _tracker.AreCompletedLinks(linkNames)));
+                    FolderListed(item, pass, began, settled, names);
                 }
 
                 Enqueue();
@@ -602,23 +1224,61 @@ internal sealed partial class RemoteMonitor
             else
             {
                 found.Clear();
+                ForgetFolder(item.Folder);
             }
+        }
+
+        walk.Current = null;
+        if (walk.LinkChecks.Count > 0)
+        {
+            // 確かめる前に、走査を切り上げた (数の上限・順繰りの読み直しの時間切れ)。その下の取得待ちは、消えたとはみなさない。
+            walk.Unsure.AddRange(walk.LinkChecks.Select(c => c.Folder));
+            walk.LinkChecks.Clear();
+        }
+
+        if (pending.Count > 0 || late.Count > 0 || walk.Skip is { Due.Count: > 0 })
+        {
+            // 起きないはず。読むと決めたフォルダが、読まれも省かれもせずに残った。その下の取得待ちを「消えた」と取り違えないよう、
+            // この一覧は、全件の一覧としては使わない (走査は失敗になり、次の走査でやり直す)。
+            throw new RemoteOperationException("サブフォルダの一覧の途中で、読むと決めたフォルダが残りました (内部の不整合)。この一覧は、全件の一覧としては使いません。");
         }
 
         void Enqueue()
         {
-            foreach (var (folder, probe) in found.OrderBy(f => f.Folder, StringComparer.Ordinal))
+            if (found.Count == 0)
             {
-                if (RemoteFolders.DepthOf(folder) >= RemoteFolders.MaxDepth)
+                return;
+            }
+
+            batch.Clear();
+            foreach (var item in found.OrderBy(f => f.Folder, StringComparer.Ordinal))
+            {
+                if (RemoteFolders.DepthOf(item.Folder) >= RemoteFolders.MaxDepth)
                 {
-                    walk.TooDeep ??= folder;
+                    walk.TooDeep ??= item.Folder;
                     continue;
                 }
 
-                pending.Enqueue((folder, probe));
+                batch.Add(item);
             }
 
             found.Clear();
+
+            // 変わっていないフォルダは省き、読むものは更新日時の新しいものから読む (RemoteMonitor.FolderSkip.cs)。
+            // この親の下を足すと数の上限を超えるときは、この親の下は、これまでどおり名前順に全部読む (上限で入らないのは、名前順の最後)。
+            // 判断は親の一覧ごと: 階層が 2 段以上のときは、先に読んだ親 (更新日時の新しい方) の下は、省く・新しい順のまま。
+            if (walk.Skip is { } pass && !_folderSkipOff
+                && walk.Folders + walk.Skipped.Count + walk.Unreadable.Count + pending.Count + late.Count + pass.Due.Count + batch.Count <= FolderLimit)
+            {
+                PlanFolders(batch, walk, pass, pending, late);
+            }
+            else
+            {
+                foreach (var item in batch)
+                {
+                    Route(item, walk, pending, late);
+                }
+            }
         }
     }
 
@@ -655,6 +1315,177 @@ internal sealed partial class RemoteMonitor
         _log.Debug($"種別の分からない項目 {PathOf(folder)} は、フォルダではありません ({why})。");
     }
 
+    // 取得元の中の、このアプリの作業用フォルダと同じ名前のフォルダ (知らせは 1 回だけ)。
+    private readonly HashSet<string> _stateNamedFolders = new(StringComparer.Ordinal);
+
+    // 先がフォルダ (など、ファイルでないもの) と分かったリンクと、次に確かめる時刻。リンクの先は並行して問い合わせるので、鍵で守る。
+    // 「*」(すべてのファイル) では、こうしたリンク (例 latest -> 123456) の名前も対象の決まりに合う。読めないリンクと数えて
+    // 知らせ続けたり、毎回問い合わせたりしないため。
+    private readonly Dictionary<string, long> _folderLinks = new(StringComparer.Ordinal);
+    private readonly object _folderLinksGate = new();
+    private static readonly TimeSpan FolderLinkRetry = TimeSpan.FromMinutes(10);
+    private bool _folderLinksLogged;
+
+    private bool IsFolderLink(string name)
+    {
+        lock (_folderLinksGate)
+        {
+            // 先がフォルダと分かっているリンク (FollowFolderSymlinks のとき) は、サブフォルダを歩く側が確かめ直す。
+            // ファイルのリンクとしては、調べ直さない。
+            return (_folderLinks.TryGetValue(name, out var retryAt) && _time.GetTimestamp() < retryAt) || _linkedFolders.Contains(name);
+        }
+    }
+
+    private void NoteFolderLink(string name, RemoteEntryKind kind)
+    {
+        bool first;
+        var follow = _options.FollowFolderSymlinks && kind == RemoteEntryKind.Directory;
+        lock (_folderLinksGate)
+        {
+            _folderLinks[name] = _time.GetTimestamp() + (long)(FolderLinkRetry.TotalSeconds * _time.TimestampFrequency);
+            if (follow)
+            {
+                _linkedFolders.Add(name);
+            }
+
+            first = !follow && !_folderLinksLogged;
+            _folderLinksLogged |= !follow;
+        }
+
+        if (follow)
+        {
+            // 中へ入るかは、次の走査で、先の場所を確かめてから決める (LinkLeadsOutsideAsync。入る・入らないは、そこで知らせる)。
+            _log.Debug($"リンク {PathOf(name)} の先はフォルダです。次の走査で、先の場所を確かめます。");
+            return;
+        }
+
+        _log.Debug($"リンク {PathOf(name)} の先は{(kind == RemoteEntryKind.Directory ? "フォルダ" : "ファイルでないもの")}です。中へは入らず、取得もしません。");
+        if (first)
+        {
+            _log.Info($"フォルダを指すシンボリックリンクがあります (例: {PathOf(name)})。リンクの中へは入りません (取得しません)。");
+        }
+    }
+
+    // ---- 空のフォルダも写す (2026-12-03 作者の指示: 空のフォルダも、どんなファイルも、全部写す) ----
+
+    // 直近に最後まで読めた一覧の、中を読めたサブフォルダ (走査の後で、保存先に同じフォルダを作る)。
+    private List<(string Folder, DateTime Modified)>? _listedFolders;
+
+    // 同じ一覧で見えたサブフォルダ (の候補) の名前。中を読めなかったものも含む (大文字小文字だけが違う組を見分けるのに使う)。
+    private List<string>? _seenFolders;
+
+    // 保存先に作った (既にあった) フォルダ。この監視の間は確かめ直さない (利用者が手元のフォルダを消しても、作り直して争わない。
+    // 次に監視を始めたとき、またはその中のファイルを置くときに作り直す)。
+    private readonly HashSet<string> _mirroredFolders = new(StringComparer.Ordinal);
+
+    // 作らなかったフォルダと、次に試す時刻。知らせは 1 つのフォルダにつき 1 回だけ。
+    private readonly Dictionary<string, long> _folderNotMirrored = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _folderNotMirroredLogged = new(StringComparer.Ordinal);
+    private static readonly TimeSpan FolderMirrorRetry = TimeSpan.FromMinutes(10);
+    private const int FolderMirrorLogLimit = 5;
+
+    /// <summary>
+    /// 直近の一覧で中を読めたサブフォルダを、保存先にも作る (中が空でも。フォルダ構造を写す)。ファイルの親を作るときと同じ守りを通す
+    /// (<see cref="LocalFileStore.EnsureFolder"/>)。作らないもの:
+    /// 「指定した日時以降」を指定しているときの、更新日時がそれより前のフォルダ (古い Run の空のフォルダを並べないため。中のファイルを
+    /// 取得するときは、親として作る)、大文字小文字だけが違う綴りが並ぶフォルダとその下 (先に作った綴りが、もう一方の画像を締め出さないように)、
+    /// 中を読めなかった・上限で入らなかったフォルダ (一覧に入らない)。時間は補助の確認と同じ枠まで (残りは次の走査で)。
+    /// 作れなくても、ファイルの取得は止めない。
+    /// </summary>
+    private void MirrorFolders()
+    {
+        var listed = _listedFolders;
+        var seen = _seenFolders;
+        _listedFolders = null;
+        _seenFolders = null;
+        if (_store is null || listed is not { Count: > 0 })
+        {
+            return;
+        }
+
+        var since = _tracker.ModifiedSinceUtc;
+        var start = _time.GetTimestamp();
+        var budget = AuxiliaryBudget(_options.ScanInterval);
+        HashSet<string>? ambiguous = null;
+        foreach (var group in listed.Select(f => f.Folder).Concat(seen ?? []).GroupBy(f => f, StringComparer.OrdinalIgnoreCase))
+        {
+            if (group.Distinct(StringComparer.Ordinal).Skip(1).Any())
+            {
+                (ambiguous ??= new(StringComparer.OrdinalIgnoreCase)).Add(group.Key);
+            }
+        }
+
+        using var activity = Watch?.Begin(ActivityStage.LocalWrite, "保存先", "サーバー側のフォルダを作る");
+        var refused = new List<string>();
+        foreach (var (folder, modified) in listed)
+        {
+            if (_mirroredFolders.Contains(folder)
+                || (since is { } s && modified.Ticks < s.Ticks)
+                || (ambiguous is not null && UnderAmbiguous(folder, ambiguous)))
+            {
+                continue;
+            }
+
+            var now = _time.GetTimestamp();
+            if (_folderNotMirrored.TryGetValue(folder, out var retryAt) && now < retryAt)
+            {
+                continue;
+            }
+
+            if (_time.GetElapsedTime(start, now) > budget)
+            {
+                // 残りは次の走査で。
+                break;
+            }
+
+            // 保存先に届かない・閉じた (LocalDestinationUnavailableException) ときは、ここでは受けずに走査の外へ渡す。
+            // 転送で気付いたときと同じく、公開を閉じて保存先の待機へ入り、戻ったら同じ保存先かを確かめてから続ける
+            // (次の走査までのあいだに、同じドライブ文字へ別の媒体が入っても、そこへ書かないため。codex2 p1 A1)。
+            string? problem;
+            try
+            {
+                problem = _store.EnsureFolder(folder);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                problem = DiagnosticText.OneLine(ex.Message);
+            }
+
+            if (problem is null)
+            {
+                _mirroredFolders.Add(folder);
+                _folderNotMirrored.Remove(folder);
+                continue;
+            }
+
+            _folderNotMirrored[folder] = now + (long)(FolderMirrorRetry.TotalSeconds * _time.TimestampFrequency);
+            if (_folderNotMirroredLogged.Add(folder))
+            {
+                refused.Add($"{PathOf(folder)} ({problem})");
+            }
+        }
+
+        if (refused.Count > 0)
+        {
+            var shown = string.Join(" / ", refused.Take(FolderMirrorLogLimit));
+            var more = refused.Count > FolderMirrorLogLimit ? $" ほか {refused.Count - FolderMirrorLogLimit:N0} 個" : string.Empty;
+            _log.Warn($"サーバー側のフォルダを、保存先に作れませんでした: {shown}{more}。ファイルの取得は続けます。");
+        }
+
+        static bool UnderAmbiguous(string folder, HashSet<string> ambiguous)
+        {
+            for (var i = folder.IndexOf('/'); i >= 0; i = folder.IndexOf('/', i + 1))
+            {
+                if (ambiguous.Contains(folder[..i]))
+                {
+                    return true;
+                }
+            }
+
+            return ambiguous.Contains(folder);
+        }
+    }
+
     /// <summary>走査の後で、サブフォルダについて知らせる (上限で入らなかったもの)。</summary>
     private void ReportFolderLimits(TreeWalk walk)
     {
@@ -666,7 +1497,7 @@ internal sealed partial class RemoteMonitor
         _folderLimitLogged = true;
         if (walk.NotEntered.Count > 0)
         {
-            _log.Warn($"サブフォルダが多すぎるため ({RemoteFolders.MaxFolders:N0} 個まで)、{walk.NotEntered.Count:N0} 個のフォルダの中を見ていません (例: {PathOf(walk.NotEntered[0])})。取得元が広すぎないか、確かめてください (通常は、実験のフォルダを指定します)。");
+            _log.Warn($"サブフォルダが多すぎるため ({FolderLimit:N0} 個まで)、{walk.NotEntered.Count:N0} 個のフォルダの中を見ていません (例: {PathOf(walk.NotEntered[0])})。取得元が広すぎないか、確かめてください (通常は、実験のフォルダを指定します)。");
         }
 
         if (walk.TooDeep is { } deep)
@@ -791,6 +1622,7 @@ internal sealed partial class RemoteMonitor
             // 訂正の一覧の書き直しは、保存先だけの処理。一覧に失敗していても (リモートのフォルダが片付けられた後など) 行う。
             EnsureDestinationReachable();
             RetryLocalRecords();
+            MirrorFolders();
             LogScanSummary(normalWait, Min(normalWait, earlyWait));
 
             var waited = _time.GetElapsedTime(finishedAt);
@@ -842,6 +1674,7 @@ internal sealed partial class RemoteMonitor
         }
 
         RetryLocalRecords();
+        MirrorFolders();
     }
 
     /// <summary>
@@ -1098,6 +1931,7 @@ internal sealed partial class RemoteMonitor
         var entries = 0;
         var matched = 0;
         var skippedLinks = 0;
+        List<string>? skippedLinkNames = null;
         var linkCount = 0;
         var unresolvedLinks = 0;
         Dictionary<string, LinkResolutionTicket>? links = null;
@@ -1108,7 +1942,10 @@ internal sealed partial class RemoteMonitor
         var listingDepth = 1;
         var unknownUntracked = 0;
         var unknownDeferred = 0;
-        var walk = new TreeWalk();
+
+        // 「追跡を外したフォルダ」の印の、いまの通し番号 (この後で付いた印は、この走査の終わりには消さない)。BeginFolderSkip より前に控える。
+        var dirtySeq = _tracker.DirtyFolderSeq;
+        var walk = new TreeWalk { Skip = BeginFolderSkip(scanId) };
         _metrics.ScanStarted();
 
         try
@@ -1125,10 +1962,24 @@ internal sealed partial class RemoteMonitor
 
                 if (entry.Kind == RemoteEntryKind.Symlink && _filter.IsMatch(entry.Name))
                 {
+                    if (IsFolderLink(entry.Name))
+                    {
+                        // 先がフォルダのリンク (少し前に確かめた)。ファイルとしては取得しない (読めないリンクにも、取らないリンクにも数えない)。
+                        // 中へ入るかは、サブフォルダを歩く側が決める (FollowFolderSymlinks)。
+                        continue;
+                    }
+
                     if (!_options.FollowSymlinks)
                     {
                         // 既定ではリンクは取らない。黙って無視せず、件数を数えて後で知らせる。
                         skippedLinks++;
+                        if (_options.FollowFolderSymlinks)
+                        {
+                            // フォルダを指すリンクは、この走査の中で、サブフォルダを歩く側が先を調べる。フォルダと分かったら、数から外す
+                            // (一覧を読み終えた後)。
+                            (skippedLinkNames ??= []).Add(entry.Name);
+                        }
+
                         continue;
                     }
 
@@ -1188,12 +2039,44 @@ internal sealed partial class RemoteMonitor
             }
 
             listed = true;
+            if (skippedLinkNames is not null)
+            {
+                // 先がフォルダと分かったリンクは、「取得していないリンク」に数えない (中へ入るかは、サブフォルダを歩く側が決める)。
+                skippedLinks -= skippedLinkNames.Count(IsFolderLink);
+            }
+
             // サブフォルダがあれば、一覧の時間は全部のフォルダを読んだ時間 (新しい画像に気付くまでの時間は、それで決まる)。
-            listingTime = walk.Folders > 0 ? _time.GetElapsedTime(startedAt) : session.LastListing?.Total ?? _time.GetElapsedTime(startedAt);
+            listingTime = walk.Folders + walk.Skipped.Count > 0 ? _time.GetElapsedTime(startedAt) : session.LastListing?.Total ?? _time.GetElapsedTime(startedAt);
             ListingSucceeded(listingDepth);
 
             // 中を読めなかった・上限で入らなかった・フォルダか確かめられなかった項目の下の名前は、消えたとはみなさない。
             _tracker.KeepUnder([.. walk.Unreadable, .. walk.NotEntered, .. walk.Unsure], scanId);
+
+            // 中身が変わっていないので中を読まなかったフォルダ (RemoteMonitor.FolderSkip.cs)。その下の名前は、前と同じに「見えた」扱いにし、
+            // 対象の数にも入れる (走査のたびに、件数が増減して見えないように)。前に読んだとき一覧に無かった名前 (サーバーから消えた
+            // 取得済みのもの) は、入れない。
+            if (walk.Skipped.Count > 0)
+            {
+                var (keptNames, keptLinks) = _tracker.KeepUnder(LastReadOf(walk.Skipped), scanId);
+                matched += keptNames;
+                linkCount += keptLinks;
+                _metrics.ScanProgressed(matched);
+            }
+
+            // 追跡を外した名前のあるフォルダ (毎回読ませている) のうち、この走査で中を読み直せたもの・もう無いものは、その扱いをやめる。
+            if (_tracker.HasDirtyFolders)
+            {
+                _tracker.SettleDirtyFolders(
+                    walk.Listed.Select(f => f.Folder),
+                    [.. walk.Unreadable, .. walk.NotEntered, .. walk.Unsure, .. walk.Skipped.Select(f => f.Folder)],
+                    dirtySeq);
+            }
+
+            EndFolderSkip(walk);
+
+            // 一覧を最後まで読めた。中を読めた (前に読んで、変わっていない) サブフォルダを、保存先にも作る (空のフォルダも写す。走査の後の MirrorFolders)。
+            _listedFolders = walk.Skipped.Count > 0 ? [.. walk.Listed, .. walk.Skipped] : walk.Listed;
+            _seenFolders = walk.Seen;
 
             ReportFolderLimits(walk);
             if (unknown is { Count: > 0 })
@@ -1222,7 +2105,7 @@ internal sealed partial class RemoteMonitor
                     else if (entry.Kind == RemoteEntryKind.Symlink && _options.FollowSymlinks)
                     {
                         // 一覧のループの中のリンクと同じ扱い (同じ名前を二度問い合わせない、読めないものは間隔を空ける)。
-                        if ((listedLinks ??= new(StringComparer.Ordinal)).Add(name))
+                        if (!IsFolderLink(name) && (listedLinks ??= new(StringComparer.Ordinal)).Add(name))
                         {
                             matched++;
                             linkCount++;
@@ -1240,7 +2123,7 @@ internal sealed partial class RemoteMonitor
                             }
                         }
                     }
-                    else if (entry.Kind == RemoteEntryKind.Symlink)
+                    else if (entry.Kind == RemoteEntryKind.Symlink && !IsFolderLink(name))
                     {
                         skippedLinks++;
                     }
@@ -1281,6 +2164,8 @@ internal sealed partial class RemoteMonitor
         }
         catch (RemoteNotFoundException ex)
         {
+            // 取得元そのものが無い。同じ名前で作り直されたとき、前のフォルダの覚えを引き継がない。
+            ResetFolderSkip();
             ScanFailed(RemoteDirectoryState.Missing, $"リモートディレクトリ {_remoteDirectory} がまだありません。現れるまで待ちます。", ex, scanId, _time.GetElapsedTime(startedAt));
             return false;
         }
@@ -1307,6 +2192,9 @@ internal sealed partial class RemoteMonitor
             _log.Debug($"走査 #{scanId}: 一覧の途中で接続が使えなくなった ({DiagnosticText.Count(entries)} 項目を受け取った後、{DiagnosticText.Ms(_time.GetElapsedTime(startedAt))}、深さ {listingDepth}): {DiagnosticText.OneLine(ex.Message)}");
             PipelineRaiseFailed();
             ListingDropped(listingDepth);
+
+            // サブフォルダの中を読んでいる途中だったなら、どのフォルダで切れたかを覚える (続けて切れるフォルダは、次から後回しにする)。
+            NoteFolderDrop(walk.Current, scanId);
             throw;
         }
 
@@ -1338,16 +2226,22 @@ internal sealed partial class RemoteMonitor
         UnknownDeferred = unknownDeferred;
         ReportUnknown(unknownUntracked, unknownDeferred);
         var gone = _tracker.CompleteScan(scanId, unknown);
+        _lastFinishedScan = scanId;
         var duration = _time.GetElapsedTime(startedAt);
         // サブフォルダがあれば、サーバーの速さは、項目のいちばん多かった一覧で判定する (最後に読んだ小さなフォルダの計測で判定しない)。
-        var measured = walk.Folders > 0 ? walk.Largest : session.LastListing;
+        var measured = walk.Folders + walk.Skipped.Count > 0 ? walk.Largest : session.LastListing;
         _lastScan = new ScanNote(scanId, entries, matched, linkCount, unresolvedLinks, skippedLinks, unknownUntracked, unknownDeferred, gone,
-            listingDepth, listingTime, duration, measured, transferring);
+            listingDepth, listingTime, duration, measured, transferring, walk.Folders, walk.Skipped.Count, walk.Skip?.Rotated ?? 0,
+            walk.Skip?.OldestIdle ?? TimeSpan.Zero);
         _metrics.ScanSucceeded(duration, entries, matched);
         _metrics.PipelinedListing = session.LastListingWasPipelined;
         HadSuccessfulScan = true;
         UpdateServerProfile(measured, linkCount, duration, transferring || _tracker.GetCounts().Downloading > 0);
-        _fast.ListingCompleted(collected, listingTime, walk.Folders + walk.Unreadable.Count + walk.NotEntered.Count + walk.Unsure.Count > 0 || _knownFolders.Count > 0);
+
+        // 「新しい画像の発見が遅れる」の判定に使う一覧の時間には、順繰りの読み直しの時間を入れない (読み直しは、読むと決めたフォルダを
+        // 全部読んだ後に行う。入れると、省いて速くなった後も「一覧に時間がかかっている」の注意が消えない)。
+        var discoveryTime = Max(TimeSpan.Zero, listingTime - (walk.Skip?.RotationSpent ?? TimeSpan.Zero));
+        _fast.ListingCompleted(collected, discoveryTime, walk.Folders + walk.Skipped.Count + walk.Unreadable.Count + walk.NotEntered.Count + walk.Unsure.Count > 0 || _knownFolders.Count > 0);
 
         if (DirectoryState != RemoteDirectoryState.Ok)
         {
@@ -1622,6 +2516,17 @@ internal sealed partial class RemoteMonitor
                     target = null;
                 }
 
+                if (target is { Kind: RemoteEntryKind.Directory or RemoteEntryKind.Other }
+                    && (ticket.File is null || (_options.FollowFolderSymlinks && target.Value.Kind == RemoteEntryKind.Directory)))
+                {
+                    // 先がフォルダ (など、ファイルでないもの) のリンク。「*」では、こうしたリンクの名前も対象の決まりに合う。
+                    // 中へは入らない (これまでどおり)。読めないリンクには数えず、しばらくは確かめ直さない。
+                    // フォルダのリンクの中も取得する設定のときは、ファイルを指していたリンク (完成の確認を待っている) がフォルダを指すように
+                    // なったときも、フォルダのリンクとして扱う (次の走査から、中へ入るかを確かめる。codex2 k2 A5)。
+                    NoteFolderLink(ticket.Name, target.Value.Kind);
+                    return;
+                }
+
                 var outcome = _tracker.ApplyLinkResolution(ticket, target, out var failed);
                 Report(ticket.Name, outcome);
                 if (failed)
@@ -1659,6 +2564,13 @@ internal sealed partial class RemoteMonitor
                 {
                     // 一件の失敗を記録し、次回はほかのリンクに枠を渡す。
                     target = null;
+                }
+
+                if (_options.FollowFolderSymlinks && target is { Kind: RemoteEntryKind.Directory })
+                {
+                    // 取得済みのリンクが、いまはフォルダを指している。フォルダのリンクとして扱う (次の走査から、中へ入るかを確かめる)。
+                    // 取得済みのファイルは、そのまま残す (サーバーから消えたファイルと同じ扱い)。
+                    NoteFolderLink(ticket.File.Name, RemoteEntryKind.Directory);
                 }
 
                 Report(ticket.File.Name, _tracker.ApplyLinkRecheck(ticket, target is { Kind: RemoteEntryKind.File } ? target : null));

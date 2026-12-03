@@ -108,7 +108,7 @@ public sealed class RemoteFolderBrowsingTests
         Assert.Equal(SystemColors.GrayText, rows["notes.txt"].ForeColor);
         Assert.NotEqual(SystemColors.GrayText, rows["new.img"].ForeColor);
         Assert.Equal(string.Empty, screen.Notice);
-        Assert.Contains("サブフォルダ 2 個 (中の画像も取得します) / ファイル 3 個 (うち、取得の対象 [*.img] は 2 個)", screen.Status);
+        Assert.Contains("サブフォルダ 2 個 / ファイル 3 個 (うち、取得の対象 [*.img] は 2 個)", screen.Status);
     });
 
     [Fact]
@@ -307,7 +307,7 @@ public sealed class RemoteFolderBrowsingTests
 
         // 一覧を出した時点で、対象が無いことをはっきり出す。
         Assert.Contains("『run9』には、取得の対象 [*.img] のファイルも、中のフォルダも、まだありません。", screen.Notice);
-        Assert.Contains("これから Run のフォルダができるなら、このまま選べます。", screen.Notice);
+        Assert.Contains("これからできるなら、このまま選べます。", screen.Notice);
 
         // 選ぶ前に確認する。「選び直す」なら選ばない。
         string? shown = null;
@@ -328,12 +328,40 @@ public sealed class RemoteFolderBrowsingTests
         screen.Remote.Put("123457", [], kind: RemoteEntryKind.Directory);
         screen.Go("/xustrg0/2026A8001");
         Assert.Equal(string.Empty, screen.Notice);
-        Assert.Contains("サブフォルダ 2 個 (中の画像も取得します)", screen.Status);
+        Assert.Contains("サブフォルダ 2 個 / ファイル 0 個", screen.Status);
         var asked = 0;
         Assert.True(screen.Choose(_ => { asked++; return false; }));
         Assert.Equal(0, asked);
         Assert.Equal("/xustrg0/2026A8001", screen.Dialog.SelectedPath);
     });
+
+    [Fact]
+    public void すべてのファイルを取得するときは_空のフォルダも知らせずに選べる() => OnScreen(screen =>
+    {
+        // 既定 (「*」): 実験の前の、まだ空の実験のフォルダを選ぶのは、ふつうの使い方。知らせず、尋ねずに選べる。
+        screen.Go("/xustrg0/2026A8001");
+        Assert.Equal(string.Empty, screen.Notice);
+        Assert.Contains("サブフォルダ 0 個 / ファイル 0 個", screen.Status);
+        Assert.DoesNotContain("取得の対象 [", screen.Status);
+        var asked = 0;
+        Assert.True(screen.Choose(_ => { asked++; return false; }));
+        Assert.Equal(0, asked);
+        Assert.Equal("/xustrg0/2026A8001", screen.Dialog.SelectedPath);
+    }, pattern: "*");
+
+    [Fact]
+    public void すべてのファイルを取得するときは_どのファイルも取得の対象として見せる() => OnScreen(screen =>
+    {
+        screen.Remote.Put("run.txt", [1]);
+        screen.Remote.Put("data_000001.img", [1, 2]);
+        screen.Go("/xustrg0/2026A8001");
+        var rows = screen.List.Items.Cast<ListViewItem>().ToDictionary(i => i.Text);
+        Assert.Equal("取得の対象", rows["run.txt"].SubItems[1].Text);
+        Assert.NotEqual(SystemColors.GrayText, rows["run.txt"].ForeColor);
+        Assert.Contains("サブフォルダ 0 個 / ファイル 2 個", screen.Status);
+        Assert.DoesNotContain("取得の対象 [", screen.Status);
+        Assert.Equal(string.Empty, screen.Notice);
+    }, pattern: "*");
 
     [Fact]
     public void 中がリンクだけのフォルダは_取得するものが無いと知らせ_確かめてから選ぶ() => OnScreen(screen =>

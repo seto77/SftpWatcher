@@ -55,7 +55,7 @@ public sealed class AppSettings
 
     // ---- 保存と監視 ----
     public string LocalDirectory { get; set; } = string.Empty;
-    public string FilePattern { get; set; } = "*.img";
+    public string FilePattern { get; set; } = SettingsRules.DefaultPattern;
 
     /// <summary>
     /// 「指定した日時以降のファイルだけ取得する」の日時 (協定世界時)。null なら指定なし (全部を取得する。既定)。
@@ -97,6 +97,12 @@ public sealed class AppSettings
 
     /// <summary>対象の名前に合うシンボリックリンクも取得する (リンクの先のファイルを、リンクの名前で保存する)。</summary>
     public bool FollowSymlinks { get; set; } = true;
+
+    /// <summary>
+    /// フォルダを指すシンボリックリンクの中のファイルも取得する (<see cref="WatchOptions.FollowFolderSymlinks"/>)。
+    /// 既定では取得しない (この項目が無い古い設定ファイルでも、取得しない)。
+    /// </summary>
+    public bool FollowFolderLinks { get; set; }
 
     /// <summary>
     /// 取得するファイルの大きさがそろっていると想定する (検出器の画像など)。

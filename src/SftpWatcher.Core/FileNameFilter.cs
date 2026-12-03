@@ -21,10 +21,23 @@ public sealed class FileNameFilter
 
         _patterns = [.. parts.Select(ToRegex)];
         Pattern = string.Join(";", parts);
+        MatchesAll = parts.Contains(AllFiles);
     }
+
+    /// <summary>すべてのファイルを表すパターン (既定。0.3.0 から。それまでの既定は <c>*.img</c>)。</summary>
+    public const string AllFiles = "*";
 
     /// <summary>正規化したパターン文字列。</summary>
     public string Pattern { get; }
+
+    /// <summary>すべての名前に合うか (区切ったパターンのどれかが <c>*</c>)。</summary>
+    public bool MatchesAll { get; }
+
+    /// <summary>画面とログに出す言い方 (すべてなら「すべてのファイル」、それ以外はパターン)。</summary>
+    public string Description => MatchesAll ? "すべてのファイル" : Pattern;
+
+    /// <summary>パターン文字列の、画面とログに出す言い方。</summary>
+    public static string Describe(string? pattern) => new FileNameFilter(pattern).Description;
 
     /// <summary>
     /// 名前が対象か。サブフォルダの中のファイル (<c>123456/data_000001.img</c> のような、取得元からの相対パス) は、

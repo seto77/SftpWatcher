@@ -114,11 +114,138 @@ public sealed class FakeRemote : ISftpSessionFactory
     {
         lock (_gate)
         {
-            _folders.Add(folder);
+            if (_folders.Add(folder))
+            {
+                TouchFolder(folder);
+                TouchParent(folder);
+            }
         }
     }
 
-    /// <summary>サーバーでのパスから、名前 (Root からの相対パス。Root が無ければ最後の部分) を求める。</summary>
+    /// <summary>
+    /// フォルダの更新日時の模擬に使う時計。設定すると、本物のファイルシステム (POSIX) と同じく、フォルダの中に名前を作る・消すたびに、
+    /// そのフォルダの更新日時を、この時計の値 (秒に切り捨て。SFTP v3 の日時は 1 秒刻み) にする。同じ名前の書き換えでは変えない。
+    /// null なら、これまでどおり、一覧のたびにいまの時刻を返す (日時を指定したフォルダ <see cref="SetFolderModified"/> を除く)。
+    /// </summary>
+    public Func<DateTime>? FolderClock { get; set; }
+
+    /// <summary>サブフォルダの一覧を求められた回数 (Root からの相対パスごと)。</summary>
+    public int ListingsOf(string folder)
+    {
+        var path = Root is { } root ? (root == "/" ? "/" + folder : root + "/" + folder) : folder;
+        lock (_gate)
+        {
+            return _listedPaths.Count(p => p == path);
+        }
+    }
+
+    /// <summary>一覧を求められたパスの記録を消す (ある時点から後の一覧だけを数える試験用)。</summary>
+    public void ClearListedPaths()
+    {
+        lock (_gate)
+        {
+            _listedPaths.Clear();
+        }
+    }
+
+    /// <summary>名前を足すが、フォルダの更新日時は変えない (rsync -a のように、フォルダの日時を元へ戻す写し方の模擬)。</summary>
+    public void PutPreservingFolderTime(string name, int size, DateTime? modified = null)
+    {
+        lock (_gate)
+        {
+            _files[name] = (ContentFor(name, size), modified ?? DateTime.UtcNow, RemoteEntryKind.File);
+        }
+    }
+
+    /// <summary>フォルダ (Root からの相対パス) の更新日時を、時計の値にする (鍵の中で呼ぶ)。</summary>
+    private void TouchFolder(string folder)
+    {
+        if (FolderClock is { } clock && folder.Length > 0)
+        {
+            var now = clock();
+            _folderTimes[folder] = new DateTime(now.Ticks - (now.Ticks % TimeSpan.TicksPerSecond), DateTimeKind.Utc);
+        }
+    }
+
+    /// <summary>名前 (Root からの相対パス) の親のフォルダの更新日時を、時計の値にする (鍵の中で呼ぶ)。</summary>
+    private void TouchParent(string name)
+    {
+        var slash = name.LastIndexOf('/');
+        if (slash <= 0)
+        {
+            return;
+        }
+
+        // 親のフォルダも今できたなら (日時の記録がまだ無い)、その親の日時も変わる。
+        var parent = name[..slash];
+        var created = !_folderTimes.ContainsKey(parent);
+        TouchFolder(parent);
+        if (created)
+        {
+            TouchParent(parent);
+        }
+    }
+
+    /// <summary>一覧で見せるサブフォルダの更新日時 (Root からの相対パス)。無ければ、いまの時刻。</summary>
+    private readonly Dictionary<string, DateTime> _folderTimes = new(StringComparer.Ordinal);
+
+    public void SetFolderModified(string folder, DateTime modified)
+    {
+        lock (_gate)
+        {
+            _folderTimes[folder] = modified;
+        }
+    }
+
+    /// <summary>true なら、フォルダの LSTAT にも種別を返さない (一覧でも LSTAT でも種別の分からないサーバーの模擬)。</summary>
+    public bool FolderAttributesUnknown { get; set; }
+
+    /// <summary>フォルダを指すシンボリックリンクの名前 (一覧と LSTAT ではリンクに、STAT では先のフォルダに見える)。</summary>
+    private readonly HashSet<string> _folderLinks = new(StringComparer.Ordinal);
+
+    /// <summary>フォルダを指すシンボリックリンクを置く (例: latest -> 123456)。</summary>
+    public void PutFolderLink(string name)
+    {
+        lock (_gate)
+        {
+            _files[name] = ([], new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc), RemoteEntryKind.Symlink);
+            _folderLinks.Add(name);
+        }
+    }
+
+    /// <summary>フォルダを指すシンボリックリンクの先 (サーバーでの絶対パス)。先を決めていないリンクは、ここに無い。</summary>
+    private readonly Dictionary<string, string> _linkTargets = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// フォルダを指すシンボリックリンクを、先の場所つきで置く (例: latest -> /elsewhere/run7)。先は、サーバーでの絶対パス。
+    /// Root の外のフォルダの中身は、絶対パスの名前で置く (例: <c>Put("/elsewhere/run7/a.img", 100)</c>)。
+    /// リンクのパスの一覧・属性・ダウンロードは、本物のサーバーと同じく、先のフォルダのものになる。
+    /// </summary>
+    public void PutFolderLink(string name, string target)
+    {
+        lock (_gate)
+        {
+            var created = !_files.ContainsKey(name);
+            _files[name] = ([], new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc), RemoteEntryKind.Symlink);
+            _folderLinks.Add(name);
+            _linkTargets[name] = target.Length > 1 ? target.TrimEnd('/') : target;
+            if (created)
+            {
+                TouchParent(name);
+            }
+        }
+    }
+
+    /// <summary>
+    /// パスの正規の形の問い合わせ (REALPATH) の答えを差し替える (渡されたパスから、答えを作る)。null を返せば「答えなし」、例外を投げれば失敗。
+    /// 設定しなければ、本物の OpenSSH と同じく、リンクをたどった先の絶対パスを答える。
+    /// </summary>
+    public Func<string, string?>? RealPathAnswer { get; set; }
+
+    /// <summary>パスの正規の形を問い合わせたパスの順。</summary>
+    public List<string> RealPathLookups { get; } = [];
+
+    /// <summary>サーバーでのパスから、名前 (Root からの相対パス。Root の外なら絶対パスのまま。Root が無ければ最後の部分) を求める。</summary>
     private string KeyOf(string path)
     {
         if (Root is not { } root)
@@ -127,14 +254,54 @@ public sealed class FakeRemote : ISftpSessionFactory
         }
 
         var prefix = root == "/" ? "/" : root + "/";
-        return path == root ? string.Empty : path.StartsWith(prefix, StringComparison.Ordinal) ? path[prefix.Length..] : "\0outside";
+        return path == root ? string.Empty : path.StartsWith(prefix, StringComparison.Ordinal) ? path[prefix.Length..] : path;
+    }
+
+    /// <summary>名前 (Root からの相対パス、または絶対パス) の、サーバーでのパス。</summary>
+    private string PathOfKey(string key) =>
+        key.Length == 0 ? Root ?? "/" : key[0] == '/' ? key : Root is null or "/" ? "/" + key : Root + "/" + key;
+
+    /// <summary>
+    /// サーバーでのパスを、フォルダを指すリンクをたどって、名前にする (鍵の中で呼ぶ)。
+    /// <paramref name="followLast"/> が false なら、最後の部分がリンクでも、たどらない (LSTAT)。
+    /// </summary>
+    private string Locate(string path, bool followLast)
+    {
+        for (var hop = 0; hop < 8; hop++)
+        {
+            var key = KeyOf(path);
+            string? link = null;
+            foreach (var name in _linkTargets.Keys)
+            {
+                var hit = key == name ? followLast : key.Length > name.Length && key[name.Length] == '/' && key.StartsWith(name, StringComparison.Ordinal);
+                if (hit && (link is null || name.Length < link.Length))
+                {
+                    link = name;
+                }
+            }
+
+            if (link is null)
+            {
+                return key;
+            }
+
+            path = _linkTargets[link] + key[link.Length..];
+        }
+
+        throw new RemoteOperationException("Too many levels of symbolic links");
     }
 
     public void Put(string name, byte[] content, DateTime? modified = null, RemoteEntryKind kind = RemoteEntryKind.File)
     {
         lock (_gate)
         {
+            // 新しい名前を作ると、親のフォルダの更新日時が変わる。同じ名前の書き換えでは変わらない (FolderClock を設定したとき)。
+            var created = !_files.ContainsKey(name);
             _files[name] = (content, modified ?? DateTime.UtcNow, kind);
+            if (created)
+            {
+                TouchParent(name);
+            }
         }
     }
 
@@ -143,8 +310,14 @@ public sealed class FakeRemote : ISftpSessionFactory
     /// <summary>Root からの相対パスのフォルダの中身 (鍵の中で呼ぶ)。無ければ RemoteNotFoundException、ファイルなら RemoteOperationException。</summary>
     private List<RemoteEntry> ListFolder(string path)
     {
-        var folder = KeyOf(path);
         _listedPaths.Add(path);
+        if (_unreadableFolders.Contains(KeyOf(path)))
+        {
+            throw new RemoteAccessDeniedException("permission denied");
+        }
+
+        // フォルダを指すリンクのパスは、先のフォルダを読む。
+        var folder = _linkTargets.Count == 0 ? KeyOf(path) : Locate(path, followLast: true);
         if (_unreadableFolders.Contains(folder))
         {
             throw new RemoteAccessDeniedException("permission denied");
@@ -161,7 +334,8 @@ public sealed class FakeRemote : ISftpSessionFactory
         var subfolders = new SortedSet<string>(StringComparer.Ordinal);
         foreach (var known in _folders)
         {
-            if (known.StartsWith(prefix, StringComparison.Ordinal) && known.Length > prefix.Length)
+            // Root の外に置いたもの (絶対パスの名前) は、Root の一覧には出さない。
+            if (known.StartsWith(prefix, StringComparison.Ordinal) && known.Length > prefix.Length && (prefix.Length > 0 || known[0] != '/'))
             {
                 exists = true;
                 subfolders.Add(known[prefix.Length..].Split('/')[0]);
@@ -170,7 +344,7 @@ public sealed class FakeRemote : ISftpSessionFactory
 
         foreach (var (key, f) in _files)
         {
-            if (!key.StartsWith(prefix, StringComparison.Ordinal))
+            if (!key.StartsWith(prefix, StringComparison.Ordinal) || (prefix.Length == 0 && key.Length > 0 && key[0] == '/'))
             {
                 continue;
             }
@@ -195,7 +369,9 @@ public sealed class FakeRemote : ISftpSessionFactory
             throw new RemoteNotFoundException("no such directory");
         }
 
-        result.AddRange(subfolders.Select(name => new RemoteEntry(name, 4096, DateTime.UtcNow, FolderKind)));
+        // フォルダの日時: 指定・模擬した値があればそれ。無ければ、いまの時刻 (FolderClock を設定していれば、決まった古い日時)。
+        var unset = FolderClock is null ? DateTime.UtcNow : new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        result.AddRange(subfolders.Select(name => new RemoteEntry(name, 4096, _folderTimes.TryGetValue(prefix + name, out var time) ? time : unset, FolderKind)));
         return result;
     }
 
@@ -203,12 +379,22 @@ public sealed class FakeRemote : ISftpSessionFactory
     private bool IsFolder(string key) =>
         key.Length > 0 && (_folders.Contains(key) || _files.Keys.Any(k => k.StartsWith(key + "/", StringComparison.Ordinal)) || _folders.Any(k => k.StartsWith(key + "/", StringComparison.Ordinal)));
 
+    /// <summary>リンクをたどった先 (<see cref="Locate"/> の答え) が、フォルダか。Root そのものと、Root の上の階層もフォルダ。</summary>
+    private bool IsFolderTarget(string key) =>
+        key.Length == 0 || IsFolder(key)
+        || (Root is { } root && key[0] == '/' && (key == "/" || root.StartsWith(key + "/", StringComparison.Ordinal)));
+
     /// <summary>通常ファイルを指すシンボリックリンクを置く (一覧と LSTAT ではリンクに、STAT とダウンロードでは先のファイルに見える)。</summary>
     public void PutLink(string name, byte[] targetContent, DateTime? targetModified = null)
     {
         lock (_gate)
         {
+            var created = !_files.ContainsKey(name);
             _files[name] = (targetContent, targetModified ?? DateTime.UtcNow, RemoteEntryKind.Symlink);
+            if (created)
+            {
+                TouchParent(name);
+            }
         }
     }
 
@@ -220,6 +406,9 @@ public sealed class FakeRemote : ISftpSessionFactory
     /// <summary>この名前のリンクの先の問い合わせを、サーバーのエラーで失敗させる (輪になったリンクなどの模擬)。</summary>
     private readonly HashSet<string> _unreadableTargets = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Queue<(TaskCompletionSource Started, TaskCompletionSource Release)>> _held = new();
+
+    /// <summary>リンクの先の問い合わせ (STAT) の答えを差し替える (名前と、本来の答えから、答えを作る)。</summary>
+    public Func<string, RemoteEntry?, RemoteEntry?>? TargetAnswer { get; set; }
 
     public void SetTargetUnreadable(string name, bool unreadable)
     {
@@ -267,7 +456,12 @@ public sealed class FakeRemote : ISftpSessionFactory
     {
         lock (_gate)
         {
-            _files.Remove(name);
+            _folderLinks.Remove(name);
+            _linkTargets.Remove(name);
+            if (_files.Remove(name))
+            {
+                TouchParent(name);
+            }
         }
     }
 
@@ -413,8 +607,10 @@ public sealed class FakeRemote : ISftpSessionFactory
                     throw new RemoteAccessDeniedException("permission denied");
                 }
 
-                result = !remote._files.TryGetValue(name, out var f)
-                        ? remote.Root is not null && remote.IsFolder(name) ? new RemoteEntry(leaf, 4096, DateTime.UtcNow, RemoteEntryKind.Directory) : null
+                // フォルダを指すリンクの下のパスは、先のフォルダの中を見る (最後の部分のリンクは、たどらない)。
+                var located = remote._linkTargets.Count == 0 ? name : remote.Locate(path, followLast: false);
+                result = !remote._files.TryGetValue(located, out var f)
+                        ? remote.Root is not null && remote.IsFolder(located) ? new RemoteEntry(leaf, 4096, DateTime.UtcNow, remote.FolderAttributesUnknown ? RemoteEntryKind.Unknown : RemoteEntryKind.Directory) : null
                     : f.Kind == RemoteEntryKind.Symlink ? new RemoteEntry(leaf, 21, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc), RemoteEntryKind.Symlink)
                     : new RemoteEntry(leaf, f.Content.LongLength, f.Modified, f.Kind);
             }
@@ -442,9 +638,17 @@ public sealed class FakeRemote : ISftpSessionFactory
                 remote.TargetLookups++;
                 remote.TargetLookupNames.Add(name);
                 unreadable = remote._unreadableTargets.Contains(name);
-                result = remote._files.TryGetValue(name, out var f)
+                // 先を決めていないフォルダのリンクは、これまでどおり、フォルダに見える。先を決めたリンクと、その下のパスは、先をたどる。
+                var located = remote._linkTargets.Count == 0 ? name : remote.Locate(path, followLast: true);
+                result = remote._folderLinks.Contains(name) && !remote._linkTargets.ContainsKey(name) ? new RemoteEntry(leaf, 4096, DateTime.UtcNow, RemoteEntryKind.Directory)
+                    : remote._files.TryGetValue(located, out var f)
                     ? new RemoteEntry(leaf, f.Content.LongLength, f.Modified, f.Kind == RemoteEntryKind.Symlink ? RemoteEntryKind.File : f.Kind)
+                    : remote.Root is not null && remote.IsFolderTarget(located) ? new RemoteEntry(leaf, 4096, DateTime.UtcNow, RemoteEntryKind.Directory)
                     : null;
+                if (remote.TargetAnswer is { } answer)
+                {
+                    result = answer(name, result);
+                }
                 if (remote._held.TryGetValue(name, out var queue) && queue.TryDequeue(out var held))
                 {
                     held.Started.TrySetResult();
@@ -459,6 +663,30 @@ public sealed class FakeRemote : ISftpSessionFactory
             return result;
         }
 
+        public Task<string?> GetRealPathAsync(string path, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            EnsureOnline();
+            lock (remote._gate)
+            {
+                remote.RealPathLookups.Add(path);
+                if (remote.RealPathAnswer is { } answer)
+                {
+                    return Task.FromResult(answer(path));
+                }
+
+                if (remote.Root is null)
+                {
+                    return Task.FromResult<string?>(null);
+                }
+
+                // OpenSSH と同じく、リンクをたどった先の絶対パスを答える。無いパスには、答えない。
+                var located = remote.Locate(path, followLast: true);
+                var exists = remote._files.ContainsKey(located) || remote.IsFolderTarget(located);
+                return Task.FromResult(exists ? remote.PathOfKey(located) : null);
+            }
+        }
+
         public async Task DownloadAsync(string path, Stream output, CancellationToken cancellationToken)
         {
             EnsureOnline();
@@ -467,7 +695,7 @@ public sealed class FakeRemote : ISftpSessionFactory
             lock (remote._gate)
             {
                 remote.Downloads++;
-                if (!remote._files.TryGetValue(name, out var f))
+                if (!remote._files.TryGetValue(remote._linkTargets.Count == 0 ? name : remote.Locate(path, followLast: true), out var f))
                 {
                     throw new RemoteNotFoundException("no such file");
                 }
@@ -520,7 +748,7 @@ public sealed class FakeRemote : ISftpSessionFactory
                     throw new RemoteOperationException("read failed");
                 }
 
-                if (!remote._files.TryGetValue(name, out var f))
+                if (!remote._files.TryGetValue(remote._linkTargets.Count == 0 ? name : remote.Locate(path, followLast: true), out var f))
                 {
                     return null;
                 }

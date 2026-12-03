@@ -1181,7 +1181,8 @@ public sealed class UnusualSizeTests : IDisposable
     [Fact]
     public void 拡張子ごとにいつもの大きさを覚え_それぞれの途中のファイルを長く待つ()
     {
-        var tracker = Create();
+        // 取得するファイルを絞ったとき (画像と実験情報のテキスト)。すべてのファイルを取得するときは、画像の大きさだけを覚える (下の試験)。
+        var tracker = Create(o => o with { FilePattern = "*.img;*.txt" });
         Complete(tracker, 5, 1000);
         Complete(tracker, 5, 300, ".txt");
 
@@ -1312,7 +1313,7 @@ public sealed class UnusualSizeTests : IDisposable
     public void 覚える拡張子は3種類までで_4種類目が来たら_いちばん長く完成していないものを忘れる()
     {
         Assert.Equal(3, FileStateTracker.MaxSizeKinds);
-        var tracker = Create();
+        var tracker = Create(o => o with { FilePattern = "*.a;*.b;*.c;*.d" });
         Complete(tracker, 5, 1000, ".a");
         Complete(tracker, 5, 1000, ".b");
         Complete(tracker, 5, 1000, ".c");

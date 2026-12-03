@@ -1336,16 +1336,65 @@ public sealed partial class LocalFileStore : IDisposable
             return;
         }
 
+        EnsureFolderChain(name[..slash], $"{GetFinalPath(name)} を置きません。");
+    }
+
+    /// <summary>
+    /// 保存先の中のフォルダを、上から 1 段ずつ作り、作った後で確かめる (<see cref="FolderProblem"/>)。使えない段があれば
+    /// <see cref="LocalFolderRefusedException"/> (その下は作らない)。保存先そのもの (根) が無ければ作らない
+    /// (USB を抜いた後に、同じドライブ文字の別の媒体へ、保存先ごと作らないため)。
+    /// </summary>
+    private void EnsureFolderChain(string folder, string refusal)
+    {
+        if (!System.IO.Directory.Exists(Directory))
+        {
+            throw new DirectoryNotFoundException($"保存先 {Directory} がありません。");
+        }
+
         var current = Directory;
-        foreach (var segment in name[..slash].Split('/'))
+        foreach (var segment in folder.Split('/'))
         {
             var parent = current;
             current = Path.Combine(current, segment);
             System.IO.Directory.CreateDirectory(current);
             if (FolderProblem(parent, segment, current) is { } problem)
             {
-                throw new LocalFolderRefusedException($"{problem}ので、{GetFinalPath(name)} を置きません。");
+                throw new LocalFolderRefusedException($"{problem}ので、{refusal}");
             }
+        }
+    }
+
+    /// <summary>
+    /// サーバー側のフォルダ (取得元からの相対パス、区切りは '/') を、中が空でも、保存先の中の同じ場所に作る (フォルダ構造を写す。
+    /// 2026-12-03 作者の指示)。作れた・既にあったら null、作らなかったら理由。ファイルの親を作るときと同じ守りを通す
+    /// (名前の検査 <see cref="ValidateName"/>、リンクになっているフォルダ・別の保存先・大文字小文字だけが違うフォルダの中には作らない)。
+    /// 保存先に届かない・閉じたときは <see cref="LocalDestinationUnavailableException"/> (何も作らない)。
+    /// </summary>
+    public string? EnsureFolder(string folder)
+    {
+        if (ValidateName(folder) is { } invalid)
+        {
+            return invalid;
+        }
+
+        using var ticket = EnterPublishOrNull() ?? throw new LocalDestinationUnavailableException("保存先を閉じています。");
+        if (!System.IO.Directory.Exists(Directory) || !System.IO.Directory.Exists(StateDirectory))
+        {
+            throw new LocalDestinationUnavailableException("保存先に届きません (ドライブが外れているか、共有が切れています)。");
+        }
+
+        try
+        {
+            EnsureFolderChain(folder, $"フォルダ {GetFinalPath(folder)} を作りません。");
+            return null;
+        }
+        catch (LocalFolderRefusedException ex)
+        {
+            return ex.Message;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            throw new LocalDestinationUnavailableException("保存先に届きません (ドライブが外れているか、共有が切れています)。");
         }
     }
 

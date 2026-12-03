@@ -281,8 +281,8 @@ public sealed record WatchOptions
     /// </summary>
     public string? ExpectedDestinationId { get; init; }
 
-    /// <summary>対象ファイルのワイルドカード。<c>;</c> 区切りで複数指定できる。</summary>
-    public string FilePattern { get; init; } = "*.img";
+    /// <summary>対象ファイルのワイルドカード。<c>;</c> 区切りで複数指定できる。既定はすべてのファイル (0.3.0 から。それまでは <c>*.img</c>)。</summary>
+    public string FilePattern { get; init; } = FileNameFilter.AllFiles;
 
     /// <summary>
     /// 指定すると、サーバー側の更新日時がこの日時 (協定世界時) と同じか後のファイルだけを取得する。null なら全部を取得する (既定)。
@@ -312,6 +312,12 @@ public sealed record WatchOptions
     public long? ExpectedFileSize { get; init; }
 
     /// <summary>
+    /// すべてのファイルを取得するとき (名前の決まりが「*」)、画像でない空のファイル (目印のファイルなど) を、空のまま取得するまでの時間。
+    /// 空のまま大きさも日時もこの時間変わらなければ、空のまま取得する (後で中身が書かれたら、取り直す)。画像の空のファイルは、待ち続ける。
+    /// </summary>
+    public TimeSpan EmptyFileGrace { get; init; } = TimeSpan.FromMinutes(1);
+
+    /// <summary>
     /// 直近の完成ファイルに繰り返し現れている大きさより小さいファイルに対して、安定待ちを何倍に延ばすか。
     /// 1 なら延ばさない。
     /// </summary>
@@ -338,6 +344,17 @@ public sealed record WatchOptions
     /// 通常のファイルには影響しない (一覧に属性が含まれるので、これまでどおり毎回全件を見比べる)。
     /// </remarks>
     public bool FollowSymlinks { get; init; } = true;
+
+    /// <summary>
+    /// フォルダを指すシンボリックリンクの中へも入り、中のファイルを取得する (2026-12-03 作者の決定: オプションとして付け、既定ではオフ)。
+    /// 保存先には、リンクの名前のフォルダを作って、その中に保存する。
+    /// </summary>
+    /// <remarks>
+    /// 入るのは、リンクの先が、取得元のフォルダの外にあるフォルダのときだけ。取得元の中 (取得元そのもの・その上の階層を含む) を指すリンクには入らない
+    /// (同じファイルを二重に取得しない、輪になったリンクで走査が終わらなくならないため)。リンクの中で見つけたリンクにも入らない。
+    /// リンクの先の正規のパスは、サーバーに問い合わせて確かめる (REALPATH)。確かめられないサーバーでは、入らない。
+    /// </remarks>
+    public bool FollowFolderSymlinks { get; init; }
 
     /// <summary>
     /// 取得済みのリンクのうち、走査のたびに必ず先を確かめ直す件数。
@@ -408,6 +425,15 @@ public sealed record WatchOptions
     /// 必要が確かめられたときだけ大きくする (SPEC 7.2「性能を満たす最小値」)。
     /// </summary>
     public int ListPipelineDepth { get; init; } = 16;
+
+    /// <summary>
+    /// 中身の変わっていないサブフォルダの中を、毎回は読まない (RemoteMonitor.FolderSkip.cs)。既定で有効。画面の設定には出していない
+    /// (設定の「一覧取得を高速化する」を外すと、この仕組みも使わず、走査のたびに全部のフォルダの中を読む)。false は、比較の計測と試験用。
+    /// </summary>
+    public bool SkipUnchangedFolders { get; init; } = true;
+
+    /// <summary>上の仕組みの、時間と数 (試験で差し替える。null なら既定)。</summary>
+    internal RemoteMonitor.FolderSkipTuning? FolderSkip { get; init; }
 
     /// <summary>
     /// 完成名へ改名する前に、書いた内容をディスクまで書き出させる (電源断のあとに、名前だけ完成で中身が欠けたファイルを残さないため)。

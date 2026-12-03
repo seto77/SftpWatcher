@@ -286,7 +286,7 @@ public sealed class ModifiedSinceSettingsTests : IDisposable
         Assert.Contains("[停止…]", view.NoticeLine);
 
         // [詳細・ログ] には、指定と、指定より前で対象外の件数を出す。
-        Assert.Contains($"*.img (更新日時が {ModifiedSince.Text(since)} 以降のものだけ)", view.Details);
+        Assert.Contains($"取得するファイル: すべてのファイル (更新日時が {ModifiedSince.Text(since)} 以降のものだけ)", view.Details);
         Assert.Contains("サーバー側の件数: 123 (指定の日時より前で対象外 123 件)", view.Details);
 
         // 指定が無ければ、これまでどおり (日時の文は出ない)。

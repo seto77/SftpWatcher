@@ -87,6 +87,11 @@ public sealed class TrackedFile
     internal long CompletedAt;
     internal DateTime? CompletedUtc;
 
+    // この実行の中で、最後に動きがあった時刻: 転送して取得を終えた、取得後の変化が元に戻った・同じ内容と確かめた
+    // (履歴や、手元の既存ファイルの採用で取得済みになっただけのものは 0)。
+    // 動きがあった直後のファイルのあるフォルダは、しばらく毎回読む (変わっていないフォルダの一覧を省く判断に使う)。
+    internal long ActiveAt;
+
     // 取得のたびに 1 つ進む。取得し直す前に出した確かめ直しの応答を、取り違えないため。
     internal int CompletionEpoch;
 
@@ -605,6 +610,11 @@ public sealed partial class FileStateTracker
 
     // 対象のファイルの名前の決まり (「手元だけの名前」を数えるとき、対象外のファイル (Run のフォルダの中のメモなど) を数えないため)。
     private readonly FileNameFilter _nameFilter;
+
+    // すべてのファイルを取得するか (名前の決まりが「*」。0.3.0 からの既定)。そのときは、画像の拡張子のもの (LatestImageChoice.ImageExtensions)
+    // だけを「最新画像」に選び、大きさの決まり (期待サイズ・空のファイルを待つ・いつもの大きさ) も画像にだけ当てる
+    // (付属のテキストやログを「最新画像」として画像のソフトに渡したり、期待サイズに合わないので取得しなかったりしないため)。
+    private readonly bool _allFiles;
     private long _earliestRetryAt = long.MaxValue;
 
     // 取得した後で、リモートのサイズか更新日時が変わっていたもの。
@@ -745,6 +755,7 @@ public sealed partial class FileStateTracker
         // (2 秒で取るか 10 秒待つか) が停止前と入れ替わった (2026-11-27、codex2 r6 B)。対象の名前の決まりに合うものだけを使う
         // (一覧で見つけて受け入れる名前と、同じ範囲)。
         var filter = _nameFilter = new FileNameFilter(options.FilePattern);
+        _allFiles = filter.MatchesAll;
         foreach (var (name, size) in store.GetCompletedInHistoryOrder())
         {
             if (filter.IsMatch(name))
@@ -875,7 +886,13 @@ public sealed partial class FileStateTracker
     // 開ける取得済みか (完成名に公開済みで、未解決の変化が無く、取り直しの途中でも差し替え待ちでもなく、保存先から消えていない)。
     private bool OpensAsLatest(TrackedFile file) =>
         file.State == FileState.Completed && !_changed.Contains(file) && !_unpublished.Contains(file) && !_unrecordedChanges.Contains(file)
-        && !_latestMissing.Contains(file.Name);
+        && !_latestMissing.Contains(file.Name) && IsLatestKind(file.Name);
+
+    /// <summary>「最新画像」に選んでよい種類か (すべてのファイルを取得するときは、画像の拡張子のものだけ)。</summary>
+    private bool IsLatestKind(string name) => !_allFiles || LatestImageChoice.Rank(name) == 0;
+
+    /// <summary>大きさの決まり (期待サイズ・空のファイルを待つ・いつもの大きさ) を当てるか (すべてのファイルを取得するときは、画像の拡張子のものだけ)。</summary>
+    private bool AppliesSizeRules(string name) => !_allFiles || LatestImageChoice.Rank(name) == 0;
 
     /// <summary>
     /// [最新画像を開く] を押したら、<see cref="Latest"/> のファイルが保存先に無かった (利用者が動かした・消した)。
@@ -1055,6 +1072,18 @@ public sealed partial class FileStateTracker
         {
             // 指定の日時より前と分かっている名前は、新着の候補として毎回は確かめない (順繰りの枠で確かめ直す)。
             return !_files.TryGetValue(name, out var file) ? (_tooOld.ContainsKey(name) ? 2 : 0) : file.State == FileState.Stabilizing ? 1 : 2;
+        }
+    }
+
+    /// <summary>
+    /// 対象の名前に合うシンボリックリンクの先を、ファイルの側 (走査の中の、リンクの先の問い合わせ・取得済みのリンクの確かめ直し) が調べるか。
+    /// 調べないのは、転送に失敗して待っている・要確認になっているリンク (その状態のリンクは、利用者が動かすまで、先を調べ直さない)。
+    /// </summary>
+    internal bool ResolvesLinkTarget(string name)
+    {
+        lock (_gate)
+        {
+            return !_files.TryGetValue(name, out var file) || file.State is not (FileState.RetryWait or FileState.NeedsAttention);
         }
     }
 
@@ -1436,38 +1465,238 @@ public sealed partial class FileStateTracker
     /// 見えたわけではないので、個別確認の応答を古いものにはしない (<see cref="MarkSeen"/> と違い、観測の番号を進めない)。
     /// フォルダが多くても、追跡中の名前を 1 回なめるだけにする (名前ごとに、上のフォルダを順に引く)。
     /// </summary>
-    public void KeepUnder(IReadOnlyCollection<string> folders, long scanId)
+    /// <param name="folders">サブフォルダ (取得元からの相対パス)。</param>
+    /// <param name="scanId">いまの走査。</param>
+    /// <returns>「見えた」扱いにした名前の数 (追跡中のものと、指定の日時より前で取得しないもの) と、そのうちのリンクの数。</returns>
+    public (int Names, int Links) KeepUnder(IReadOnlyCollection<string> folders, long scanId)
     {
         if (folders.Count == 0)
         {
-            return;
+            return (0, 0);
         }
 
-        var lookup = new HashSet<string>(folders, StringComparer.Ordinal).GetAlternateLookup<ReadOnlySpan<char>>();
+        var lastRead = new Dictionary<string, long>(folders.Count, StringComparer.Ordinal);
+        foreach (var folder in folders)
+        {
+            lastRead[folder] = long.MinValue;
+        }
+
+        return KeepUnder(lastRead, scanId);
+    }
+
+    /// <summary>
+    /// 中身が変わっていないので中を読まなかったサブフォルダ (RemoteMonitor.FolderSkip.cs) の下の名前を、「この走査で見えた」扱いにする。
+    /// 「見えた」扱いにするのは、そのフォルダの中を最後に読んだとき (<paramref name="lastRead"/> の走査)、一覧にあった名前だけ。
+    /// そのとき、もう一覧に無かった取得済みの名前 (取得済みの追跡は、サーバーから消えても外さない) は、読まなかった走査でも「見えた」に戻さない
+    /// (戻すと、件数が走査ごとに増減し、消えたリンクを確かめに行ってしまう)。
+    /// </summary>
+    /// <remarks>
+    /// 「直前に最後まで終わった走査で見えていたか」では決めない (codex2 k2 B): 最後まで終わらなかった走査 (別のフォルダで接続が切れた、など)
+    /// でそのフォルダの中を読み、名前が消えているのを見ていても、最後まで終わった走査は前のままなので、消えた名前を戻してしまう。
+    /// </remarks>
+    /// <param name="lastRead">サブフォルダ (取得元からの相対パス) と、その中を最後に読んだ走査。</param>
+    /// <param name="scanId">いまの走査。</param>
+    /// <returns>「見えた」扱いにした名前の数 (追跡中のものと、指定の日時より前で取得しないもの) と、そのうちのリンクの数。</returns>
+    public (int Names, int Links) KeepUnder(Dictionary<string, long> lastRead, long scanId)
+    {
+        if (lastRead.Count == 0)
+        {
+            return (0, 0);
+        }
+
+        var kept = 0;
+        var links = 0;
+        var lookup = lastRead.GetAlternateLookup<ReadOnlySpan<char>>();
         lock (_gate)
         {
             foreach (var file in _files.Values)
             {
-                if (IsUnder(file.Name, lookup))
+                if (FloorOf(file.Name, lookup) is { } floor && file.LastSeenScan >= floor)
                 {
                     file.LastSeenScan = scanId;
+                    kept++;
+                    if (file.IsLink)
+                    {
+                        links++;
+                    }
                 }
             }
 
             foreach (var (name, old) in _tooOld)
             {
-                if (IsUnder(name, lookup))
+                // 指定の日時より前のファイルも同じ (そのフォルダの中を最後に読んだ走査で見えていた名前だけ。codex2 k3 C)。
+                if (FloorOf(name, lookup) is { } floor && old.Scan >= floor)
                 {
                     old.Scan = scanId;
+                    kept++;
                 }
             }
         }
 
-        static bool IsUnder(string name, HashSet<string>.AlternateLookup<ReadOnlySpan<char>> folders)
+        return (kept, links);
+
+        // この名前の上のフォルダが入っていれば、そのフォルダの中を最後に読んだ走査 (いちばん上のフォルダのもの)。
+        static long? FloorOf(string name, Dictionary<string, long>.AlternateLookup<ReadOnlySpan<char>> folders)
         {
             for (var slash = name.IndexOf('/'); slash >= 0; slash = name.IndexOf('/', slash + 1))
             {
-                if (folders.Contains(name.AsSpan(0, slash)))
+                if (folders.TryGetValue(name.AsSpan(0, slash), out var floor))
+                {
+                    return floor;
+                }
+            }
+
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 中の追跡が落ち着いていないサブフォルダ (取得元からの相対パス。上の階層も含む)。変わっていないフォルダの一覧を省くかどうかの判断に使う:
+    /// ここに入っているフォルダは、毎回読む。落ち着いている = 取得済みで、取り直し・照合・変化の記録・内容の読み直し・リンクの確かめ直しの
+    /// 途中でなく、この実行で転送したものなら転送から <paramref name="quiet"/> がたっている。先を読めていないリンクのあるフォルダと、
+    /// 中の名前の追跡を外した後、まだ中を読み直していないフォルダ (<see cref="SettleDirtyFolders"/>) も入れる。
+    /// 追跡中の名前を 1 回なめるだけ (件数に比例)。
+    /// </summary>
+    internal HashSet<string> BusyFolders(TimeSpan quiet)
+    {
+        var busy = new HashSet<string>(StringComparer.Ordinal);
+        var now = _time.GetTimestamp();
+        var quietTicks = ToTicks(quiet);
+        lock (_gate)
+        {
+            foreach (var file in _files.Values)
+            {
+                if (file.Name.Contains('/') && !IsSettled(file, now, quietTicks))
+                {
+                    AddFolders(busy, file.Name);
+                }
+            }
+
+            // 中の名前の追跡を外した後、まだ中を読み直していないフォルダ (NoteFolderActivity)。
+            foreach (var folder in _dirtyFolders.Keys)
+            {
+                if (busy.Add(folder))
+                {
+                    AddFolders(busy, folder);
+                }
+            }
+
+            foreach (var name in _unresolvedLinks.Keys)
+            {
+                AddFolders(busy, name);
+            }
+        }
+
+        return busy;
+
+        static void AddFolders(HashSet<string> busy, string name)
+        {
+            // 直上のフォルダが既に入っていれば、その上も入っている。
+            for (var slash = name.LastIndexOf('/'); slash > 0; slash = name.LastIndexOf('/', slash - 1))
+            {
+                if (!busy.Add(name[..slash]))
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 中の名前の追跡を外したサブフォルダ (取得元からの相対パス) と、外したときの通し番号 (最後のもの)。追跡が外れても、サーバー側の
+    // フォルダの更新日時が変わらないことがある (一覧から一時的に名前が欠けた、個別の確認で一時的に見えなかった、大文字小文字だけが違う
+    // 相手が消えて判定をやり直す、など)。そのフォルダを「変わっていない」として読まずにいると、まだあるファイルを見つけ直せない。
+    // 外した後に始めた走査で、そのフォルダの中を最後まで読めるまで、毎回読ませる (BusyFolders)。時間では切らない: 次の走査が
+    // 何分も後になることがある (走査の間隔の設定・つなぎ直しの待ち・長い走査。codex2 k1 B3)。
+    private readonly Dictionary<string, long> _dirtyFolders = new(StringComparer.Ordinal);
+    private long _dirtySeq;
+
+    /// <summary>サブフォルダの中の名前の追跡を外した。そのフォルダを、中を読み直すまで毎回読ませる (鍵の中で呼ぶ)。</summary>
+    private void NoteFolderActivity(string name)
+    {
+        var slash = name.LastIndexOf('/');
+        if (slash > 0)
+        {
+            _dirtyFolders[name[..slash]] = ++_dirtySeq;
+        }
+    }
+
+    /// <summary>
+    /// 「追跡を外したフォルダ」の印の、いまの通し番号。走査の始め (<see cref="BusyFolders"/> より前) に控え、
+    /// その走査の終わりに <see cref="SettleDirtyFolders"/> へ渡す (走査の途中で付いた印を、読み直す前に消さないため)。
+    /// </summary>
+    internal long DirtyFolderSeq
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _dirtySeq;
+            }
+        }
+    }
+
+    /// <summary>中の名前の追跡を外した後、まだ中を読み直していないフォルダがあるか。</summary>
+    internal bool HasDirtyFolders
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _dirtyFolders.Count > 0;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 一覧を最後まで読めた走査の後で、「追跡を外したフォルダ」の印を片付ける。消すのは、走査の始めまでに付いた印
+    /// (<paramref name="upTo"/> 以下) のうち、この走査で中を最後まで読めたフォルダと、もう無いフォルダのもの。
+    /// </summary>
+    /// <param name="listed">この走査で、中を最後まで読めたサブフォルダ。</param>
+    /// <param name="unknown">
+    /// この走査で、中を確かめていないサブフォルダ (読めなかった・上限で入らなかった・フォルダか確かめられなかった・変わっていないので
+    /// 読まなかった)。これらと、その下のフォルダの印は残す。
+    /// </param>
+    /// <param name="upTo">走査の始めに控えた通し番号 (<see cref="DirtyFolderSeq"/>)。</param>
+    internal void SettleDirtyFolders(IEnumerable<string> listed, IReadOnlyCollection<string> unknown, long upTo)
+    {
+        lock (_gate)
+        {
+            if (_dirtyFolders.Count == 0)
+            {
+                return;
+            }
+
+            var read = new HashSet<string>(listed, StringComparer.Ordinal);
+            var keep = new HashSet<string>(unknown, StringComparer.Ordinal).GetAlternateLookup<ReadOnlySpan<char>>();
+            List<string>? done = null;
+            foreach (var (folder, seq) in _dirtyFolders)
+            {
+                // 読めたフォルダ、または、一覧に出なかったフォルダ (無くなった。中を確かめていないフォルダの下には無い)。
+                if (seq <= upTo && (read.Contains(folder) || !AtOrUnder(folder, keep)))
+                {
+                    (done ??= []).Add(folder);
+                }
+            }
+
+            if (done is not null)
+            {
+                foreach (var folder in done)
+                {
+                    _dirtyFolders.Remove(folder);
+                }
+            }
+        }
+
+        static bool AtOrUnder(string folder, HashSet<string>.AlternateLookup<ReadOnlySpan<char>> folders)
+        {
+            if (folders.Contains(folder))
+            {
+                return true;
+            }
+
+            for (var slash = folder.IndexOf('/'); slash >= 0; slash = folder.IndexOf('/', slash + 1))
+            {
+                if (folders.Contains(folder.AsSpan(0, slash)))
                 {
                     return true;
                 }
@@ -1475,6 +1704,51 @@ public sealed partial class FileStateTracker
 
             return false;
         }
+    }
+
+    /// <summary>この追跡が落ち着いているか (<see cref="BusyFolders"/>)。鍵の中で呼ぶ。迷うものは「落ち着いていない」に倒す。</summary>
+    private bool IsSettled(TrackedFile file, long now, long quietTicks) =>
+        file.State == FileState.Completed
+        && !file.IsRefetch
+        && !file.IsAutoRefetch
+        && !file.RefetchHeldSmaller
+        && (file.ActiveAt == 0 || now - file.ActiveAt >= quietTicks)
+        // リンクは、先の確かめ直しが済んでいること。ただし、直前の最後まで終わった走査で見えなかったリンク (サーバーから消えた) は、
+        // 確かめ直しの予定が進まないので、ここでは数えない (消えたリンクのために、そのフォルダを毎回読み続けない)。
+        && (!file.IsLink || file.LastSeenScan < _lastCompletedScan || (file.LinkFailures == 0 && file.NextLinkRecheckAt == long.MaxValue))
+        && file.NextContentRecheckAt == long.MaxValue
+        && !_contentWatch.Contains(file)
+        && !_changed.Contains(file)
+        && !_verifying.Contains(file)
+        && !_unpublished.Contains(file)
+        && !_autoRefetchPending.Contains(file)
+        && !_autoRefetchActive.Contains(file)
+        && !_unrecordedChanges.Contains(file)
+        && !_unrecordedSames.Contains(file);
+
+    /// <summary>
+    /// これらの名前が、どれも取得済みのリンクとして追跡されているか (1 つも無ければ true)。
+    /// リンクのあるフォルダを「変わっていなければ読まない」対象にしてよいかの判断に使う。
+    /// </summary>
+    internal bool AreCompletedLinks(IReadOnlyCollection<string> names)
+    {
+        if (names.Count == 0)
+        {
+            return true;
+        }
+
+        lock (_gate)
+        {
+            foreach (var name in names)
+            {
+                if (!_files.TryGetValue(name, out var file) || !file.IsLink || file.State != FileState.Completed)
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     private ObserveOutcome ObserveKnown(TrackedFile file, in RemoteEntry entry, long now)
@@ -1646,6 +1920,8 @@ public sealed partial class FileStateTracker
             return;
         }
 
+        // 行ったり来たりしているファイルかもしれない。そのフォルダは、しばらく毎回読む (BusyFolders)。
+        file.ActiveAt = _time.GetTimestamp();
         _changedAfterCompletion--;
         if (file.ChangeReason == ChangeReason.Content)
         {
@@ -2976,7 +3252,9 @@ public sealed partial class FileStateTracker
 
         if (file.IsRefetch)
         {
-            if ((file.Size <= 0 || file.Size < file.SizeAtDownload) && !file.RefetchAllowSmaller)
+            // 画像でないもの (すべてのファイルを取得するときの付属のファイル) は、空のまま取得していることがある。空のままなら「小さくなった」とはみなさない
+            // (空の目印のファイルの日時だけが変わったときに、0 バイトが 0 バイトより小さいとして止まり続けないため)。
+            if ((file.Size < file.SizeAtDownload || (file.Size <= 0 && (AppliesSizeRules(file.Name) || file.SizeAtDownload > 0))) && !file.RefetchAllowSmaller)
             {
                 // 何も取得していないので、取り直しの回数には数えていない。サーバー側が大きくなったら、また自動の取り直しの対象にする。
                 // 利用者が指示した取り直しでも、いったん保留する。理由を見たうえでもう一度指示されたら、小さいことは理由にしない。
@@ -2997,19 +3275,19 @@ public sealed partial class FileStateTracker
             }
         }
 
-        if (_options.ExpectedFileSize is { } expected && file.Size > expected)
+        if (_options.ExpectedFileSize is { } expected && file.Size > expected && AppliesSizeRules(file.Name))
         {
             // 期待サイズより大きいまま止まっている。待っても合うことはないので、設定か形式の見直しを促す。
             SetWaitingForSize(file, false);
             return Attention(file, $"サイズ ({file.Size:N0} バイト) が、設定した期待サイズ ({expected:N0} バイト) より大きいファイルです。期待サイズの設定か、ファイルの形式を確認してください。");
         }
 
-        if (!IsSizeAcceptable(file.Size))
+        if (!IsSizeAcceptable(file, now))
         {
             // 変化は止まっているが、完成とみなせる大きさではない (空、または期待サイズに届かない)。
             // 個別の確認は間隔を広げながら続ける (放置された空ファイルに延々と問い合わせないため)。
             SetWaitingForSize(file, true);
-            file.WaitRounds = Math.Min(file.WaitRounds + 1, 5);
+            file.WaitRounds = Math.Min(file.WaitRounds + 1, MaxEmptyWaitRounds);
             file.NextCheckAt = now + (_stabilityTicks << file.WaitRounds);
             return ObserveOutcome.None;
         }
@@ -3077,6 +3355,7 @@ public sealed partial class FileStateTracker
     /// </summary>
     private bool IsUnusualSize(string name, long size) =>
         _options.ExpectedFileSize is null
+        && AppliesSizeRules(name)
         && _options.UnusualSizeStabilityFactor > 1
         && _sizesByExtension.TryGetValue(SizeKind(name), out var history)
         && history.Usual > 0
@@ -3085,6 +3364,12 @@ public sealed partial class FileStateTracker
     /// <summary>完成したファイルの大きさを、その拡張子の分として覚え、「いつもの大きさ」を更新する。</summary>
     private void NoteCompletedSize(string name, long size)
     {
+        if (!AppliesSizeRules(name))
+        {
+            // すべてのファイルを取得するとき、付属のファイルの大きさは覚えない (画像のいつもの大きさを忘れさせないため。覚えるのは 3 種類まで)。
+            return;
+        }
+
         var kind = SizeKind(name);
         if (!_sizesByExtension.TryGetValue(kind, out var history))
         {
@@ -3133,15 +3418,28 @@ public sealed partial class FileStateTracker
         }
     }
 
-    private bool IsSizeAcceptable(long size)
+    private bool IsSizeAcceptable(TrackedFile file, long now)
     {
-        if (_options.ExpectedFileSize is { } expected)
+        var size = file.Size;
+        var rules = AppliesSizeRules(file.Name);
+        if (_options.ExpectedFileSize is { } expected && rules)
         {
             return size == expected;
         }
 
-        return size > 0 || !_options.TreatEmptyAsIncomplete;
+        if (size > 0 || !_options.TreatEmptyAsIncomplete)
+        {
+            return true;
+        }
+
+        // 空のファイル。画像は、書き込み前とみなして待ち続ける。すべてのファイルを取得するときの画像でないもの (目印のファイルなど) は、
+        // 空のまま変わらずに EmptyFileGrace (既定 1 分) たてば、空のまま取得する。後で中身が書かれたら、取り直す。
+        // (走査の回数では数えない。監視の間隔によって待つ時間が変わらないように。codex2 p1 B3)
+        return !rules && now - file.SignatureSince >= ToTicks(_options.EmptyFileGrace);
     }
+
+    /// <summary>空のファイルを個別に確かめ直す間隔を広げる回数の上限 (安定待ち × 2^回数。2 秒なら最大 64 秒おき)。</summary>
+    private const int MaxEmptyWaitRounds = 5;
 
     private void Enqueue(TrackedFile file, long now)
     {
@@ -3439,6 +3737,8 @@ public sealed partial class FileStateTracker
         {
             NoteForget(file);
         }
+
+        NoteFolderActivity(file.Name);
         switch (file.State)
         {
             case FileState.Stabilizing:
@@ -3893,6 +4193,7 @@ public sealed partial class FileStateTracker
                 file.IsRefetch = false;
                 file.IsAutoRefetch = false;
                 SetState(file, FileState.Completed);
+                file.ActiveAt = now;
                 StartLinkWatch(file, now, fresh: true);
                 StartContentWatch(file, samples, refetched);
                 NoteLatest(file, localPath);
@@ -3944,6 +4245,12 @@ public sealed partial class FileStateTracker
         if (_latestStale)
         {
             // 選び直しを待っている。この画像も、選び直すときの候補に入る。
+            return;
+        }
+
+        if (!IsLatestKind(file.Name))
+        {
+            // すべてのファイルを取得している。画像でないもの (付属のテキストやログ) は、最新画像にしない。
             return;
         }
 

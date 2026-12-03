@@ -1,0 +1,748 @@
+using Microsoft.Extensions.Time.Testing;
+using SftpWatcher.Core;
+using SftpWatcher.Core.Sftp;
+
+namespace SftpWatcher.Core.Tests;
+
+/// <summary>
+/// フォルダを指すシンボリックリンクの中も取得する設定 (既定はオフ) の、リンクを確かめる順番と間隔 (2026-12-04。codex2 k2 A4〜A6)。
+/// 時間は、試験の時計で進める。リンクの中へ入る・入らないの基本は、SubfolderTests で確かめる。
+/// </summary>
+public sealed class FolderLinkCheckTests : IDisposable
+{
+    private const string RootPath = "/xustrg0/2026A8001";
+
+    /// <summary>取得元の外の場所 (リンクの先を置く)。</summary>
+    private const string Elsewhere = "/xustrg1/shared";
+
+    private readonly TempDirectory _dir = new();
+    private readonly FakeRemote _remote = new() { Root = RootPath };
+    private readonly ListLog _log = new();
+    private readonly FakeTimeProvider _time = new(new DateTimeOffset(2026, 12, 4, 0, 0, 0, TimeSpan.Zero));
+    private LocalFileStore? _store;
+
+    public FolderLinkCheckTests() => _remote.FolderClock = () => _time.GetUtcNow().UtcDateTime;
+
+    public void Dispose()
+    {
+        _store?.Dispose();
+        _dir.Dispose();
+    }
+
+    private sealed record Rig(FileStateTracker Tracker, RemoteMonitor Monitor, DownloadWorker Worker, ISftpSession Session, WatcherMetrics Metrics);
+
+    private async Task<Rig> CreateAsync(string pattern = "*.img", bool folderLinks = true, bool fileLinks = true)
+    {
+        var options = new WatchOptions
+        {
+            Connection = new ConnectionSettings { Host = "fake", UserName = "u", Password = "p" },
+            RemoteDirectory = RootPath,
+            LocalDirectory = _dir.Path,
+            FilePattern = pattern,
+            FollowSymlinks = fileLinks,
+            FollowFolderSymlinks = folderLinks,
+            ScanInterval = TimeSpan.FromSeconds(5),
+            StabilityInterval = TimeSpan.FromSeconds(2),
+            MinimumFreeSpace = 0,
+            AutoRefetchChanged = false,
+            ContentRecheckDelays = [],
+        };
+        _store = new LocalFileStore(_dir.Path, "id");
+        _store.Initialize();
+        var tracker = new FileStateTracker(options, _store, _time);
+        var metrics = new WatcherMetrics(_time);
+        var monitor = new RemoteMonitor(options, tracker, metrics, _log, _time, _store);
+        var worker = new DownloadWorker(options, tracker, _store, metrics, _log, _time, monitor.PathOf, monitor.GetCurrentAttributesAsync, null);
+        var session = _remote.Create(options.Connection);
+        await session.ConnectAsync(default);
+        return new Rig(tracker, monitor, worker, session, metrics);
+    }
+
+    /// <summary>時計を 5 秒進めて、走査を 1 回行う。</summary>
+    private async Task Scan(Rig rig)
+    {
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.ClearListedPaths();
+        await rig.Monitor.ScanOnceAsync(rig.Session, default);
+    }
+
+    /// <summary>取得済みが completed 件になるまで、走査と転送を進める。</summary>
+    private async Task Fetch(Rig rig, int completed)
+    {
+        for (var i = 0; i < 6; i++)
+        {
+            await Scan(rig);
+            var counts = rig.Tracker.GetCounts();
+            if (counts.Queued + counts.Completed >= completed)
+            {
+                break;
+            }
+        }
+
+        using var stop = new CancellationTokenSource();
+        var run = rig.Worker.RunAsync(rig.Session, stop.Token, default);
+        var deadline = Environment.TickCount64 + 10000;
+        while (rig.Tracker.GetCounts().Completed < completed)
+        {
+            Assert.True(Environment.TickCount64 < deadline, "時間内に取得が終わりませんでした");
+            await Task.Delay(10);
+        }
+
+        stop.Cancel();
+        await run.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    private string Local(string relative) => Path.Combine(_dir.Path, relative.Replace('/', Path.DirectorySeparatorChar));
+
+    /// <summary>リンクの先から取得したファイル。保存先での名前はリンクの名前の下、中身はリンクの先のファイルのもの。</summary>
+    private void AssertFetchedFrom(string relative, string remoteName, int size)
+    {
+        var path = Local(relative);
+        Assert.True(File.Exists(path), "保存先に無い: " + path);
+        Assert.Equal(FakeRemote.ContentFor(remoteName, size), File.ReadAllBytes(path));
+    }
+
+    private int Logged(string text) => _log.Entries.Count(e => e.Message.Contains(text, StringComparison.Ordinal));
+
+    private int TargetLookupsOf(string name) => _remote.TargetLookupNames.Count(n => n == name);
+
+    [Fact]
+    public async Task 確かめられないリンクが多くても_後ろのフォルダのリンクに順番が回り_毎回は問い合わせない()
+    {
+        // 先を確かめられないリンクが 300 個 (権限が無い、など)。1 回の走査で確かめるのは 256 個まで。
+        for (var i = 0; i < 300; i++)
+        {
+            _remote.PutFolderLink($"bad{i:000}", Elsewhere + $"/x{i:000}");
+            _remote.SetTargetUnreadable($"bad{i:000}", true);
+        }
+
+        _remote.Put(Elsewhere + "/run7/b.img", 110);
+        _remote.PutFolderLink("zzz", Elsewhere + "/run7"); // 読む順で最後
+        var rig = await CreateAsync();
+        await Scan(rig);
+        Assert.Equal(256, _remote.TargetLookups);
+        Assert.Equal(0, _remote.ListingsOf("zzz"));
+
+        // 次の走査では、確かめられなかった 256 個は問い合わせず、残りの 44 個と zzz を確かめる。zzz の中へ入る。
+        await Scan(rig);
+        Assert.Equal(256 + 44 + 1, _remote.TargetLookups);
+        Assert.Equal(1, _remote.ListingsOf("zzz"));
+        await Fetch(rig, 1);
+        AssertFetchedFrom("zzz/b.img", Elsewhere + "/run7/b.img", 110);
+
+        // 確かめられなかったリンクは、1 分たつまで問い合わせない (入ると決めた zzz だけを、毎回確かめる)。
+        var before = _remote.TargetLookups;
+        await Scan(rig);
+        Assert.Equal(before + 1, _remote.TargetLookups);
+
+        // 知らせは、初めの 10 個と、まとめの 1 行だけ。
+        Assert.Equal(RemoteMonitor.LinkNoticeLimit, Logged("サーバーに確かめられませんでした"));
+        Assert.Equal(1, Logged("先を確かめられないシンボリックリンクが多いため"));
+    }
+
+    [Fact]
+    public async Task 確かめ直す時刻が来たリンクが多くても_まだ確かめていないリンクを先に確かめる()
+    {
+        // 先を確かめられないリンクが 600 個。走査の間隔が長く、次の走査のときには、前に確かめたリンクの確かめ直しの時刻が来ている。
+        for (var i = 0; i < 600; i++)
+        {
+            _remote.PutFolderLink($"bad{i:000}", Elsewhere + $"/x{i:000}");
+            _remote.SetTargetUnreadable($"bad{i:000}", true);
+        }
+
+        _remote.Put(Elsewhere + "/run7/b.img", 110);
+        _remote.PutFolderLink("zzz", Elsewhere + "/run7"); // 読む順で最後
+        var rig = await CreateAsync();
+        await Scan(rig);
+        Assert.Equal(1, TargetLookupsOf("bad000"));
+        Assert.Equal(0, TargetLookupsOf("bad256"));
+
+        // 15 分後 (どのリンクも、確かめ直しの時刻が来ている)。まだ確かめていないリンクが先。
+        _time.Advance(TimeSpan.FromMinutes(15));
+        await Scan(rig);
+        Assert.Equal(1, TargetLookupsOf("bad000"));
+        Assert.Equal(1, TargetLookupsOf("bad256"));
+        Assert.Equal(0, _remote.ListingsOf("zzz"));
+
+        // その次の走査で、残り (88 個と zzz) に順番が回る。
+        _time.Advance(TimeSpan.FromMinutes(15));
+        await Scan(rig);
+        Assert.Equal(1, TargetLookupsOf("bad599"));
+        Assert.Equal(1, _remote.ListingsOf("zzz"));
+        await Fetch(rig, 1);
+        AssertFetchedFrom("zzz/b.img", Elsewhere + "/run7/b.img", 110);
+    }
+
+    [Fact]
+    public async Task リンクの先の種別をサーバーが答えないときは_中へ入らないが_中の取得待ちは残す()
+    {
+        _remote.Put(Elsewhere + "/run7/b.img", 110);
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        var rig = await CreateAsync();
+        await Scan(rig);
+        Assert.Equal(1, _remote.ListingsOf("latest"));
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+
+        // リンクの先の問い合わせに、種別の無い答えが返るようになる。フォルダでなくなった、とは決めない。
+        _remote.TargetAnswer = (name, entry) => name == "latest" && entry is { } found ? found with { Kind = RemoteEntryKind.Unknown } : entry;
+        for (var i = 0; i < 3; i++)
+        {
+            await Scan(rig);
+            Assert.Equal(0, _remote.ListingsOf("latest"));
+            Assert.Equal(1, rig.Tracker.GetCounts().Pending); // 中の取得待ちは、消えたとはみなさない
+        }
+
+        Assert.Equal(1, Logged("リンクの先の種別を、サーバーが答えませんでした"));
+
+        // 答えるようになれば、確かめ直して (1 分後)、また中へ入る。
+        _remote.TargetAnswer = null;
+        _time.Advance(TimeSpan.FromMinutes(1));
+        await Scan(rig);
+        Assert.Equal(1, _remote.ListingsOf("latest"));
+        await Fetch(rig, 1);
+        AssertFetchedFrom("latest/b.img", Elsewhere + "/run7/b.img", 110);
+    }
+
+    [Fact]
+    public async Task 取得元の中を指すリンクは_毎回は問い合わせない()
+    {
+        _remote.Put("123456/a.img", 100);
+        _remote.PutFolderLink("in", RootPath + "/123456");
+        var rig = await CreateAsync();
+        for (var i = 0; i < 5; i++)
+        {
+            await Scan(rig);
+        }
+
+        Assert.Equal(1, TargetLookupsOf("in"));
+        Assert.Equal(0, _remote.ListingsOf("in"));
+        Assert.Equal(1, Logged("取得元のフォルダと重なっています"));
+
+        // 10 分たてば、確かめ直す (付け替えられて、取得元の外を指すようになったら、中へ入る)。
+        _remote.Put(Elsewhere + "/run7/b.img", 110);
+        _remote.PutFolderLink("in", Elsewhere + "/run7");
+        _time.Advance(TimeSpan.FromMinutes(10));
+        await Scan(rig);
+        Assert.Equal(2, TargetLookupsOf("in"));
+        Assert.Equal(1, _remote.ListingsOf("in"));
+        await Fetch(rig, 2);
+        AssertFetchedFrom("in/b.img", Elsewhere + "/run7/b.img", 110);
+    }
+
+    [Fact]
+    public async Task 中へ入るリンクが多くても_知らせは初めの数個だけ()
+    {
+        for (var i = 0; i < 12; i++)
+        {
+            _remote.Put(Elsewhere + $"/run{i:00}/b.img", 110);
+            _remote.PutFolderLink($"run{i:00}", Elsewhere + $"/run{i:00}");
+        }
+
+        var rig = await CreateAsync();
+        await Fetch(rig, 12);
+        Assert.Equal(RemoteMonitor.LinkNoticeLimit, Logged("の中も取得します"));
+        Assert.Equal(1, Logged("中も取得するシンボリックリンクが多いため"));
+        AssertFetchedFrom("run11/b.img", Elsewhere + "/run11/b.img", 110);
+    }
+
+    [Fact]
+    public async Task 種別を省くサーバーで_リンクの先の下のフォルダがリンクに置き換わったら_入らない()
+    {
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+        _remote.Put(Elsewhere + "/run7/sub/d.img", 100);
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        var rig = await CreateAsync();
+        await Fetch(rig, 1);
+        AssertFetchedFrom("latest/sub/d.img", Elsewhere + "/run7/sub/d.img", 100);
+
+        // リンクの先の下のフォルダ sub が、別の場所を指すリンクに置き換わる (一覧では、種別が分からない)。
+        _remote.Remove(Elsewhere + "/run7/sub/d.img");
+        _remote.Put("/xustrg2/other/e.img", 90);
+        _remote.PutFolderLink(Elsewhere + "/run7/sub", "/xustrg2/other");
+        for (var i = 0; i < 4; i++)
+        {
+            await Scan(rig);
+            Assert.Equal(0, _remote.ListingsOf("latest/sub")); // リンクの先の中のリンクには、入らない
+        }
+
+        Assert.Equal(0, rig.Tracker.GetCounts().Pending);
+        Assert.False(File.Exists(Local("latest/sub/e.img")));
+    }
+
+    [Fact]
+    public async Task 種別を省くサーバーで_リンクだった名前がふつうのフォルダに置き換わったら_フォルダとして読む()
+    {
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+        _remote.Put(Elsewhere + "/run7/b.img", 110);
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        var rig = await CreateAsync();
+        await Fetch(rig, 1);
+        AssertFetchedFrom("latest/b.img", Elsewhere + "/run7/b.img", 110);
+
+        // リンクが消え、同じ名前の、ふつうのフォルダができる (一覧では、種別が分からない)。
+        _remote.Remove("latest");
+        _remote.Put("latest/c.img", 120);
+        await Fetch(rig, 2);
+        Assert.Equal(FakeRemote.ContentFor("latest/c.img", 120), File.ReadAllBytes(Local("latest/c.img")));
+        Assert.False(_log.Contains("サーバーに確かめられませんでした"));
+    }
+
+    [Fact]
+    public async Task ファイルを指していたリンクが_フォルダを指すようになったら_フォルダのリンクとして確かめる()
+    {
+        // 「*」(すべて) では、リンクの名前も対象の決まりに合う。初めは、ファイルを指すリンクとして取得する。
+        _remote.PutLink("data", FakeRemote.ContentFor("data-target", 50));
+        var rig = await CreateAsync(pattern: "*");
+        await Fetch(rig, 1);
+        Assert.True(File.Exists(Local("data")));
+
+        // リンクが付け替えられ、取得元の外のフォルダを指すようになる。
+        _remote.Remove("data");
+        _remote.Put(Elsewhere + "/run7/b.img", 110);
+        _remote.PutFolderLink("data", Elsewhere + "/run7");
+        for (var i = 0; i < 4; i++)
+        {
+            await Scan(rig);
+        }
+
+        // フォルダのリンクとして確かめ、中を読む (保存先には、前に取得した同じ名前のファイルがある。それは消さない)。
+        Assert.True(_log.Contains("の中も取得します"), "フォルダのリンクとして、中へ入る");
+        Assert.True(File.Exists(Local("data")));
+        // 保存先の同じ名前のファイルは、そのまま。中のファイルは、置けないので取得待ちに残る (知らせが出る)。
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+    }
+
+    [Fact]
+    public async Task 完成の確認を待っているファイルのリンクが_フォルダを指すようになったら_フォルダのリンクとして確かめる()
+    {
+        // 「*」(すべて) では、リンクの名前も対象の決まりに合う。見つけただけで、まだ取得していない (完成の確認を待っている)。
+        _remote.PutLink("data", FakeRemote.ContentFor("data-target", 50));
+        var rig = await CreateAsync(pattern: "*");
+        await Scan(rig);
+        Assert.Equal(0, rig.Tracker.GetCounts().Completed);
+        Assert.Empty(_remote.RealPathLookups);
+
+        // 取得する前に、リンクが付け替えられ、取得元の外のフォルダを指すようになる。
+        _remote.Remove("data");
+        _remote.Put(Elsewhere + "/run7/b.img", 110);
+        _remote.PutFolderLink("data", Elsewhere + "/run7");
+        for (var i = 0; i < 4; i++)
+        {
+            await Scan(rig);
+        }
+
+        // 取得済みのリンクの確かめ直しを通らなくても、フォルダのリンクとして確かめ、中へ入る。
+        Assert.True(_log.Contains("の中も取得します"), "フォルダのリンクとして、中へ入る");
+        await Fetch(rig, 1);
+        AssertFetchedFrom("data/b.img", Elsewhere + "/run7/b.img", 110);
+        Assert.Equal(1, rig.Tracker.GetCounts().Completed);
+    }
+
+    [Theory]
+    [InlineData(0)] // 問い合わせが失敗する
+    [InlineData(1)] // 答えない
+    public async Task リンクの中の取得待ちは_先の場所を確かめられない間も_消えたとはみなさない(int mode)
+    {
+        _remote.Put(Elsewhere + "/run7/b.img", 110);
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        var rig = await CreateAsync();
+        await Scan(rig);
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+
+        _remote.RealPathAnswer = mode == 0 ? _ => throw new RemoteOperationException("failure") : _ => null;
+        for (var i = 0; i < 3; i++)
+        {
+            await Scan(rig);
+            Assert.Equal(0, _remote.ListingsOf("latest"));
+            Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+        }
+
+        Assert.Equal(1, Logged("サーバーに確かめられませんでした"));
+        Assert.True(_log.Contains("リンクの先のフォルダを取得元に指定してください"), "利用者のすることを添える");
+
+        _remote.RealPathAnswer = null;
+        _time.Advance(TimeSpan.FromMinutes(1));
+        await Scan(rig);
+        Assert.Equal(1, _remote.ListingsOf("latest"));
+        await Fetch(rig, 1);
+        AssertFetchedFrom("latest/b.img", Elsewhere + "/run7/b.img", 110);
+    }
+
+    [Fact]
+    public async Task 取得元がリンクを通るパスでも_取得元の実体の中を指すリンクには入らない()
+    {
+        // 設定した取得元のパスは、サーバーでは別の場所 (/real/2026A8001) の別名。リンクの先は、その実体の中。
+        _remote.Put("123456/a.img", 100);
+        _remote.Put(Elsewhere + "/run7/b.img", 110);
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        _remote.RealPathAnswer = path => path == RootPath ? "/real/2026A8001" : path == RootPath + "/latest" ? "/real/2026A8001/123456" : null;
+        var rig = await CreateAsync();
+        for (var i = 0; i < 3; i++)
+        {
+            await Scan(rig);
+            Assert.Equal(0, _remote.ListingsOf("latest"));
+        }
+
+        Assert.Equal(1, Logged("取得元のフォルダと重なっています"));
+        Assert.False(Path.Exists(Local("latest")));
+    }
+
+    [Theory]
+    [InlineData("*")]
+    [InlineData("*.img")]
+    public async Task リンクの先のフォルダの下のフォルダにあるリンクにも入らない(string pattern)
+    {
+        // 本物のフォルダを 1 段はさんだ輪: latest -> run7、run7/sub/back -> run7。
+        _remote.Put(Elsewhere + "/run7/sub/c.img", 120);
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        _remote.PutFolderLink(Elsewhere + "/run7/sub/back", Elsewhere + "/run7");
+        var rig = await CreateAsync(pattern);
+        await Fetch(rig, 1);
+        AssertFetchedFrom("latest/sub/c.img", Elsewhere + "/run7/sub/c.img", 120);
+        for (var i = 0; i < 4; i++)
+        {
+            await Scan(rig);
+            Assert.Equal(0, _remote.ListingsOf("latest/sub/back"));
+        }
+
+        Assert.False(Path.Exists(Local("latest/sub/back")));
+        Assert.Equal(1, rig.Tracker.GetCounts().Completed);
+        Assert.Equal(0, rig.Tracker.GetCounts().Pending);
+    }
+
+    [Theory]
+    [InlineData("*")]
+    [InlineData("*.img")]
+    public async Task 種別を省くサーバーでも_リンクの先のフォルダの中のリンクには入らない(string pattern)
+    {
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+        _remote.Put(Elsewhere + "/run7/b.img", 110);
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        _remote.PutFolderLink(Elsewhere + "/run7/loop", Elsewhere + "/run7"); // 自分のいるフォルダを指す (輪)
+        var rig = await CreateAsync(pattern);
+        await Fetch(rig, 1);
+        AssertFetchedFrom("latest/b.img", Elsewhere + "/run7/b.img", 110);
+        for (var i = 0; i < 4; i++)
+        {
+            await Scan(rig);
+            Assert.Equal(0, _remote.ListingsOf("latest/loop"));
+        }
+
+        Assert.False(Path.Exists(Local("latest/loop")));
+        Assert.Equal(1, rig.Tracker.GetCounts().Completed);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // 一覧に種別の無いサーバー
+    public async Task 既定_オフ_では_名前が決まりに合わないリンクの先を_問い合わせもしない(bool omitKinds)
+    {
+        if (omitKinds)
+        {
+            _remote.FolderKind = RemoteEntryKind.Unknown;
+            _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+        }
+
+        _remote.Put("123456/a.img", 100);
+        _remote.Put(Elsewhere + "/run7/b.img", 110);
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        var rig = await CreateAsync(folderLinks: false);
+        await Fetch(rig, 1);
+        for (var i = 0; i < 3; i++)
+        {
+            await Scan(rig);
+            Assert.Equal(0, _remote.ListingsOf("latest"));
+        }
+
+        Assert.Equal(0, _remote.TargetLookups);
+        Assert.Empty(_remote.RealPathLookups);
+        Assert.False(Path.Exists(Local("latest")));
+        Assert.Equal(1, rig.Tracker.GetCounts().Completed);
+    }
+
+    [Fact]
+    public async Task 一度入ったリンクの先が無くなったら_知らせて_毎回は調べ直さず_先が戻ったらまた中を取得する()
+    {
+        _remote.Put(Elsewhere + "/run7/b.img", 110);
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        var rig = await CreateAsync();
+        await Fetch(rig, 1);
+
+        // リンクが、まだ無いフォルダを指すように付け替えられる。
+        _remote.PutFolderLink("latest", "/xustrg9/nowhere");
+        await Scan(rig);
+        Assert.Equal(1, Logged("の先が、無くなりました"));
+        var lookups = TargetLookupsOf("latest");
+        for (var i = 0; i < 3; i++)
+        {
+            await Scan(rig);
+            Assert.Equal(0, _remote.ListingsOf("latest"));
+        }
+
+        Assert.Equal(lookups, TargetLookupsOf("latest")); // 1 分たつまでは、調べ直さない
+
+        // 先が戻る。1 分後に確かめ直して、また中へ入る。
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        _remote.Put(Elsewhere + "/run7/c.img", 120);
+        _time.Advance(TimeSpan.FromMinutes(1));
+        await Scan(rig);
+        Assert.Equal(1, _remote.ListingsOf("latest"));
+        await Fetch(rig, 2);
+        AssertFetchedFrom("latest/c.img", Elsewhere + "/run7/c.img", 120);
+        Assert.Equal(2, Logged("の中も取得します"));
+    }
+
+    [Theory]
+    [InlineData("*")]
+    [InlineData("*.img")]
+    public async Task Runのフォルダの中にあるフォルダのリンクの中も取得し_親のフォルダは省かない(string pattern)
+    {
+        _remote.Put("123456/a.img", 100);
+        _remote.Put(Elsewhere + "/raw/b.img", 110);
+        _remote.PutFolderLink("123456/raw", Elsewhere + "/raw");
+        var rig = await CreateAsync(pattern);
+        await Fetch(rig, 2);
+        AssertFetchedFrom("123456/raw/b.img", Elsewhere + "/raw/b.img", 110);
+
+        // 落ち着くまで待つ (ふつうのフォルダなら、ここで中身を覚えて、読まなくなる)。
+        for (var i = 0; i < 4; i++)
+        {
+            _time.Advance(TimeSpan.FromMinutes(1));
+            await Scan(rig);
+        }
+
+        Assert.Equal(1, _remote.ListingsOf("123456"));
+        Assert.Equal(1, _remote.ListingsOf("123456/raw"));
+
+        // リンクの先に、ファイルが増える (親の Run のフォルダの更新日時は、変わらない)。次の走査で見つける。
+        _remote.PutPreservingFolderTime(Elsewhere + "/raw/c.img", 120);
+        await Scan(rig);
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+        await Fetch(rig, 3);
+        AssertFetchedFrom("123456/raw/c.img", Elsewhere + "/raw/c.img", 120);
+    }
+
+    [Fact]
+    public async Task リンクの先のフォルダを読めない間も_中の取得待ちは_消えたとはみなさない()
+    {
+        _remote.Put(Elsewhere + "/run7/b.img", 110);
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        var rig = await CreateAsync();
+        await Scan(rig);
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+
+        _remote.SetFolderUnreadable(Elsewhere + "/run7", true);
+        for (var i = 0; i < 3; i++)
+        {
+            await Scan(rig);
+            Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+        }
+
+        Assert.True(_log.Contains("latest を読めませんでした"));
+        _remote.SetFolderUnreadable(Elsewhere + "/run7", false);
+        await Fetch(rig, 1);
+        AssertFetchedFrom("latest/b.img", Elsewhere + "/run7/b.img", 110);
+    }
+
+    [Fact]
+    public async Task リンクの先を確かめている途中で接続が切れても_中の取得待ちは残り_次の走査で続ける()
+    {
+        _remote.Put(Elsewhere + "/run7/b.img", 110);
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        var rig = await CreateAsync();
+        await Scan(rig);
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+
+        _remote.RealPathAnswer = _ => throw new SftpConnectionLostException("応答がありません");
+        _time.Advance(TimeSpan.FromSeconds(5));
+        await Assert.ThrowsAsync<SftpConnectionLostException>(() => rig.Monitor.ScanOnceAsync(rig.Session, default));
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+
+        _remote.RealPathAnswer = null;
+        await Fetch(rig, 1);
+        AssertFetchedFrom("latest/b.img", Elsewhere + "/run7/b.img", 110);
+    }
+
+    [Fact]
+    public async Task 先を確かめると続けて接続が切れるリンクは_間を空け_その間の走査は最後まで終わる()
+    {
+        _remote.Put(Elsewhere + "/run7/b.img", 110);
+        _remote.PutFolderLink("bad", Elsewhere + "/run7");
+        var rig = await CreateAsync();
+        _remote.TargetAnswer = (name, entry) => name == "bad" ? throw new SftpConnectionLostException("応答がありません") : entry;
+        for (var i = 0; i < 2; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(5));
+            await Assert.ThrowsAsync<SftpConnectionLostException>(() => rig.Monitor.ScanOnceAsync(rig.Session, default));
+        }
+
+        Assert.True(_log.Contains("続けて接続が切れました"), "間を空けて確かめることを知らせる");
+
+        // 3 回目からは、そのリンクを確かめずに、走査を最後まで終える (毎回確かめて切れると、走査が一度も最後まで終わらない)。
+        var lookups = TargetLookupsOf("bad");
+        for (var i = 0; i < 3; i++)
+        {
+            await Scan(rig);
+        }
+
+        Assert.Equal(lookups, TargetLookupsOf("bad"));
+
+        // 30 秒たったら、また確かめる。確かめられれば、中へ入る。
+        _remote.TargetAnswer = null;
+        _time.Advance(RemoteMonitor.FolderDropRetry);
+        await Fetch(rig, 1);
+        AssertFetchedFrom("bad/b.img", Elsewhere + "/run7/b.img", 110);
+    }
+
+    [Fact]
+    public async Task 種別を省くサーバーで_確かめられないリンクが多くても_後ろのふつうのフォルダに順番が回る()
+    {
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+
+        // 先を確かめられないリンクが 300 個。一覧からは種別が分からないので、1 個ずつ LSTAT で確かめる (1 回の走査で 256 個まで)。
+        for (var i = 0; i < 300; i++)
+        {
+            _remote.PutFolderLink($"bad{i:000}", Elsewhere + $"/x{i:000}");
+            _remote.SetTargetUnreadable($"bad{i:000}", true);
+        }
+
+        // ふつうの Run のフォルダ。確かめる順で、リンクの後ろになる。
+        _remote.Put("zzz/b.img", 110);
+        _remote.SetFolderModified("zzz", new DateTime(2019, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        var rig = await CreateAsync();
+        await Scan(rig);
+        Assert.Equal(0, _remote.ListingsOf("zzz"));
+
+        // 次の走査では、リンクと分かった 256 個を LSTAT し直さない。残りの 44 個と zzz を確かめ、zzz の中を読む。
+        await Scan(rig);
+        Assert.Equal(1, _remote.ListingsOf("zzz"));
+        await Fetch(rig, 1);
+        Assert.Equal(FakeRemote.ContentFor("zzz/b.img", 110), File.ReadAllBytes(Local("zzz/b.img")));
+    }
+
+    [Fact]
+    public async Task 種別を省くサーバーで_確かめられないリンクだった名前が_ふつうのフォルダに置き換わったら_次の走査でフォルダとして読む()
+    {
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+        _remote.PutFolderLink("x", Elsewhere + "/secret");
+        _remote.SetTargetUnreadable("x", true);
+        var rig = await CreateAsync();
+        await Scan(rig);
+        Assert.Equal(1, Logged("サーバーに確かめられませんでした")); // 1 分は、確かめ直さない
+
+        // リンクが消え、同じ名前の、ふつうのフォルダができる (一覧では、種別が分からない。更新日時は変わる)。
+        _remote.SetTargetUnreadable("x", false);
+        _remote.Remove("x");
+        _remote.Put("x/b.img", 110);
+        await Scan(rig);
+
+        // リンクとして待たずに、LSTAT で確かめ直して、フォルダとして読む。
+        Assert.Equal(1, _remote.ListingsOf("x"));
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+    }
+
+    [Fact]
+    public async Task 取得元と重なるリンクだった名前が_ふつうのフォルダを経て_外を指すリンクになっても_前の判断を引き継がない()
+    {
+        _remote.Put("123456/a.img", 100);
+        _remote.PutFolderLink("x", RootPath + "/123456"); // 取得元の中を指す
+        var rig = await CreateAsync();
+        await Scan(rig);
+        Assert.Equal(1, Logged("取得元のフォルダと重なっています"));
+
+        // リンクが消え、同じ名前の、ふつうのフォルダができる。中のファイルを見つける (取得待ち)。
+        _remote.Remove("x");
+        _remote.Put("x/b.img", 110);
+        await Scan(rig);
+        Assert.Equal(2, rig.Tracker.GetCounts().Pending);
+
+        // 10 分たたないうちに、そのフォルダが取得元の外へ移され、x は、移した先へのリンクになる。
+        _remote.Remove("x/b.img");
+        _remote.Put(Elsewhere + "/moved/b.img", 110);
+        _remote.PutFolderLink("x", Elsewhere + "/moved");
+        await Scan(rig);
+
+        // 前の「取得元と重なる」の判断のまま待たずに、確かめ直して、中へ入る。x/b.img を、消えたとはみなさない。
+        Assert.Equal(2, rig.Tracker.GetCounts().Pending);
+        Assert.Equal(1, Logged("の中も取得します"));
+    }
+
+    [Fact]
+    public async Task 要確認になったファイルのリンクが_フォルダを指すようになったら_フォルダのリンクとして確かめる()
+    {
+        // 「*」(すべて) では、リンクの名前も対象の決まりに合う。ファイルを指すリンクの転送が失敗を重ね、要確認になっている。
+        _remote.PutLink("data", FakeRemote.ContentFor("data-target", 50));
+        var rig = await CreateAsync(pattern: "*");
+        for (var i = 0; i < 6 && rig.Tracker.GetCounts().Queued == 0; i++)
+        {
+            await Scan(rig);
+        }
+
+        Assert.True(rig.Tracker.TryDequeue(out var file, out _, out _));
+        rig.Tracker.MarkNeedsAttention(file, "転送に失敗しました (試験)");
+        Assert.Equal(1, rig.Tracker.GetCounts().NeedsAttention);
+
+        // リンクが付け替えられ、取得元の外のフォルダを指すようになる。ファイルの側は、要確認のリンクの先を調べ直さない。
+        _remote.Remove("data");
+        _remote.Put(Elsewhere + "/run7/b.img", 110);
+        _remote.PutFolderLink("data", Elsewhere + "/run7");
+
+        // 最初の走査で「先はフォルダではない」と確かめたリンクなので、調べ直すのは 10 分後。
+        _time.Advance(TimeSpan.FromMinutes(10));
+        for (var i = 0; i < 4; i++)
+        {
+            await Scan(rig);
+        }
+
+        // サブフォルダを歩く側が先を調べ、フォルダのリンクとして、中へ入る。
+        Assert.True(_log.Contains("の中も取得します"), "フォルダのリンクとして、中へ入る");
+        Assert.Equal(1, _remote.ListingsOf("data"));
+    }
+
+    [Fact]
+    public async Task ファイルのリンクを取得しない設定でも_中へ入るフォルダのリンクは_取得していないリンクに数えない()
+    {
+        _remote.Put(Elsewhere + "/run7/b.img", 110);
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        _remote.PutLink("alias.img", FakeRemote.ContentFor("alias", 50));
+        var rig = await CreateAsync(pattern: "*", fileLinks: false);
+        await Scan(rig);
+        Assert.Equal(1, rig.Monitor.SkippedSymlinks); // ファイルのリンクの 1 件だけ
+        Assert.True(_log.Contains("シンボリックリンクが 1 件ありますが、取得していません"));
+        await Fetch(rig, 1);
+        AssertFetchedFrom("latest/b.img", Elsewhere + "/run7/b.img", 110);
+        Assert.Equal(1, rig.Monitor.SkippedSymlinks);
+    }
+
+    [Fact]
+    public async Task 最初の走査で入ったリンクの中のファイルは_監視の前からあったものとして扱う()
+    {
+        // 「*」(すべて) では、リンクの名前も対象の決まりに合う。最初の走査の中で、先を調べて入る。
+        _remote.Put(Elsewhere + "/run7/b.img", 110);
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        var rig = await CreateAsync(pattern: "*");
+        await Scan(rig);
+        Assert.Equal(1, _remote.ListingsOf("latest"));
+        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+        Assert.Equal(0, rig.Tracker.GetCounts().PendingLive); // 監視中の新着には数えない
+    }
+
+    [Fact]
+    public void SSHのライブラリの内部の形が想定どおりで_パスの正規の形を問い合わせられる()
+    {
+        // ライブラリを更新して形が変わったら、ここで気付く (そのときは、設定をオンにしても、どのリンクの中へも入らなくなる)。
+        var session = typeof(Renci.SshNet.SftpClient).Assembly.GetType("Renci.SshNet.Sftp.SftpSession");
+        Assert.NotNull(session);
+        var method = session.GetMethod(
+            "RequestRealPathAsync",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic,
+            [typeof(string), typeof(bool), typeof(CancellationToken)]);
+        Assert.NotNull(method);
+        Assert.Equal(typeof(Task<KeyValuePair<string, Renci.SshNet.Sftp.SftpFileAttributes>[]>), method.ReturnType);
+    }
+}

@@ -11,7 +11,7 @@
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <ApplicationVisualStyles>true</ApplicationVisualStyles>
     <ApplicationDefaultFont>Yu Gothic UI, 9pt</ApplicationDefaultFont>
-    <Version>0.2.0</Version>
+    <Version>0.3.0</Version>
     <Product>SftpWatcher</Product>
     <Description>SFTP サーバー上のディレクトリを監視し、新しいファイルを自動でダウンロードする</Description>
     <SatelliteResourceLanguages>ja</SatelliteResourceLanguages>

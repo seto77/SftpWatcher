@@ -55,6 +55,16 @@ public interface ISftpSession : IAsyncDisposable
     /// </summary>
     Task<RemoteEntry?> GetTargetAttributesAsync(string path, CancellationToken cancellationToken);
 
+    /// <summary>
+    /// パスの正規の形 (絶対パス。リンクをたどった先) を、サーバーに問い合わせる (REALPATH。読み取りだけの問い合わせ)。
+    /// フォルダを指すリンクの先が、取得元の外にあるかを確かめるのに使う (<see cref="WatchOptions.FollowFolderSymlinks"/>)。
+    /// </summary>
+    /// <returns>
+    /// サーバーの答え。パスが無い、またはこの実装が問い合わせを持たないときは null (呼び出し側は「確かめられなかった」として扱う)。
+    /// リンクをたどらずに、渡したパスを整えただけの答えを返すサーバーもある (呼び出し側で見分ける)。
+    /// </returns>
+    Task<string?> GetRealPathAsync(string path, CancellationToken cancellationToken) => Task.FromResult<string?>(null);
+
     /// <summary>ファイルの内容を <paramref name="output"/> へ書き出す。</summary>
     Task DownloadAsync(string path, Stream output, CancellationToken cancellationToken);
 

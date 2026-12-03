@@ -440,11 +440,15 @@ static WatchOptions BuildOptions(Args a, ConnectionSettings connection) => new()
     TransferConnections = a.Int("connections", 1),
     ConnectionSharing = a.Get("sharing") is { } sharing ? Enum.Parse<ConnectionSharing>(sharing, ignoreCase: true) : ConnectionSharing.Auto,
     ListPipelineDepth = a.Int("depth", 16),
+    // 既定で有効 (アプリ本体と同じ)。--no-folder-skip で、走査のたびに全部のフォルダの中を読む (0.2.0 の動き) を測れる。
+    SkipUnchangedFolders = !a.Has("no-folder-skip"),
     // 既定は 0 (空きの歯止めを外す。アプリ本体の既定は 512 MiB)。--min-free <バイト> で、残す空きを指定して容量の歯止めを試せる。
     MinimumFreeSpace = a.Get("min-free") is { } minFree ? long.Parse(minFree, CultureInfo.InvariantCulture) : 0,
     FlushToDisk = !a.Has("no-flush"),
     // 既定で有効 (アプリ本体と同じ)。--no-follow-symlinks で、リンクを対象外にしたときの動作を測れる。
     FollowSymlinks = !a.Has("no-follow-symlinks"),
+    // 既定は無効 (アプリ本体と同じ)。--follow-folder-links で、フォルダを指すリンクの中も取得する設定を試せる。
+    FollowFolderSymlinks = a.Has("follow-folder-links"),
     // 既定はアプリと同じ「古いものから」。--newest-first で新しいもの優先を測る (Args.TransferOrder。discovery も同じ読み方)。
     TransferOrder = a.TransferOrder(),
 };

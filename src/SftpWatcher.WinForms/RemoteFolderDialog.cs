@@ -94,7 +94,7 @@ internal sealed class RemoteFolderDialog : Form
         ClientSize = new Size(680, 540);
         MinimumSize = new Size(560, 420);
 
-        _guide.Text = "実験のフォルダ (Run のフォルダができる場所) を開いて、下のボタンを押してください。\r\nフォルダはダブルクリックで開きます。一覧でフォルダを 1 回クリックしてから押すと、そのフォルダを選びます。";
+        _guide.Text = "取得するフォルダ (通常は実験のフォルダ) を開いて、下のボタンを押してください。\r\nフォルダはダブルクリックで開きます。一覧でフォルダを 1 回クリックしてから押すと、そのフォルダを選びます。";
         _guide.Location = new Point(12, 8);
         _guide.Size = new Size(656, 34);
         _guide.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
@@ -173,7 +173,7 @@ internal sealed class RemoteFolderDialog : Form
             }
             else if (_list.SelectedItems[0].Tag is RowKind.File)
             {
-                SetStatus($"{_current}\r\nファイルは選べません。選ぶのはフォルダです (通常は、Run のフォルダができる実験のフォルダ)。", error: false);
+                SetStatus($"{_current}\r\nファイルは選べません。選ぶのはフォルダです (通常は実験のフォルダ)。", error: false);
             }
         };
         _list.SelectedIndexChanged += (_, _) => UpdateButtons();
@@ -208,7 +208,7 @@ internal sealed class RemoteFolderDialog : Form
         _toolTip.SetToolTip(_path, "フォルダの場所を直接入力して Enter キー (または「移動」) で、そのフォルダを表示します。/ で始まる場所を入力します。");
         _toolTip.SetToolTip(_go, "左に入力した場所のフォルダを表示します。");
         _toolTip.SetToolTip(_list, $"フォルダをダブルクリックすると、中へ入ります。\r\nファイルは、新しい順に {FileRowLimit} 個までを見せています (取得の対象かどうかは「種類」の列で分かります)。");
-        _toolTip.SetToolTip(_ok, "このフォルダを、監視する (画像を取得する) フォルダとして設定画面に入れます。中のフォルダの画像も、フォルダ構造のまま取得します。\r\n一覧でフォルダを選んでいればそのフォルダ、選んでいなければ表示中のフォルダが対象です。");
+        _toolTip.SetToolTip(_ok, "このフォルダを、取得元として設定画面に入れます。\r\n一覧でフォルダを選んでいればそのフォルダ、選んでいなければ表示中のフォルダが対象です。");
         _toolTip.SetToolTip(_cancel, "フォルダを選ばずに閉じます。");
 
         Controls.AddRange([_guide, _up, _crumbs, _path, _go, _list, _status, _notice, _ok, _cancel]);
@@ -437,7 +437,7 @@ internal sealed class RemoteFolderDialog : Form
                         break;
                     case RemoteEntryKind.Unknown: // フォルダかもしれないので、候補として見せる
                     case RemoteEntryKind.Directory:
-                        // 監視は、この中の画像も取得する (Run のフォルダなど)。
+                        // 監視は、この中も取得する (Run のフォルダなど)。
                         subfolders++;
                         folders.Add(entry);
                         break;
@@ -603,7 +603,9 @@ internal sealed class RemoteFolderDialog : Form
         var linkNote = (matchingLinks > 0 ? $" + シンボリックリンク {matchingLinks:N0} 個{(_followSymlinks ? string.Empty : " (設定で、リンクは取得しないことにしているので、対象外)")}" : string.Empty)
             + (unknown > 0 ? $" + 種類を確認できないもの {unknown:N0} 個 (監視では、1 件ずつ確かめてから取得します)" : string.Empty);
         SetStatus(
-            $"{path}\r\nサブフォルダ {folders.Count:N0} 個{(subfolders > 0 ? " (中の画像も取得します)" : string.Empty)} / ファイル {files:N0} 個 (うち、取得の対象 [{_filter.Pattern}] は {matching:N0} 個{linkNote})",
+            _filter.MatchesAll
+                ? $"{path}\r\nサブフォルダ {folders.Count:N0} 個 / ファイル {files:N0} 個{linkNote}"
+                : $"{path}\r\nサブフォルダ {folders.Count:N0} 個 / ファイル {files:N0} 個 (うち、取得の対象 [{_filter.Pattern}] は {matching:N0} 個{linkNote})",
             error: false);
         _notice.Text = IsEmptyForWatching ? EmptyFolderNotice(path) : string.Empty;
         return true;
@@ -619,14 +621,15 @@ internal sealed class RemoteFolderDialog : Form
     }
 
     /// <summary>
-    /// 表示中のフォルダに、取得するものがまだ何も無いか (取得の対象のファイルも、中のフォルダも無い)。
-    /// 中にフォルダがあれば知らせない (実験のフォルダの中は Run のフォルダだけで、画像はその中にある。サブフォルダの中も取得する)。
+    /// 取得するファイルを絞っていて (名前の決まりが「*」でない)、表示中のフォルダに、取得するものがまだ何も無いか
+    /// (決まりに合うファイルも、中のフォルダも無い)。中にフォルダがあれば知らせない (サブフォルダの中も取得する)。
+    /// すべてのファイルを取得するときは知らせない (実験の前の、空の実験のフォルダを選ぶのは、ふつうの使い方。空のフォルダも写す)。
     /// </summary>
-    private bool IsEmptyForWatching => _currentTargets == 0 && _currentFolders == 0;
+    private bool IsEmptyForWatching => !_filter.MatchesAll && _currentTargets == 0 && _currentFolders == 0;
 
     private string EmptyFolderNotice(string path) =>
         $"『{LastName(path)}』には、取得の対象 [{_filter.Pattern}] のファイルも、中のフォルダも、まだありません。\r\n"
-        + "実験の前で、これから Run のフォルダができるなら、このまま選べます。";
+        + "これからできるなら、このまま選べます。";
 
     /// <summary>
     /// ボタンを押したときの処理。一覧でフォルダを選んでいればそのフォルダ、選んでいなければ表示中のフォルダを選ぶ。

@@ -31,6 +31,8 @@ internal class DelegatingSession(ISftpSession inner) : ISftpSession
 
     public virtual Task<RemoteEntry?> GetTargetAttributesAsync(string path, CancellationToken cancellationToken) => Inner.GetTargetAttributesAsync(path, cancellationToken);
 
+    public virtual Task<string?> GetRealPathAsync(string path, CancellationToken cancellationToken) => Inner.GetRealPathAsync(path, cancellationToken);
+
     public virtual Task DownloadAsync(string path, Stream output, CancellationToken cancellationToken) => Inner.DownloadAsync(path, output, cancellationToken);
 
     public virtual Task<byte[][]?> ReadRangesAsync(string path, IReadOnlyList<(long Offset, int Length)> ranges, CancellationToken cancellationToken) =>

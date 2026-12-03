@@ -463,6 +463,9 @@ public sealed class WatcherController : IAsyncDisposable
     internal Func<long>? AvailableSpace { get; init; }
 
     private readonly WatchOptions _options;
+
+    // すべてのファイルを取得するか (名前の決まりが「*」)。そのときは「新着保存」の時刻を、画像の拡張子のファイルでだけ進める。
+    private readonly bool _allFiles;
     private readonly ISftpSessionFactory _factory;
     private readonly IWatcherLog _log;
     private readonly TimeProvider _time;
@@ -518,6 +521,7 @@ public sealed class WatcherController : IAsyncDisposable
     public WatcherController(WatchOptions options, ISftpSessionFactory factory, IWatcherLog? log = null, TimeProvider? time = null)
     {
         _options = options;
+        _allFiles = new FileNameFilter(options.FilePattern).MatchesAll;
 
         // 利用者が質問画面で答えたパスワードの質問を、この監視の間だけ覚える (無人の再接続のため)。
         _ownsAuthenticationMemory = options.Connection.AuthenticationMemory is null;
@@ -1437,7 +1441,7 @@ public sealed class WatcherController : IAsyncDisposable
             Watch = _watch,
         };
 
-        _log.Info($"監視を開始します: {_options.Connection.Identity}:{_options.RemoteDirectory} → {_store.Directory} (対象 {_options.FilePattern}"
+        _log.Info($"監視を開始します: {_options.Connection.Identity}:{_options.RemoteDirectory} → {_store.Directory} (対象 {FileNameFilter.Describe(_options.FilePattern)}"
             + (_tracker.ModifiedSinceUtc is { } since ? $"、更新日時が {ModifiedSince.Text(since)} 以降のものだけ" : string.Empty)
             + $"、間隔 {_options.ScanInterval.TotalSeconds:F0} 秒)");
         if (_store.CompletedCount > 0 || _store.HistoryEntriesWithoutLocalFile > 0)
@@ -1855,7 +1859,9 @@ public sealed class WatcherController : IAsyncDisposable
         // 監視を始めたときに溜まっていた分 (IsBacklog) と、取り直し (IsRefetch: 自動・手動のどちらも) では進めない。
         // 同じ画像の 2 回の通知を、新着として二重に数えることも無い
         // (履歴からの再発見と、別の取得元との照合での採用は、そもそもこの通知が来ない)。
-        if (!file.IsBacklog && !file.IsRefetch)
+        // すべてのファイルを取得するときは、画像の拡張子のファイルでだけ進める (付属のログやテキストが増えるだけで、
+        // 画像が届いているように見せないため)。
+        if (!file.IsBacklog && !file.IsRefetch && (!_allFiles || LatestImageChoice.Rank(file.Name) == 0))
         {
             _metrics.NewFileSaved(file.SinceDiscovery);
         }

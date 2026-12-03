@@ -608,6 +608,29 @@ public sealed partial class SshNetSftpSession : ISftpSession
         }
     }
 
+    public async Task<string?> GetRealPathAsync(string path, CancellationToken cancellationToken)
+    {
+        RequireClient();
+        if (_internals is not { CanRealPath: true } internals)
+        {
+            // 問い合わせを使えない。呼び出し側は「確かめられなかった」として扱う (フォルダを指すリンクの中へは入らない)。
+            return null;
+        }
+
+        try
+        {
+            return await internals.RealPathAsync(path, cancellationToken).ConfigureAwait(false);
+        }
+        catch (SftpPathNotFoundException)
+        {
+            return null;
+        }
+        catch (Exception ex) when (Translate(ex, $"パスの問い合わせ {path}") is { } translated)
+        {
+            throw translated;
+        }
+    }
+
     public async Task DownloadAsync(string path, Stream output, CancellationToken cancellationToken)
     {
         var client = RequireClient();
