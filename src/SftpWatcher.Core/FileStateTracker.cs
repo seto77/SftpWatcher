@@ -1241,6 +1241,7 @@ public sealed partial class FileStateTracker
     /// </remarks>
     public IReadOnlyList<LinkRecheckTicket> TakeLinkRechecks(long scanId)
     {
+        var held = _heldFolders;
         var recent = Math.Max(0, _options.LinkRecheckRecent);
         // 予定の枠と順繰りの枠は、一覧を作るのが遅いサーバーでは減らす (直近の枠は減らさない)。
         var divisor = Volatile.Read(ref _linkRecheckDivisor);
@@ -1264,7 +1265,8 @@ public sealed partial class FileStateTracker
 
             foreach (var file in _files.Values)
             {
-                if (!file.IsLink || file.State != FileState.Completed || file.LastSeenScan != scanId || (file.LinkFailures > 0 && now < file.RetryLinkAt))
+                if (!file.IsLink || file.State != FileState.Completed || file.LastSeenScan != scanId || (file.LinkFailures > 0 && now < file.RetryLinkAt)
+                    || IsUnderAny(file.Name, held))
                 {
                     continue;
                 }
@@ -3797,6 +3799,49 @@ public sealed partial class FileStateTracker
         }
     }
 
+    // 中を読むと続けて接続が切れるので、間を空けているサブフォルダ (走査の側が知らせる)。この下の名前には、個別の問い合わせをしない。
+    private volatile string[] _heldFolders = [];
+
+    /// <summary>
+    /// 中を読むと続けて接続が切れるので、間を空けているサブフォルダを受け取る。この下の名前は、個別の完成の確認
+    /// (<see cref="TakeDueConfirmations"/>) にも、取得済みのリンクの確かめ直し (<see cref="TakeLinkRechecks"/>) にも選ばない
+    /// (同じ場所へ問い合わせると、また応答が返らず、接続が切れる)。読めるようになったら、走査の側が外す。
+    /// </summary>
+    internal void SetHeldFolders(string[] folders) => _heldFolders = folders;
+
+    /// <summary>安定待ちのうち、間を空けているフォルダの下の名前の件数 (先を読めないリンクは、別に数えているので除く)。</summary>
+    private int CountHeldStabilizing(string[] held)
+    {
+        if (held.Length == 0)
+        {
+            return 0;
+        }
+
+        var count = 0;
+        foreach (var file in _stabilizing)
+        {
+            if (!_unresolvedLinks.ContainsKey(file.Name) && IsUnderAny(file.Name, held))
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private static bool IsUnderAny(string name, string[] folders)
+    {
+        foreach (var folder in folders)
+        {
+            if (name.Length > folder.Length && name[folder.Length] == '/' && name.StartsWith(folder, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>
     /// 個別の属性取得で完成を確認すべきファイルを取り出す。
     /// 安定待ちが多い (初回の数万件など) ときは空を返し、次の走査でまとめて確認させる。
@@ -3804,11 +3849,13 @@ public sealed partial class FileStateTracker
     public IReadOnlyList<ConfirmationTicket> TakeDueConfirmations()
     {
         var now = _time.GetTimestamp();
+        var held = _heldFolders;
         lock (_gate)
         {
             // 先を読めないリンクは、個別には確かめない (走査の側で、間隔を空けて確かめ直す)。件数の判定にも入れない —
             // 入れると、そういうリンクが溜まっただけで、ほかのファイルの個別確認まで止まってしまう。
-            var confirmable = _stabilizing.Count - CountUnresolvedStabilizing(includeWaitingForSize: true);
+            // 間を空けているフォルダの下の名前も数えない (選ばないので、数えると、ほかの名前の個別の確認まで止まる。codex2 k5 B)。
+            var confirmable = _stabilizing.Count - CountUnresolvedStabilizing(includeWaitingForSize: true) - CountHeldStabilizing(held);
             if (confirmable <= 0 || confirmable > _options.IndividualConfirmLimit)
             {
                 return [];
@@ -3817,7 +3864,7 @@ public sealed partial class FileStateTracker
             List<ConfirmationTicket>? due = null;
             foreach (var file in _stabilizing)
             {
-                if (file.NextCheckAt <= now && !_unresolvedLinks.ContainsKey(file.Name))
+                if (file.NextCheckAt <= now && !_unresolvedLinks.ContainsKey(file.Name) && !IsUnderAny(file.Name, held))
                 {
                     // 問い合わせ中に重ねて取り出さないよう、次の確認時刻を先へ送っておく。
                     file.NextCheckAt = now + _stabilityTicks;

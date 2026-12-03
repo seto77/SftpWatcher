@@ -204,6 +204,20 @@ internal sealed partial class RemoteMonitor
     // 最後まで終わった、直近の走査の番号 (続けて接続が切れたフォルダを、読み直してよいかの判断に使う)。
     private long _lastFinishedScan;
 
+    // 「読まなくても走査を終えられる」読み取り (間を空けていたフォルダの読み直しと、変わっていないフォルダの順繰りの読み直し) の途中で
+    // 接続が切れた、直近の走査の番号。その後に、最後まで終わった走査が 1 回あるまで、こうした読み取りは休む (ExtraReadsHeld)。
+    private long _extraDropScan;
+
+    /// <summary>
+    /// 間を空けていたフォルダの読み直しと、順繰りの読み直しを、この走査では休むか。こうした読み取りで接続が切れた後は、
+    /// それらを休んだ走査が 1 回、最後まで終わるまで休む。
+    /// </summary>
+    /// <remarks>
+    /// 休まないと、中を読むと応答が返らないフォルダがいくつもあるとき (置き場の一部が固まった、など)、走査のたびに次の 1 つを読んでは
+    /// 切れ、走査が一度も最後まで終わらない (codex2 k4 A1)。休めば、切れる走査と、最後まで終わる走査が、交互になる。
+    /// </remarks>
+    private bool ExtraReadsHeld => _lastFinishedScan < _extraDropScan;
+
     /// <summary>続けて接続が切れたフォルダの、この走査での扱い。</summary>
     private enum DropHold
     {
@@ -323,7 +337,7 @@ internal sealed partial class RemoteMonitor
                 {
                     must.Add(item);
                 }
-                else if (_time.GetElapsedTime(record.LastTouched, now) >= tuning.SweepPeriod)
+                else if (_time.GetElapsedTime(record.LastTouched, now) >= tuning.SweepPeriod && !ExtraReadsHeld)
                 {
                     pass.Due.Enqueue(item with { Rotation = true }, record.LastTouched);
                 }
@@ -342,6 +356,27 @@ internal sealed partial class RemoteMonitor
         foreach (var item in must)
         {
             Route(item, walk, pending, late);
+        }
+
+        OrderLate(late);
+    }
+
+    /// <summary>
+    /// 間を空けていたフォルダの読み直しを、最後に切れたのが古いものから並べる。並びを固定すると (更新日時の順など)、まだ固まっている先頭の
+    /// フォルダで毎回切れ、その後ろの、もう読めるフォルダに、いつまでも届かない (読み直しで切れた次の走査は、読み直しを休むため。codex2 k5 B)。
+    /// </summary>
+    private void OrderLate(Queue<FolderItem> late)
+    {
+        if (late.Count < 2)
+        {
+            return;
+        }
+
+        var items = late.ToArray();
+        late.Clear();
+        foreach (var item in items.OrderBy(item => _folderDrops.TryGetValue(item.Folder, out var drop) ? drop.Scan : 0).ThenBy(item => item.Folder, StringComparer.Ordinal))
+        {
+            late.Enqueue(item);
         }
     }
 
@@ -406,7 +441,16 @@ internal sealed partial class RemoteMonitor
                 break;
 
             default:
-                late.Enqueue(item);
+                if (ExtraReadsHeld)
+                {
+                    // 直前に、こうした読み直しで接続が切れた。この走査は、読み直しを休んで、最後まで終える。
+                    walk.Unreadable.Add(item.Folder);
+                }
+                else
+                {
+                    late.Enqueue(item);
+                }
+
                 break;
         }
     }
@@ -415,7 +459,10 @@ internal sealed partial class RemoteMonitor
     /// サブフォルダの中を読んでいる途中で、接続が切れた (応答の時間切れを含む)。続けて切れたら、次からは、間を空けて、
     /// ほかのフォルダを読んだ後で読む (<see cref="Route"/>)。
     /// </summary>
-    private void NoteFolderDrop(string? folder, long scanId)
+    /// <param name="folder">切れたときに読んでいたフォルダ (取得元の直下を読んでいたなら null)。</param>
+    /// <param name="scanId">切れた走査の番号。</param>
+    /// <param name="rotation">順繰りの読み直しとして読んでいた。</param>
+    private void NoteFolderDrop(string? folder, long scanId, bool rotation = false)
     {
         if (folder is null)
         {
@@ -423,6 +470,11 @@ internal sealed partial class RemoteMonitor
         }
 
         var count = (_folderDrops.TryGetValue(folder, out var before) ? before.Count : 0) + 1;
+        if (rotation || before.Count >= FolderDropsBeforeLast)
+        {
+            // 読まなくても走査を終えられる読み取りで切れた。次の走査は、こうした読み取りを休む (ExtraReadsHeld)。
+            _extraDropScan = scanId;
+        }
         var retryAt = 0L;
         if (count >= FolderDropsBeforeLast)
         {
@@ -437,6 +489,7 @@ internal sealed partial class RemoteMonitor
         }
 
         _folderDrops[folder] = (count, retryAt, scanId);
+        PublishHeldFolders();
         if (count == FolderDropsBeforeLast)
         {
             _log.Warn($"サブフォルダ {PathOf(folder)} の中を読んでいる途中で、続けて接続が切れました。このフォルダは、間を空けて読み直します。そのフォルダの中は、読めるようになるまで取得できません。ほかのフォルダの監視は続けます。");
@@ -447,8 +500,32 @@ internal sealed partial class RemoteMonitor
     /// サブフォルダの中を読み終えた (読めた・読めなかった・無くなっていた)。接続は切れなかった。
     /// 続けて接続が切れて、間を空けて読んでいたフォルダだったなら true。
     /// </summary>
-    private bool FolderDropCleared(string folder) =>
-        _folderDrops.Count > 0 && _folderDrops.Remove(folder, out var drop) && drop.Count >= FolderDropsBeforeLast;
+    private bool FolderDropCleared(string folder)
+    {
+        if (_folderDrops.Count == 0 || !_folderDrops.Remove(folder, out var drop) || drop.Count < FolderDropsBeforeLast)
+        {
+            return false;
+        }
+
+        PublishHeldFolders();
+        return true;
+    }
+
+    /// <summary>
+    /// 間を空けているフォルダ (続けて接続が切れたもの) を、状態管理へ知らせる。その下の名前には、個別の問い合わせ (完成の確認、
+    /// 取得済みのリンクの確かめ直し) をしない: 一覧を休んでも、個別の問い合わせが同じ場所へ出続けると、応答が返らずに接続が切れ、
+    /// 走査も巻き添えで止まる (codex2 k4 A2)。読めるようになったら、外す。
+    /// </summary>
+    private void PublishHeldFolders()
+    {
+        string[] held = [];
+        if (_folderDrops.Count > 0)
+        {
+            held = [.. _folderDrops.Where(static drop => drop.Value.Count >= FolderDropsBeforeLast).Select(static drop => drop.Key)];
+        }
+
+        _tracker.SetHeldFolders(held);
+    }
 
     /// <summary>親の一覧に載っていた更新日時と大きさを、記録に付ける。</summary>
     private FolderRecord ObserveFolder(in FolderItem item, long now, long scanId)
@@ -599,9 +676,13 @@ internal sealed partial class RemoteMonitor
                 // 覚えた名前は全部あり、加えて、いまの更新日時のもとで前に見た名前が戻っている (覚える前に一覧に出ていて、長く欠けたままだったので、
                 // 欠けた中身で覚えた名前。サーバーが、属性を読めない項目を一覧から落とすことがある)。証拠にはしない。いまの中身で覚え直す
                 // (下の条件を満たしたとき。それまでは、覚えていないフォルダとして毎回読む)。
+                // 欠けていた間の記録も、ここで捨てる: 残すと、戻った名前が次にまた欠けたとき、前に欠けていたときの待ち時間 (MissingHold) を
+                // 使ってしまい、待たずに、欠けた中身で覚える (codex2 k4 B)。
                 record.Certified = false;
                 record.AwaitingSince = 0;
                 record.ShrunkNoted = false;
+                record.MissingSince = 0;
+                record.MissingNames = null;
                 return;
             }
 
@@ -634,6 +715,8 @@ internal sealed partial class RemoteMonitor
             record.CertTicks = record.SeenTicks;
             record.CertSize = record.SeenSize;
             record.CertNames = record.LastNames;
+            record.MissingSince = 0;
+            record.MissingNames = null;
         }
     }
 
@@ -731,6 +814,8 @@ internal sealed partial class RemoteMonitor
             {
                 _folderDrops.Remove(folder);
             }
+
+            PublishHeldFolders();
         }
 
         if (_lstatLinks.Count > 0)
@@ -785,6 +870,8 @@ internal sealed partial class RemoteMonitor
     {
         _folderRecords.Clear();
         _folderDrops.Clear();
+        _extraDropScan = 0;
+        PublishHeldFolders();
     }
 
     /// <summary>1 つの名前の要約 (FNV-1a をもう一度かき混ぜた 64 ビットの値。フォルダの中の名前を、これの集まりとして覚える)。</summary>

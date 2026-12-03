@@ -629,6 +629,50 @@ public sealed class FolderSkipTests : IDisposable
     }
 
     [Fact]
+    public async Task 欠けた中身で覚えた後で_戻った名前がまた欠けたら_もう一度待ってから覚える()
+    {
+        var hold = TimeSpan.FromMinutes(2);
+        var rig = await CreateAsync(Options() with { FilePattern = "*.img" }, Tuning with { MissingHold = hold });
+        await Scan(rig);
+        _remote.Put("100001/note.txt", 10);
+        _remote.Put("100001/memo.txt", 10);
+        Assert.Equal(1, await ScanCounting(rig, "100001")); // 2 つとも見た (まだ覚えない)
+
+        // memo が、一覧から欠けたまま 2 分たつ。欠けた中身で覚える。
+        var hide = true;
+        _remote.ListingEntries = entries => hide ? entries.Where(e => e.Name != "memo.txt") : entries;
+        _time.Advance(TimeSpan.FromSeconds(6));
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        _time.Advance(hold);
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        _time.Advance(TimeSpan.FromSeconds(30));
+        Assert.Equal(0, await ScanCounting(rig, "100001")); // 覚えた
+
+        // 順繰りの読み直しで、memo が戻っているのを見る (覚えを外して、毎回読む)。
+        hide = false;
+        _time.Advance(rig.Monitor.FolderSkip.SweepPeriod);
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+
+        // すぐ、また欠ける。前に欠けていたときの 2 分は使わない: 欠けてから 2 分たつまでは、覚えずに毎回読む
+        // (覚えると、次に戻ったとき、順繰りの読み直しまで気付けない)。
+        hide = true;
+        for (var i = 0; i < 4; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(6));
+            Assert.Equal(1, await ScanCounting(rig, "100001"));
+        }
+
+        // 欠けてから 2 分たてば、欠けた中身で覚える。
+        _time.Advance(hold);
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        for (var i = 0; i < 3; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(30));
+            Assert.Equal(0, await ScanCounting(rig, "100001"));
+        }
+    }
+
+    [Fact]
     public async Task 取得待ちのファイルが_一覧から続けて欠けた後で戻ったら_次の走査で見つけ直す()
     {
         // 古い Run のフォルダ。a.img は取得済みで、落ち着いている。
@@ -1685,5 +1729,260 @@ public sealed class FolderSkipTests : IDisposable
         Assert.Equal(1, _remote.ListingsOf("A/100002"));
         Assert.Equal(1, _remote.ListingsOf("B/100003"));
         Assert.Equal(0, _remote.ListingsOf("B/100004"));
+    }
+
+    [Fact]
+    public async Task 順繰りの読み直しで接続が切れたら_次の走査は読み直しを休んで_最後まで終わる()
+    {
+        _remote.Put("100001/hang1.img", 100);
+        _remote.Put("100002/hang2.img", 100);
+        _remote.Put("100003/hang3.img", 100);
+        _remote.Put("100004/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 4);
+        await Settle(rig);
+
+        // 3 つのフォルダが、中を読むと応答が返らず、接続が切れるようになる (置き場の一部が固まった、など)。順繰りの読み直しの時期が来る。
+        _remote.ListingEntries = entries =>
+            entries.Any(e => e.Name.StartsWith("hang", StringComparison.Ordinal)) ? throw new SftpConnectionLostException("応答がありません") : entries;
+        _time.Advance(rig.Monitor.FolderSkip.SweepPeriod);
+
+        // 切れる走査と、最後まで終わる走査が、交互になる (休まないと、固まったフォルダの数だけ続けて切れ、その間、新しい Run を見つけても
+        // 走査が最後まで終わらない。codex2 k4 A1)。
+        var outcome = "";
+        for (var i = 0; i < 6; i++)
+        {
+            if (i == 1)
+            {
+                _remote.Put("100005/new.img", 100);
+            }
+
+            try
+            {
+                await Scan(rig);
+                outcome += "o";
+            }
+            catch (SftpConnectionLostException)
+            {
+                outcome += "x";
+            }
+
+            if (i == 1)
+            {
+                // 読み直しを休んだ走査は、最後まで終わり、新しい Run を見つける。
+                Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+            }
+
+            _time.Advance(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.Equal("xoxoxo", outcome);
+
+        // 固まったフォルダを一通り試した後は、切れない。新しい Run の取得は止まらない。
+        await Fetch(rig, 5);
+        AssertFetched("100005/new.img", 100);
+    }
+
+    [Fact]
+    public async Task 間を空けていたフォルダの読み直しで切れたら_次の走査は_ほかの間を空けたフォルダも読まずに_最後まで終わる()
+    {
+        _remote.Put("100001/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 1);
+        _time.Advance(TimeSpan.FromSeconds(10));
+        _remote.Put("100003/hangA.img", 100);
+        _remote.Put("100004/hangB.img", 100);
+        await Scan(rig);
+        Assert.Equal(2, rig.Tracker.GetCounts().Pending);
+
+        // 2 つのフォルダが、中を読むと応答が返らず、接続が切れるようになる。それぞれ 2 回続けて切れて (4 回)、間を空けるようになる。
+        _time.Advance(TimeSpan.FromSeconds(1));
+        _remote.ListingEntries = entries =>
+            entries.Any(e => e.Name.StartsWith("hang", StringComparison.Ordinal)) ? throw new SftpConnectionLostException("応答がありません") : entries;
+        for (var i = 0; i < 4; i++)
+        {
+            await Assert.ThrowsAsync<SftpConnectionLostException>(() => Scan(rig));
+            _time.Advance(TimeSpan.FromSeconds(5));
+        }
+
+        _remote.ClearListedPaths();
+        await Scan(rig);
+        Assert.Equal(0, _remote.ListingsOf("100003") + _remote.ListingsOf("100004"));
+
+        // 間を空ける時間が過ぎて、どちらも読み直してよい時期になる。1 つを読み直して切れたら、次の走査は、もう 1 つも読まずに、
+        // 最後まで終える (休まないと、間を空けていたフォルダの数だけ、続けて切れる)。
+        _time.Advance(RemoteMonitor.FolderDropRetry);
+        var outcome = "";
+        for (var i = 0; i < 4; i++)
+        {
+            try
+            {
+                await Scan(rig);
+                outcome += "o";
+            }
+            catch (SftpConnectionLostException)
+            {
+                outcome += "x";
+            }
+
+            _time.Advance(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.Equal("xoxo", outcome);
+        Assert.Equal(2, rig.Tracker.GetCounts().Pending); // 中の取得待ちは、読まない間も、消えたとはみなさない
+    }
+
+    [Fact]
+    public async Task 間を空けているフォルダの下のファイルには_個別の確認をしない()
+    {
+        _remote.Put("100001/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 1);
+        _time.Advance(TimeSpan.FromSeconds(10));
+        _remote.Put("100002/b.img", 100);
+        _time.Advance(TimeSpan.FromSeconds(1));
+        _remote.Put("100003/first.img", 100);
+        await Scan(rig);
+        Assert.Equal(2, rig.Tracker.GetCounts().Pending);
+
+        // 100003 の中を読むと、応答が返らず、接続が切れるようになる。2 回続けて切れて、間を空ける (新しいものから読むので、100002 には届かない)。
+        _remote.SetFolderModified("100003", _time.GetUtcNow().UtcDateTime.AddSeconds(1));
+        var broken = true;
+        _remote.ListingEntries = entries => broken && entries.Any(e => e.Name == "first.img") ? throw new SftpConnectionLostException("応答がありません") : entries;
+        for (var i = 0; i < 2; i++)
+        {
+            await Assert.ThrowsAsync<SftpConnectionLostException>(() => Scan(rig));
+        }
+
+        // 完成の個別の確認の時期が来る。間を空けているフォルダの下の名前は、選ばない (一覧を休んでも、個別の問い合わせが同じ場所へ出ると、
+        // また応答が返らずに接続が切れ、走査も巻き添えで止まる。codex2 k4 A2)。ほかのフォルダの名前は、これまでどおり選ぶ。
+        _time.Advance(rig.Tracker.CurrentStabilityInterval + TimeSpan.FromSeconds(1));
+        Assert.Equal(["100002/b.img"], rig.Tracker.TakeDueConfirmations().Select(ticket => ticket.File.Name));
+
+        // 読めるようになったら (そこを読まずに最後まで終わった走査の後、間を空けて読み直す)、その下の名前も、また個別に確かめる。
+        Assert.Equal(0, await ScanCounting(rig, "100003"));
+        broken = false;
+        _time.Advance(RemoteMonitor.FolderDropRetry);
+        _remote.Put("100003/second.img", 100);
+        await Scan(rig);
+        Assert.True(_log.Contains("100003 を読めるようになりました"), "読めるようになったことを知らせる");
+        _time.Advance(rig.Tracker.CurrentStabilityInterval + TimeSpan.FromSeconds(1));
+        Assert.Contains("100003/second.img", rig.Tracker.TakeDueConfirmations().Select(ticket => ticket.File.Name));
+    }
+
+    [Fact]
+    public async Task 間を空けているフォルダの下の取得済みのリンクは_確かめ直さない()
+    {
+        _remote.Put("100001/a.img", 100);
+        _remote.PutLink("100003/link.img", FakeRemote.ContentFor("target", 50));
+        var rig = await CreateAsync();
+        await Fetch(rig, 2);
+
+        // ふだんは、取得済みのリンクの先を、走査のたびに確かめ直す (取得してすぐの間)。
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.TargetLookupNames.Clear();
+        await Scan(rig);
+        Assert.Contains(_remote.TargetLookupNames, name => name.EndsWith("link.img", StringComparison.Ordinal));
+
+        // 100003 の中を読むと、応答が返らず、接続が切れるようになる。2 回続けて切れて、間を空ける。
+        _time.Advance(TimeSpan.FromSeconds(1));
+        _remote.SetFolderModified("100003", _time.GetUtcNow().UtcDateTime.AddSeconds(1));
+        _remote.ListingEntries = entries => entries.Any(e => e.Name == "link.img") ? throw new SftpConnectionLostException("応答がありません") : entries;
+        for (var i = 0; i < 2; i++)
+        {
+            await Assert.ThrowsAsync<SftpConnectionLostException>(() => Scan(rig));
+            _time.Advance(TimeSpan.FromSeconds(5));
+        }
+
+        // 間を空けている間の走査は、その下のリンクの先を問い合わせない (同じ場所へ問い合わせると、また応答が返らない)。
+        for (var i = 0; i < 3; i++)
+        {
+            _remote.TargetLookupNames.Clear();
+            Assert.Equal(0, await ScanCounting(rig, "100003"));
+            Assert.DoesNotContain(_remote.TargetLookupNames, name => name.EndsWith("link.img", StringComparison.Ordinal));
+            _time.Advance(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.Equal(2, rig.Tracker.GetCounts().Completed);
+    }
+
+    [Fact]
+    public async Task 間を空けたフォルダが2つあり_片方だけ読めるようになったら_待ち時間が長くなっても_そちらに届く()
+    {
+        _remote.Put("100001/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 1);
+        _time.Advance(TimeSpan.FromSeconds(10));
+        _remote.Put("100003/hangY.img", 100);
+        _time.Advance(TimeSpan.FromSeconds(1));
+        _remote.Put("100004/hangX.img", 100); // 100004 の方が新しい (並びを固定すると、いつも先に読む)
+        await Scan(rig);
+        Assert.Equal(2, rig.Tracker.GetCounts().Pending);
+
+        // 2 つのフォルダが、中を読むと応答が返らず、接続が切れるようになる。それぞれ 2 回続けて切れて、間を空ける。
+        var yBroken = true;
+        _remote.ListingEntries = entries =>
+            entries.Any(e => e.Name == "hangX.img") || (yBroken && entries.Any(e => e.Name == "hangY.img"))
+                ? throw new SftpConnectionLostException("応答がありません")
+                : entries;
+        for (var i = 0; i < 4; i++)
+        {
+            await Assert.ThrowsAsync<SftpConnectionLostException>(() => Scan(rig));
+            _time.Advance(TimeSpan.FromSeconds(5));
+        }
+
+        await Scan(rig);
+
+        // 100003 だけ、読めるようになる。100004 は固まったまま。読み直すたびに 100004 の待ち時間も過ぎている (長い間隔の取得元など) としても、
+        // 最後に切れたのが古い 100003 から先に読み直すので、100003 に届く (並びを固定すると、毎回 100004 で切れ、次の走査は読み直しを休み、
+        // 100003 には、いつまでも届かない。codex2 k5 B)。
+        yBroken = false;
+        for (var cycle = 0; cycle < 3 && !_log.Contains("100003 を読めるようになりました"); cycle++)
+        {
+            _time.Advance(RemoteMonitor.FolderDropRetryLimit + TimeSpan.FromMinutes(1));
+            for (var i = 0; i < 2; i++)
+            {
+                try
+                {
+                    await Scan(rig);
+                }
+                catch (SftpConnectionLostException)
+                {
+                }
+
+                _time.Advance(TimeSpan.FromSeconds(5));
+            }
+        }
+
+        Assert.True(_log.Contains("100003 を読めるようになりました"), "読めるようになったフォルダに届く");
+        await Fetch(rig, 2);
+        AssertFetched("100003/hangY.img", 100);
+    }
+
+    [Fact]
+    public async Task 間を空けているフォルダの下の名前は_個別の確認の件数の上限に数えない()
+    {
+        _remote.Put("100001/a.img", 100);
+        var rig = await CreateAsync(Options() with { IndividualConfirmLimit = 1 });
+        await Fetch(rig, 1);
+        _time.Advance(TimeSpan.FromSeconds(10));
+        _remote.Put("100002/b.img", 100);
+        _time.Advance(TimeSpan.FromSeconds(1));
+        _remote.Put("100003/first.img", 100);
+        _remote.Put("100003/second.img", 100);
+        await Scan(rig);
+        Assert.Equal(3, rig.Tracker.GetCounts().Pending);
+
+        // 100003 の中を読むと、応答が返らず、接続が切れるようになる。2 回続けて切れて、間を空ける。
+        _remote.SetFolderModified("100003", _time.GetUtcNow().UtcDateTime.AddSeconds(1));
+        _remote.ListingEntries = entries => entries.Any(e => e.Name == "first.img") ? throw new SftpConnectionLostException("応答がありません") : entries;
+        for (var i = 0; i < 2; i++)
+        {
+            await Assert.ThrowsAsync<SftpConnectionLostException>(() => Scan(rig));
+        }
+
+        // 安定待ちは 3 件だが、間を空けているフォルダの下の 2 件は選ばないので、数えない。残りの 1 件は上限 (1 件) に収まり、個別に確かめる。
+        _time.Advance(rig.Tracker.CurrentStabilityInterval + TimeSpan.FromSeconds(1));
+        Assert.Equal(["100002/b.img"], rig.Tracker.TakeDueConfirmations().Select(ticket => ticket.File.Name));
     }
 }

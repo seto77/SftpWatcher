@@ -372,6 +372,9 @@ internal sealed partial class RemoteMonitor
         /// </summary>
         public string? Current;
 
+        /// <summary><see cref="Current"/> を、順繰りの読み直しとして読んでいる。</summary>
+        public bool CurrentRotation;
+
         /// <summary>数の上限 (<see cref="RemoteFolders.MaxFolders"/>) のために入らなかったサブフォルダ。その下の名前も、消えたとはみなさない。</summary>
         public List<string> NotEntered { get; } = [];
 
@@ -655,7 +658,7 @@ internal sealed partial class RemoteMonitor
             }
 
             var hold = DropHoldOf(item.Folder);
-            if (hold == DropHold.Held)
+            if (hold == DropHold.Held || (hold == DropHold.Late && ExtraReadsHeld))
             {
                 // 先を確かめている途中で、続けて接続が切れたリンク。間を空ける (毎回確かめると、走査がいつまでも最後まで終わらない。
                 // codex2 k3 A2)。その下の取得待ちは、消えたとはみなさない。
@@ -1046,6 +1049,7 @@ internal sealed partial class RemoteMonitor
 
             // ここから先で接続が切れたら、このフォルダで切れたと覚える (続けて切れるフォルダは、次から後回しにする)。
             walk.Current = item.Folder;
+            walk.CurrentRotation = item.Rotation;
             if (item.Probe && !item.Link)
             {
                 // 種別の分からない項目。開いてみる前に、LSTAT でフォルダかを確かめる (開くとリンクの先へ入ってしまうため)。
@@ -2194,7 +2198,7 @@ internal sealed partial class RemoteMonitor
             ListingDropped(listingDepth);
 
             // サブフォルダの中を読んでいる途中だったなら、どのフォルダで切れたかを覚える (続けて切れるフォルダは、次から後回しにする)。
-            NoteFolderDrop(walk.Current, scanId);
+            NoteFolderDrop(walk.Current, scanId, walk.CurrentRotation);
             throw;
         }
 

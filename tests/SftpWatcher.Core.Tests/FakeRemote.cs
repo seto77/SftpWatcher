@@ -25,6 +25,9 @@ public sealed class FakeRemote : ISftpSessionFactory
     /// <summary>属性取得の応答を遅らせる時間 (応答が遅れて届く状況の試験用)。</summary>
     public Func<TimeSpan>? AttributeDelay { get; set; }
 
+    /// <summary>属性取得 (その項目そのもの) を、この例外で失敗させる (パスを受け取り、失敗させないなら null を返す)。</summary>
+    public Func<string, Exception?>? AttributeFailure { get; set; }
+
     /// <summary>ダウンロードの途中で呼ばれる (転送中にリモートを書き換える試験用)。</summary>
     public Action<string>? DuringDownload { get; set; }
 
@@ -593,6 +596,11 @@ public sealed class FakeRemote : ISftpSessionFactory
         {
             EnsureOnline();
             var name = remote.KeyOf(path);
+            if (remote.AttributeFailure?.Invoke(path) is { } failure)
+            {
+                throw failure;
+            }
+
             // 本物のサーバーと同じく、答えの名前はファイル名だけ。
             var leaf = path[(path.LastIndexOf('/') + 1)..];
 
