@@ -308,6 +308,15 @@ public static class StatusHelp
         "サーバー側のフォルダの中身を読めなかったので、自動で再試行しています。",
         "しばらく続くときは、[詳細・ログ] で理由を確認してください。");
 
+    /// <summary>
+    /// 取得元の下のフォルダのうち、中を読めないものがある (読む権限が無い・読むと続けて接続が切れる、など)。見出しの n は個数。
+    /// 画面では「n 個」の後ろに、フォルダの名前の例を括弧で添える。
+    /// </summary>
+    public static readonly StatusHelpEntry FoldersUnreadable = new(
+        "待機　読めないフォルダ n 個",
+        "サーバー側のフォルダ n 個の中を読めないため、その中のファイルを取得できていません。",
+        "読めるようになれば自動で取得します。続くときは、[詳細・ログ] でフォルダの名前と理由を見てください。");
+
     public static readonly StatusHelpEntry NothingYet = new(
         "待機　対象のファイルがまだありません",
         "対象のファイルが、まだ 1 件もありません。",
@@ -486,7 +495,7 @@ public static class StatusHelp
         ("2. 見えている画像に、訂正・確認が要る",
             [ReplaceHeld, NeedsAttention, Unverified, Corrected, Behind, BehindSlowLine, BehindShared]),
         ("3. 自動で待っている・復旧している",
-            [Connecting, Reconnecting, ScanStale, Stalled, CatchingUp, CatchingUpNewest, QueueWaiting, FolderMissing, ListFailed, NothingYet, OlderThanSince, LinksExcluded, LinksUnreadable, Stopping, Unfinished, Slept, SingleTransfer, SlowListing, CountsStale, PreviousAbnormal]),
+            [Connecting, Reconnecting, ScanStale, Stalled, CatchingUp, CatchingUpNewest, QueueWaiting, FolderMissing, ListFailed, FoldersUnreadable, NothingYet, OlderThanSince, LinksExcluded, LinksUnreadable, Stopping, Unfinished, Slept, SingleTransfer, SlowListing, CountsStale, PreviousAbnormal]),
         ("4. 順調",
             [Watching, Verifying, ServerUpdated, FastDiscovery]),
     ];
@@ -837,6 +846,7 @@ public static class StatusPresenter
             return (StatusKind.Waiting,
                 s.SkippedSymlinks > 0 ? $"待機　リンク {s.SkippedSymlinks:N0} 件は設定で対象外"
                 : s.UnresolvedSymlinks > 0 ? $"待機　{s.UnresolvedSymlinks:N0} 件のリンク先を読めません"
+                : s.UnreadableFolders > 0 ? UnreadableHeadline(s)
                 : "待機　対象のファイルがまだありません");
         }
 
@@ -885,6 +895,13 @@ public static class StatusPresenter
 
         // 優先順位 3: 自動で待っている。
 
+        // 中を読めないサブフォルダがある。その中のファイルは取得できていないので、緑の「監視中」にしない (codex2 m1。ログの警告は 1 回だけ)。
+        // 読めるようになれば、自動で取得する。
+        if (s.UnreadableFolders > 0)
+        {
+            return (StatusKind.Waiting, UnreadableHeadline(s));
+        }
+
         // 溜まった分を取っている間、新しい画像は待つ (古いものを優先する順序では、とくに)。取得は進んでいるので、赤にしない。
         switch (s.Backlog.State)
         {
@@ -896,6 +913,10 @@ public static class StatusPresenter
 
         return (StatusKind.Watching, StatusHelp.Watching.Shown);
     }
+
+    /// <summary>中を読めないサブフォルダがあるときの見出し (個数を入れる)。</summary>
+    private static string UnreadableHeadline(WatcherStatus s) =>
+        StatusHelp.FoldersUnreadable.Shown.Replace("n 個", $"{s.UnreadableFolders:N0} 個", StringComparison.Ordinal);
 
     /// <summary>転送の順序が「古いものを優先」か (設定が分からなければ、既定の古いもの優先とみなす)。</summary>
     private static bool OldestFirst(StatusContext context) => (context.Options?.TransferOrder ?? TransferOrder.OldestFirst) == TransferOrder.OldestFirst;
@@ -1179,6 +1200,15 @@ public static class StatusPresenter
         }
 
         notices.AddRange(context.AppNotices);
+
+        if (s.UnreadableFolders > 0)
+        {
+            // 「n 個の中を」の n 個を、数と名前の例にする (括弧の後は空白 1 つ: 「1 個 (100006) の中を」)。
+            var which = s.UnreadableFolderExample is not { } example ? $"{s.UnreadableFolders:N0} 個"
+                : s.UnreadableFolders == 1 ? $"1 個 ({example}) "
+                : $"{s.UnreadableFolders:N0} 個 ({example} など) ";
+            notices.Add(Warn(StatusHelp.Join(StatusHelp.FoldersUnreadable.What.Replace("n 個", which, StringComparison.Ordinal), StatusHelp.FoldersUnreadable.Action)));
+        }
 
         if (s.UnknownEntries > 0)
         {

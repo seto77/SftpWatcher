@@ -178,6 +178,26 @@ public sealed class ContentRecheckTests : IDisposable
     }
 
     [Fact]
+    public async Task 間を空けているフォルダの下は_読み直しに選ばず_読めるようになってから読み直す()
+    {
+        // 中を読むと続けて接続が切れるフォルダ (走査の側が間を空けている) の下へ内容を読みに行くと、また接続が切れ、
+        // 別の Run の転送まで巻き添えになる (codex2 m1)。期限は過ぎたまま残し、フォルダを読めるようになってから選ぶ。
+        _remote.Root = "/data/run1"; // サブフォルダとして扱う
+        var rig = await CreateAsync(Options());
+        await Scan(rig);
+        _remote.Put("100001/a.img", 20000, T0);
+        _remote.Put("100002/b.img", 20000, T0);
+        await Fetch(rig, completed: 2);
+
+        rig.Tracker.SetHeldFolders(["100001"]);
+        _time.Advance(TimeSpan.FromSeconds(11));
+        Assert.Equal(["100002/b.img"], rig.Tracker.TakeContentRechecks().Select(t => t.File.Name));
+
+        rig.Tracker.SetHeldFolders([]);
+        Assert.Equal(["100001/a.img", "100002/b.img"], rig.Tracker.TakeContentRechecks().Select(t => t.File.Name).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
     public async Task 設定で止めていれば_読み直しも問い合わせもしない()
     {
         var rig = await CreateAsync(Options() with { ContentRecheckPerScan = 0 });

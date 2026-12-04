@@ -70,6 +70,16 @@ internal sealed partial class RemoteMonitor
     /// <summary>直近の走査で、上限または時間の区切りのために個別に確かめられず、次の走査へ回した件数 (新着の候補と、完成の確認待ち)。</summary>
     internal int UnknownDeferred { get; private set; }
 
+    /// <summary>
+    /// 直近の走査で、中を読めなかったサブフォルダの数 (読む権限が無い・読むと続けて接続が切れるので間を空けている、など)。
+    /// その中のファイルは、読めるようになるまで取得できない。ログの警告は初めの 1 回だけなので、画面に出し続けるために持つ
+    /// (codex2 m1: 一部の Run のフォルダが読めなくても、小窓が緑の「監視中」のままだった)。
+    /// </summary>
+    public int UnreadableFolders { get; private set; }
+
+    /// <summary><see cref="UnreadableFolders"/> のうち 1 つ (取得元からの相対パス。名前順で最後のもの = ふつうは新しい Run)。無ければ null。</summary>
+    public string? UnreadableFolderExample { get; private set; }
+
     private bool _skippedLinksLogged;
     private bool _unresolvedLinksLogged;
     private int _unresolvedStreak;
@@ -2371,6 +2381,9 @@ internal sealed partial class RemoteMonitor
 
         UnknownEntries = unknownUntracked;
         UnknownDeferred = unknownDeferred;
+        var unreadable = walk.Unreadable.Distinct(StringComparer.Ordinal).ToList();
+        UnreadableFolders = unreadable.Count;
+        UnreadableFolderExample = unreadable.Count == 0 ? null : unreadable.Max(StringComparer.Ordinal);
         ReportUnknown(unknownUntracked, unknownDeferred);
         var gone = _tracker.CompleteScan(scanId, unknown);
         _lastFinishedScan = scanId;

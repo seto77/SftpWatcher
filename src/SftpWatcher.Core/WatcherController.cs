@@ -123,6 +123,14 @@ public sealed record WatcherStatus
     /// <summary>直近の走査で種別や属性を確認できず保留した対象名の数。</summary>
     public int UnknownEntries { get; init; }
 
+    /// <summary>
+    /// 直近の走査で、中を読めなかったサブフォルダの数 (読む権限が無い・読むと続けて接続が切れる、など)。その中のファイルは取得できていない。
+    /// </summary>
+    public int UnreadableFolders { get; init; }
+
+    /// <summary><see cref="UnreadableFolders"/> のうち 1 つ (取得元からの相対パス)。無ければ null。</summary>
+    public string? UnreadableFolderExample { get; init; }
+
     /// <summary>直近の走査で、対象の名前に合ったシンボリックリンクの件数 (取得の対象にしたもの)。</summary>
     public int Symlinks { get; init; }
 
@@ -1982,6 +1990,8 @@ public sealed class WatcherController : IAsyncDisposable
             Availability = _metrics.AvailableStats(),
             SkippedSymlinks = view.SkippedSymlinks,
             UnknownEntries = view.UnknownEntries,
+            UnreadableFolders = view.UnreadableFolders,
+            UnreadableFolderExample = view.UnreadableFolderExample,
             Symlinks = view.Symlinks,
             UnresolvedSymlinks = view.UnresolvedSymlinks,
             UnverifiedCompletedLinks = view.UnverifiedCompletedLinks,
@@ -2248,6 +2258,10 @@ public sealed class WatcherController : IAsyncDisposable
 
         public int UnknownEntries { get; init; }
 
+        public int UnreadableFolders { get; init; }
+
+        public string? UnreadableFolderExample { get; init; }
+
         public int Symlinks { get; init; }
 
         public int UnresolvedSymlinks { get; init; }
@@ -2318,6 +2332,8 @@ public sealed class WatcherController : IAsyncDisposable
             LatestCompletedUtc = latest?.CompletedUtc,
             SkippedSymlinks = monitor?.SkippedSymlinks ?? 0,
             UnknownEntries = monitor?.UnknownEntries ?? 0,
+            UnreadableFolders = monitor?.UnreadableFolders ?? 0,
+            UnreadableFolderExample = monitor?.UnreadableFolderExample,
             Symlinks = monitor?.Symlinks ?? 0,
             UnresolvedSymlinks = monitor?.UnresolvedSymlinks ?? 0,
             UnverifiedCompletedLinks = tracker?.UnverifiedCompletedLinks ?? 0,

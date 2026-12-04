@@ -1209,6 +1209,36 @@ public sealed class StatusPresenterTests
     }
 
     [Fact]
+    public void 中を読めないフォルダがあれば_緑の監視中にせず_数と名前とすることを出し続ける()
+    {
+        // 一部の Run のフォルダが読めないと、その中のファイルは取得できない。ログの警告は 1 回だけなので、
+        // 小窓が緑の「監視中」のままだと、誰も気付かない (codex2 m1)。
+        var one = Build(Healthy() with { UnreadableFolders = 1, UnreadableFolderExample = "100006" });
+        Assert.Equal(StatusKind.Waiting, one.Kind);
+        Assert.Equal("待機　読めないフォルダ 1 個", one.Headline);
+        Assert.Equal(string.Empty, one.CalmLine);
+        Assert.Contains(one.Notices, n => n.StartsWith("サーバー側のフォルダ 1 個 (100006) の中を読めないため、その中のファイルを取得できていません。", StringComparison.Ordinal));
+        Assert.Contains(StatusHelp.FoldersUnreadable.Action, one.NoticeLine);
+
+        var many = Build(Healthy() with { UnreadableFolders = 1234, UnreadableFolderExample = "2026A/100006" });
+        Assert.Equal("待機　読めないフォルダ 1,234 個", many.Headline);
+        Assert.Contains(many.Notices, n => n.StartsWith("サーバー側のフォルダ 1,234 個 (2026A/100006 など) の中を", StringComparison.Ordinal));
+
+        // 取得できるファイルが 1 件も無いときも、理由として先に言う。
+        var nothing = Build(Healthy() with { Counts = default(TrackerCounts), UnreadableFolders = 1, UnreadableFolderExample = "100001" });
+        Assert.Equal((StatusKind.Waiting, "待機　読めないフォルダ 1 個"), (nothing.Kind, nothing.Headline));
+
+        // 人の操作が要るもの (転送待ちが増え続ける) は、こちらより先に出す。
+        var behind = Build(Healthy() with { UnreadableFolders = 1, UnreadableFolderExample = "100006", Backlog = Behind() });
+        Assert.Equal(StatusKind.Attention, behind.Kind);
+        Assert.Contains(behind.Notices, n => n.StartsWith("サーバー側のフォルダ 1 個 (100006)", StringComparison.Ordinal));
+
+        // 読めるようになれば、元の緑に戻る。
+        Assert.Equal(StatusKind.Watching, Build(Healthy() with { UnreadableFolders = 0 }).Kind);
+        Assert.Contains(StatusHelp.FoldersUnreadable, StatusHelp.All);
+    }
+
+    [Fact]
     public void 順調なときは_置いておいて大丈夫と分かる一言と_2_つの時刻を出す()
     {
         var healthy = Build(Healthy());

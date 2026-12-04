@@ -250,6 +250,16 @@ public sealed class ReadAheadTests : IDisposable
         Assert.Equal(2, rig.Tracker.GetCounts().Pending);
         Assert.Equal(24, rig.Tracker.GetCounts().Completed);
         Assert.True(_log.Contains("100006"), "読めないフォルダを知らせる");
+
+        // ログの警告は 1 回だけ。画面に出し続けるため、読めないフォルダの数を、走査のたびに持つ (codex2 m1)。
+        Assert.Equal((1, "100006"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
+        await Scan(rig);
+        Assert.Equal((1, "100006"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
+
+        // 読めるようになれば、0 に戻る。
+        _remote.SetFolderUnreadable("100006", false);
+        await Scan(rig);
+        Assert.Equal((0, (string?)null), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
     }
 
     [Fact]

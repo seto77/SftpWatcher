@@ -2150,6 +2150,9 @@ public sealed partial class FileStateTracker
     {
         var budget = Math.Max(0, _options.ContentRecheckPerScan);
         var now = _time.GetTimestamp();
+        // 中を読むと続けて接続が切れるので間を空けているフォルダの下は、読み直さない (期限は過ぎたまま残し、フォルダを読めるようになってから選ぶ)。
+        // 一覧を休んでも、内容を読みに行けば、また応答が返らずに接続が切れ、別の Run の転送まで巻き添えで打ち切られうる (codex2 m1。k4 の完成の確認と同じ)。
+        var held = _heldFolders;
         lock (_gate)
         {
             if (budget == 0 || _contentWatch.Count == 0)
@@ -2167,7 +2170,7 @@ public sealed partial class FileStateTracker
                 {
                     (finished ??= []).Add(file);
                 }
-                else if (file.NextContentRecheckAt <= now)
+                else if (file.NextContentRecheckAt <= now && !IsUnderAny(file.Name, held))
                 {
                     (due ??= []).Add(file);
                 }
@@ -3817,7 +3820,8 @@ public sealed partial class FileStateTracker
 
     /// <summary>
     /// 中を読むと続けて接続が切れるので、間を空けているサブフォルダを受け取る。この下の名前は、個別の完成の確認
-    /// (<see cref="TakeDueConfirmations"/>) にも、取得済みのリンクの確かめ直し (<see cref="TakeLinkRechecks"/>) にも選ばない
+    /// (<see cref="TakeDueConfirmations"/>) にも、取得済みのリンクの確かめ直し (<see cref="TakeLinkRechecks"/>) にも、
+    /// 取得した後の内容の読み直し (<see cref="TakeContentRechecks"/>) にも選ばない
     /// (同じ場所へ問い合わせると、また応答が返らず、接続が切れる)。読めるようになったら、走査の側が外す。
     /// </summary>
     internal void SetHeldFolders(string[] folders) => _heldFolders = folders;
