@@ -359,6 +359,92 @@ public sealed class FolderLinkCheckTests : IDisposable
     }
 
     [Fact]
+    public async Task 種別を省くサーバーで_確かめる数の上限をほかの項目が毎回使い切っても_再開した後_履歴でフォルダと分かる項目は数える()
+    {
+        // リンクの先の下に、種別の答えの無い項目 (名前が対象に合わない) が多いと、毎回それを確かめるだけで上限 (256 個) を使い切り、
+        // 後ろの Run のフォルダは、確かめる順番を待ち続ける。再開すると、前にフォルダと確かめた記録は消える。取得の履歴に、その下の
+        // ファイルがあれば、順番待ちでも数える (緑にしない。codex2 m5 B)。
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+        _remote.Put(Elsewhere + "/run7/sub/d.img", 100);
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        var first = await CreateAsync();
+        await Fetch(first, 1);
+        AssertFetchedFrom("latest/sub/d.img", Elsewhere + "/run7/sub/d.img", 100);
+
+        // リンクの先に、種別の答えの無い項目が 300 個増え (sub より新しい)、監視を始め直す。
+        _time.Advance(TimeSpan.FromMinutes(1));
+        for (var i = 0; i < 300; i++)
+        {
+            var name = $"{Elsewhere}/run7/x{i:D3}.dat";
+            _remote.Put(name, FakeRemote.ContentFor(name, 10), _time.GetUtcNow().UtcDateTime, RemoteEntryKind.Unknown);
+        }
+
+        var rig = await RestartAsync();
+        for (var i = 0; i < 3; i++)
+        {
+            await Scan(rig);
+            Assert.Equal(0, _remote.ListingsOf("latest/sub"));
+            Assert.Equal((1, "latest/sub"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
+        }
+
+        // 項目が減れば、順番が回って中へ入り、数から外れる。
+        for (var i = 0; i < 300; i++)
+        {
+            _remote.Remove($"{Elsewhere}/run7/x{i:D3}.dat");
+        }
+
+        await Scan(rig);
+        await Scan(rig);
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
+    }
+
+    [Fact]
+    public async Task 種別を省くサーバーで_リンクの先の下の前にフォルダと分かったRunは_中を読めるまで間を空けたままにし_その下を転送しない()
+    {
+        // リンクの先の下の Run のフォルダで、中を読むと 2 回続けて接続が切れた (間を空け、その下の転送も選ばない)。間を空けた後に確かめると、
+        // LSTAT が種別を答えない。中を読まないまま間を空けるのをやめると、その下の転送でまた切れ、ほかの Run の転送まで打ち切る (codex2 m5 B)。
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+        _remote.Put(Elsewhere + "/run7/sub/a.img", 100);
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        var rig = await CreateAsync();
+        await Fetch(rig, 1);
+
+        // sub に画像が増え、転送待ちになる。その後、sub の中を読むと接続が切れるようになる。
+        _remote.Put(Elsewhere + "/run7/sub/b.img", 100);
+        await Scan(rig);
+        await Scan(rig);
+        Assert.Equal(1, rig.Tracker.GetCounts().Queued);
+        _remote.ListingHook = (path, _) => path == "latest/sub" ? throw new SftpConnectionLostException("応答がありません") : Task.CompletedTask;
+        for (var i = 0; i < 2; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(5));
+            await Assert.ThrowsAsync<SftpConnectionLostException>(() => rig.Monitor.ScanOnceAsync(rig.Session, default));
+        }
+
+        Assert.True(_log.Contains("続けて接続が切れました"));
+        await Scan(rig);
+        Assert.Equal((1, "latest/sub"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
+        Assert.False(rig.Tracker.TryDequeue(out _, out _, out _)); // その下の b.img は、転送に選ばない
+
+        // 間を空けた後で確かめると、LSTAT が種別を答えない。中を読めていないので、間を空けたまま (数え続け、転送もしない)。
+        _remote.ListingHook = null;
+        _remote.FolderAttributesUnknown = true;
+        _time.Advance(RemoteMonitor.FolderDropRetry);
+        await Scan(rig);
+        await Scan(rig);
+        Assert.Equal(1, rig.Monitor.UnreadableFolders);
+        Assert.False(rig.Tracker.TryDequeue(out _, out _, out _));
+
+        // 種別を答えるようになれば、中を読み、間を空けるのをやめて、取得する。
+        _remote.FolderAttributesUnknown = false;
+        await Fetch(rig, 2);
+        AssertFetchedFrom("latest/sub/b.img", Elsewhere + "/run7/sub/b.img", 100);
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
+    }
+
+    [Fact]
     public async Task 種別を省くサーバーで_確かめると続けて接続が切れた項目も_後でファイルと分かれば_読めないフォルダに数え続けない()
     {
         // 名前が対象に合わない項目 (ファイルかフォルダか分からない) を LSTAT で確かめる途中で、2 回続けて接続が切れた。間を空けた後で、

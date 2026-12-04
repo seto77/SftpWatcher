@@ -3537,7 +3537,8 @@ public sealed partial class FileStateTracker
     /// 急がない転送のうち、転送待ちで最も長く待っているもの (いま取り出せるものに限る)。無ければ null。
     /// </summary>
     /// <param name="refetchReady">取り直しを、いま取り出してよいか (空きが少なくて保留している間は false)。</param>
-    private TrackedFile? LongestWaitingLowPriority(bool refetchReady)
+    /// <param name="held">間を空けているフォルダ (この下のものは、いま取り出さないので飛ばす)。</param>
+    private TrackedFile? LongestWaitingLowPriority(bool refetchReady, string[] held)
     {
         while (_lowArrival.First is { } head && !(head.Value.File.State == FileState.Queued && head.Value.File.QueueToken == head.Value.Token))
         {
@@ -3547,7 +3548,8 @@ public sealed partial class FileStateTracker
         for (var node = _lowArrival.First; node is not null; node = node.Next)
         {
             var (file, token) = node.Value;
-            if (file.State == FileState.Queued && file.QueueToken == token && (IsVerification(file) || refetchReady))
+            if (file.State == FileState.Queued && file.QueueToken == token && (IsVerification(file) || refetchReady)
+                && (held.Length == 0 || !IsUnderAny(file.Name, held)))
             {
                 return file;
             }
@@ -4073,12 +4075,21 @@ public sealed partial class FileStateTracker
                 _arrival.Clear();
             }
 
+            // 間を空けているフォルダ (読むと続けて接続が切れた) の下のファイルは、転送しない。応答が返らずに時間切れになると、
+            // 接続を張り直すので、ほかの Run の転送まで巻き添えで打ち切られ、次の接続でも同じファイルを先に取り出して、繰り返す
+            // (内容の読み直し・見本読みと同じ。点検の指摘)。どの行列でも、先にその下を候補から外し、残りに、いつもの順番と順番を譲る枠を当てる
+            // (先頭や枠が、その下のファイルで塞がらないように。codex2 m5 B)。全部がその下なら取り出さない (フォルダを読めるようになってから転送する)。
+            var held = _heldFolders;
+            var hasNormal = _queue.Count > 0 && (held.Length == 0 || FirstNotHeld(_queue, ascending: true, held) is not null);
+
             // 空きが少なくて保留している間は、自動の取り直しを取り出さない (ときどき 1 件だけ取り出させて、空きが戻ったかを確かめる)。
-            var refetchReady = _refetchQueue.Count > 0 && (!_refetchSpaceHeld || now >= _refetchSpaceRetryAt);
+            var refetchReady = _refetchQueue.Count > 0 && (!_refetchSpaceHeld || now >= _refetchSpaceRetryAt)
+                && (held.Length == 0 || FirstNotHeld(_refetchQueue, ascending: true, held) is not null);
+            var verifyReady = _verifyQueue.Count > 0 && (held.Length == 0 || FirstNotHeld(_verifyQueue, ascending: true, held) is not null);
 
             // 急がない転送 (自動の取り直し・照合) は、同時に行う数を抑える。上限に達していたら、新しい画像だけを取り出す。
             var lowPriorityOpen = _lowPriorityDownloading < _lowPriorityLimit;
-            if (_queue.Count == 0 && !(lowPriorityOpen && (refetchReady || _verifyQueue.Count > 0)))
+            if (!hasNormal && !(lowPriorityOpen && (refetchReady || verifyReady)))
             {
                 file = null!;
                 queueDwell = default;
@@ -4089,42 +4100,25 @@ public sealed partial class FileStateTracker
             // 順番: ふつうの転送待ち (新しい画像) → 取り直し → 照合のための取得。後ろの 2 つは、原則として、前の行列が空のときだけ。
             // ただし、後ろの 2 つが長く待たされていたら (新しい画像が途切れない・取り直しが途切れない)、小さな枠で順番を回す。
             var later = refetchReady ? _refetchQueue : _verifyQueue;
-            var overdue = lowPriorityOpen ? LongestWaitingLowPriority(refetchReady) : null;
+            var overdue = lowPriorityOpen ? LongestWaitingLowPriority(refetchReady, held) : null;
             if (overdue is not null && now - overdue.QueuedAt < ToTicks(LowPriorityWaitLimit))
             {
                 overdue = null;
             }
 
             bool lowPriority;
-            if (_queue.Count > 0)
+            if (hasNormal)
             {
                 // 新しい画像が残っている。長く待っている急がない転送があれば、LowPriorityTurn 回に 1 回だけ、そちらを取り出す。
                 lowPriority = overdue is not null && ++_normalDequeues % LowPriorityTurn == 0;
-                file = lowPriority ? overdue! : Pick();
+                file = lowPriority ? overdue! : Pick(held);
             }
             else
             {
                 // 新しい画像は無い。取り直しが続いていても、長く待っている照合があれば、VerificationTurn 回に 1 回は、そちらを取り出す。
                 lowPriority = true;
                 file = overdue is not null && IsVerification(overdue) && refetchReady && ++_lowPriorityDequeues % VerificationTurn == 0 ? overdue
-                    : _options.TransferOrder == TransferOrder.OldestFirst ? later.Min! : later.Max!;
-            }
-
-            var held = _heldFolders;
-            if (held.Length > 0 && IsUnderAny(file.Name, held))
-            {
-                // 間を空けているフォルダ (読むと続けて接続が切れた) の下のファイルは、転送しない。応答が返らずに時間切れになると、
-                // 接続を張り直すので、ほかの Run の転送まで巻き添えで打ち切られ、次の接続でも同じファイルを先に取り出して、繰り返す
-                // (内容の読み直し・見本読みと同じ。点検の指摘)。ほかの転送待ちから選び、無ければ取り出さない (フォルダを読めるようになってから転送する)。
-                if (NotHeldAlternative(held, refetchReady, lowPriorityOpen) is not { } other)
-                {
-                    file = null!;
-                    queueDwell = default;
-                    sinceObserved = default;
-                    return false;
-                }
-
-                (file, lowPriority) = other;
+                    : FirstOf(later, _options.TransferOrder == TransferOrder.OldestFirst, held)!;
             }
 
             if (lowPriority && file.IsRefetch && _refetchSpaceHeld)
@@ -4148,26 +4142,11 @@ public sealed partial class FileStateTracker
         }
     }
 
-    /// <summary>
-    /// 間を空けているフォルダの下を除いて、次に転送するもの: ふつうの転送待ち (新しい画像) → 取り直し → 照合のための取得の順に、
-    /// それぞれ転送の順序 (古いもの・新しいものを優先) で最初のもの。急がない転送は、同時に行う数に空きがあるときだけ。無ければ null。
-    /// </summary>
-    private (TrackedFile File, bool LowPriority)? NotHeldAlternative(string[] held, bool refetchReady, bool lowPriorityOpen)
-    {
-        var oldestFirst = _options.TransferOrder == TransferOrder.OldestFirst;
-        if (FirstNotHeld(_queue, oldestFirst, held) is { } normal)
-        {
-            return (normal, false);
-        }
-
-        if (!lowPriorityOpen)
-        {
-            return null;
-        }
-
-        var later = (refetchReady ? FirstNotHeld(_refetchQueue, oldestFirst, held) : null) ?? FirstNotHeld(_verifyQueue, oldestFirst, held);
-        return later is null ? null : (later, true);
-    }
+    /// <summary>行列のうち、転送の順序 (<paramref name="ascending"/> なら古い方から) で最初のもの。間を空けているフォルダの下は飛ばす。無ければ null。</summary>
+    private static TrackedFile? FirstOf(SortedSet<TrackedFile> queue, bool ascending, string[] held) =>
+        queue.Count == 0 ? null
+        : held.Length == 0 ? (ascending ? queue.Min : queue.Max)
+        : FirstNotHeld(queue, ascending, held);
 
     /// <summary>行列のうち、間を空けているフォルダの下でない最初のもの (<paramref name="ascending"/> なら古い方から)。</summary>
     private static TrackedFile? FirstNotHeld(SortedSet<TrackedFile> queue, bool ascending, string[] held)
@@ -4194,25 +4173,27 @@ public sealed partial class FileStateTracker
         }
     }
 
-    private TrackedFile Pick()
+    private TrackedFile Pick(string[] held)
     {
         if (_options.TransferOrder == TransferOrder.OldestFirst)
         {
-            return _queue.Min!;
+            return FirstOf(_queue, ascending: true, held)!;
         }
 
-        if (++_dequeueCounter % FairShare == 0 && LongestWaiting(liveOnly: false) is { } waiting)
+        if (++_dequeueCounter % FairShare == 0 && LongestWaiting(liveOnly: false, held) is { } waiting)
         {
             // 公平枠: 転送できるようになってから最も長く待っているもの。
             // (更新日時の最も古いものではない — 古い日時のファイルが後から次々に現れても、先に待っていたものを救える。)
             return waiting;
         }
 
-        return _queue.Max!;
+        return FirstOf(_queue, ascending: false, held)!;
     }
 
-    /// <summary>転送待ちの中で、最も長く待っているもの。行列から外れた古い記録は、先頭から捨てながら探す。</summary>
-    private TrackedFile? LongestWaiting(bool liveOnly)
+    /// <summary>
+    /// 転送待ちの中で、最も長く待っているもの (<paramref name="held"/> の下は飛ばす)。行列から外れた古い記録は、先頭から捨てながら探す。
+    /// </summary>
+    private TrackedFile? LongestWaiting(bool liveOnly, string[]? held = null)
     {
         while (_arrival.First is { } head && !(head.Value.File.State == FileState.Queued && head.Value.File.QueueToken == head.Value.Token))
         {
@@ -4222,7 +4203,8 @@ public sealed partial class FileStateTracker
         for (var node = _arrival.First; node is not null; node = node.Next)
         {
             var (file, token) = node.Value;
-            if (file.State == FileState.Queued && file.QueueToken == token && (!liveOnly || !file.IsBacklog))
+            if (file.State == FileState.Queued && file.QueueToken == token && (!liveOnly || !file.IsBacklog)
+                && (held is not { Length: > 0 } || !IsUnderAny(file.Name, held)))
             {
                 return file;
             }

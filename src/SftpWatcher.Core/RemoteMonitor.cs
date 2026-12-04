@@ -1154,8 +1154,10 @@ internal sealed partial class RemoteMonitor
                     if (walk.Probes >= MaxFolderProbes)
                     {
                         // 順番待ち。読めないフォルダには数えない。ただし、前に確かめられなかった項目は、確かめ直せるまで数え続ける (codex2 m3 B)。
+                        // 前にフォルダと分かった項目 (確かめた記録か、取得の履歴にその下のファイルがある) も数える: 中を読めていないので、
+                        // 緑にしない (再開した直後の確かめ直しの間と、確かめる数の上限を毎回ほかの項目が使い切るとき。codex2 m5 B)。
                         walk.Unsure.Add(item.Folder);
-                        if (!_unsureFolders.ContainsKey(item.Folder))
+                        if (!_unsureFolders.ContainsKey(item.Folder) && !_knownFolders.Contains(item.Folder) && !HadFilesUnder(item.Folder, walk))
                         {
                             walk.Uncounted.Add(item.Folder);
                         }
@@ -1200,11 +1202,14 @@ internal sealed partial class RemoteMonitor
                     // LSTAT でも種別が分からない。リンクの先の下では、フォルダとして開いて確かめない (リンクなら、その先へ入ってしまう)。
                     // サーバーが答えないだけで、ファイルのことが多い。読めないフォルダには数えない (数えると、黄色が消えなくなる)。
                     // ただし、前にフォルダと確かめた項目と、取得の履歴にその下のファイルがある項目は数える (中へ入れないまま、緑に戻らないように。
-                    // 再開すると前の確かめは消えるので、履歴で補う。codex2 m3・m4 B)。LSTAT は接続が切れずに答えたので、続けて切れた記録は消す。
-                    FolderDropCleared(item.Folder);
+                    // 再開すると前の確かめは消えるので、履歴で補う。codex2 m3・m4 B)。
                     walk.Unsure.Add(item.Folder);
                     if (!_knownFolders.Contains(item.Folder) && !HadFilesUnder(item.Folder, walk))
                     {
+                        // ファイルのことが多い。LSTAT は接続が切れずに答え、中は読まないので、続けて切れた記録は消す (残すと、離れた 2 回の切断で
+                        // 「読めないフォルダ」に数え続ける)。前にフォルダと分かった項目は、消さない: 中を読めるまで間を空けたままにして、
+                        // その下の転送も選ばない (読まないまま外すと、その下の転送でまた切れて、ほかの Run の転送まで打ち切る。codex2 m5 B)。
+                        FolderDropCleared(item.Folder);
                         walk.Uncounted.Add(item.Folder);
                     }
 

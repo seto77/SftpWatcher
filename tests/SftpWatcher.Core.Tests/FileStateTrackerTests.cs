@@ -197,6 +197,36 @@ public sealed class FileStateTrackerTests : IDisposable
         Assert.Equal(names.Length, taken.Count + rest.Count);
     }
 
+    [Fact]
+    public void 新しいもの優先の公平枠は_間を空けているフォルダの下を飛ばし_次に長く待っているものを取る()
+    {
+        // 公平枠 (4 回に 1 回、最も長く待っているもの) が、間を空けているフォルダの下のファイルで塞がると、代わりに最も新しいものを取り、
+        // ほかに長く待っているものが、いつまでも取られなかった (codex2 m5 B)。間を空けているものを除いて、いつもの順番を当てる。
+        var tracker = Create(o => o with { TransferOrder = TransferOrder.NewestFirst });
+        void Queue(string name, int seconds)
+        {
+            tracker.Observe(File(name, 100, seconds), ++_scan);
+            _time.Advance(TimeSpan.FromSeconds(2));
+            tracker.Observe(File(name, 100, seconds), ++_scan);
+        }
+
+        Queue("100001/a.img", 1); // 最も長く待つ (間を空けているフォルダの下)
+        Queue("100002/b.img", 2); // 次に長く待つ
+        for (var i = 0; i < 8; i++)
+        {
+            Queue($"100003/n{i}.img", 100 + i);
+        }
+
+        tracker.SetHeldFolders(["100001"]);
+        var taken = new List<string>();
+        for (var i = 0; i < 4 && tracker.TryDequeue(out var file, out _, out _); i++)
+        {
+            taken.Add(file.Name);
+        }
+
+        Assert.Equal(["100003/n7.img", "100003/n6.img", "100003/n5.img", "100002/b.img"], taken);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -2211,6 +2211,56 @@ public sealed class AutoRefetchTests : IDisposable
     }
 
     [Fact]
+    public void 長く待った急がない転送の順番は_間を空けているフォルダの下を飛ばして_次に長く待っているものに回す()
+    {
+        // 最も長く待っている照合が、間を空けているフォルダ (読むと続けて接続が切れた) の下にある。順番を譲る枠をそれで塞ぐと、代わりに
+        // 新しい画像を取り、ほかの Run の照合がいつまでも待っていた (codex2 m5 B)。間を空けているものを除いて、いつもの順番を当てる。
+        string[] lows = ["100001/low.img", "100002/low.img"];
+        foreach (var name in lows)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(_dir.File(name))!);
+            SeedOtherSource(name, FakeRemote.ContentFor(name, 100), T0.AddDays(-2));
+        }
+
+        var tracker = CreateTracker(o => o with { TransferConcurrency = 4 });
+        tracker.CompleteScan(++_scan);
+        foreach (var name in lows)
+        {
+            var low = new RemoteEntry(name, 100, T0.AddDays(-2), RemoteEntryKind.File);
+            tracker.Observe(low, ++_scan);
+            _time.Advance(TimeSpan.FromSeconds(3));
+            tracker.Observe(low, ++_scan);
+        }
+
+        Assert.Equal(2, tracker.GetCounts().Queued);
+        tracker.SetHeldFolders(["100001"]);
+
+        // 新しい画像が 3 秒に 1 枚現れ続け、転送待ちには、いつも 2 枚以上が残っている (転送が追いついていない)。
+        var next = 0;
+        void Arrive()
+        {
+            var entry = Entry($"n{next:D4}.img", 100, 1000 + next++);
+            tracker.Observe(entry, ++_scan);
+            _time.Advance(TimeSpan.FromSeconds(3));
+            tracker.Observe(entry, ++_scan);
+        }
+
+        Arrive();
+        Arrive();
+        var taken = new List<string>();
+        for (var i = 0; i < 300 && !taken.Contains("100002/low.img"); i++)
+        {
+            Arrive();
+            Assert.True(tracker.TryDequeue(out var file, out _, out _));
+            taken.Add(file.Name);
+            tracker.MarkCompleted(file, _dir.File(file.Name));
+        }
+
+        Assert.DoesNotContain("100001/low.img", taken);
+        Assert.InRange(taken.IndexOf("100002/low.img"), 90, 120);
+    }
+
+    [Fact]
     public void 取り直しが途切れなくても_長く待った照合に_順番を回す()
     {
         SeedOtherSource("v.img", FakeRemote.ContentFor("v.img", 100), T0.AddDays(-2));
