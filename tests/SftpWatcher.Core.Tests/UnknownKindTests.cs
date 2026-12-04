@@ -205,15 +205,17 @@ public sealed class UnknownKindTests : IDisposable
     }
 
     [Fact]
-    public async Task 中へ入るフォルダの数の上限に当たる走査でも_後に回した項目を確かめ_名前順で前のRunを次の走査で読む()
+    public async Task 中へ入るフォルダの数の上限に当たる走査でも_後に回した項目を確かめ_いちばん新しいRunを次の走査で読む()
     {
-        // 種別を返さない機器で、中へ入るフォルダの数の上限を 1 にし、Run のフォルダを 3 個置く。名前順で先頭の Run だけ、最初の LSTAT が
-        // 権限で失敗し、その後は答える。確かめ直しを後に回したまま、上限で走査を打ち切ると、先頭の Run を確かめ直せず、名前順で前なのに、
-        // いつまでも読まなかった (codex2 m9 B)。上限に達した後も、後に回した項目は確かめ、フォルダと分かれば、次の走査で名前の順に入る。
+        // 種別を返さない機器で、中へ入るフォルダの数の上限を 1 にし、Run のフォルダを 3 個置く。いちばん新しい 0001 だけ、最初の LSTAT が
+        // 権限で失敗し、その後は答える。確かめ直しを後に回したまま、上限で走査を打ち切ると、0001 を確かめ直せず、いつまでも読まなかった
+        // (codex2 m9 B)。上限に達した後も、後に回した項目は確かめ、フォルダと分かれば、次の走査で入る (上限を超える分は古いものから外すので、
+        // いちばん新しい 0001 は外さない。0.3.6)。
         var remote = new FakeRemote { Root = "/data/run1", FolderKind = RemoteEntryKind.Unknown };
         remote.Put("0001/data.img", 100);
         remote.Put("0002/data.img", 100);
         remote.Put("0003/data.img", 100);
+        remote.SetFolderModified("0001", DateTime.UtcNow.AddDays(1));
         remote.SetAttributesUnreadable("0001", true);
         var options = Options();
         var (tracker, monitor) = Create(options);
@@ -224,7 +226,7 @@ public sealed class UnknownKindTests : IDisposable
         Assert.False(tracker.IsTracked("0001/data.img"));
         Assert.True(tracker.IsTracked("0002/data.img"));
 
-        // 答えるようになる。確かめ直す時刻 (1 分後) の走査で確かめ直し、次の走査で、名前順で先頭の 0001 を読む。
+        // 答えるようになる。確かめ直す時刻 (1 分後) の走査で確かめ直し、次の走査で、いちばん新しい 0001 を読む。
         remote.SetAttributesUnreadable("0001", false);
         for (var scan = 0; scan < 3 && !tracker.IsTracked("0001/data.img"); scan++)
         {
@@ -232,7 +234,7 @@ public sealed class UnknownKindTests : IDisposable
             await monitor.ScanOnceAsync(session, default);
         }
 
-        Assert.True(tracker.IsTracked("0001/data.img"), "名前順で先頭の Run を読む");
+        Assert.True(tracker.IsTracked("0001/data.img"), "いちばん新しい Run を読む");
     }
 
     [Fact]

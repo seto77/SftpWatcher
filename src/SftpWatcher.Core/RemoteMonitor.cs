@@ -417,6 +417,31 @@ internal sealed partial class RemoteMonitor
         /// </summary>
         public long? SeenSeq;
 
+        /// <summary>
+        /// 読む順の列 (pending・late) にある項目のうち、種別やリンクの先をまだ確かめていないもの (<see cref="IsUnsure"/>) の数。
+        /// 数の上限の枠には数えない (たいていはファイルか、入らないリンク。数えると、そのぶん Run のフォルダを外す。codex2 f3 A)。
+        /// </summary>
+        public int QueuedUnsure;
+
+        /// <summary>列に入れる (<see cref="QueuedUnsure"/> を数える)。</summary>
+        public void Queue(Queue<FolderItem> queue, in FolderItem item)
+        {
+            queue.Enqueue(item);
+            if (IsUnsure(item))
+            {
+                QueuedUnsure++;
+            }
+        }
+
+        /// <summary>列から取り出した (<see cref="QueuedUnsure"/> を数え直す)。</summary>
+        public void Took(in FolderItem item)
+        {
+            if (IsUnsure(item))
+            {
+                QueuedUnsure--;
+            }
+        }
+
         /// <summary>数の上限 (<see cref="RemoteFolders.MaxFolders"/>) のために入らなかったサブフォルダ。その下の名前も、消えたとはみなさない。</summary>
         public List<string> NotEntered { get; } = [];
 
@@ -794,7 +819,7 @@ internal sealed partial class RemoteMonitor
             if (walk.LinkProbes < MaxFolderProbes)
             {
                 walk.LinkProbes++;
-                pending.Enqueue(item);
+                walk.Queue(pending, item);
             }
             else
             {
@@ -1097,6 +1122,7 @@ internal sealed partial class RemoteMonitor
         // 変わっていないフォルダを省く判断の材料にする、中の名前 (名前ごとの要約。フォルダごとに使い回す)。
         var names = new List<ulong>();
         var batch = new List<FolderItem>();
+        var batchNames = new HashSet<string>(StringComparer.Ordinal);
         var rootCount = 0;
         string? newestFolder = null;
         var newestTime = DateTime.MinValue;
@@ -1144,9 +1170,14 @@ internal sealed partial class RemoteMonitor
             var together = false;
             if (pending.TryDequeue(out var item))
             {
+                walk.Took(item);
                 together = walk.Ahead is { } window && CanReadAhead(item, window, walk.ScanId);
             }
-            else if (!late.TryDequeue(out item))
+            else if (late.TryDequeue(out item))
+            {
+                walk.Took(item);
+            }
+            else
             {
                 if (walk.LinkChecks.Count > 0 && !walk.Full)
                 {
@@ -1328,11 +1359,12 @@ internal sealed partial class RemoteMonitor
                     walk.Full = true;
                     var rest = pending.ToArray();
                     pending.Clear();
+                    walk.QueuedUnsure = 0;
                     foreach (var next in rest)
                     {
                         if (next.Probe && !next.Link && !(next.UnderLink && _knownFolders.Contains(next.Folder)))
                         {
-                            pending.Enqueue(next);
+                            walk.Queue(pending, next);
                         }
                         else
                         {
@@ -1349,6 +1381,7 @@ internal sealed partial class RemoteMonitor
                     }
 
                     late.Clear();
+                    walk.QueuedUnsure = pending.Count;
                     while (walk.Skip is { } left && left.Due.TryDequeue(out var skipped, out _))
                     {
                         walk.NotEntered.Add(skipped.Folder);
@@ -1608,8 +1641,16 @@ internal sealed partial class RemoteMonitor
             }
 
             batch.Clear();
+            batchNames.Clear();
             foreach (var item in found.OrderBy(f => f.Folder, StringComparer.Ordinal))
             {
+                if (!batchNames.Add(item.Folder))
+                {
+                    // 同じ名前を一覧で 2 回返す機器がある。1 回だけ読む (2 回読むと、数の上限に 2 つと数え、入らなかったフォルダとして黄色に出しえた。
+                    // codex2 f3 A)。
+                    continue;
+                }
+
                 if (RemoteFolders.DepthOf(item.Folder) >= RemoteFolders.MaxDepth)
                 {
                     walk.TooDeep.Add(item.Folder);
@@ -1643,26 +1684,27 @@ internal sealed partial class RemoteMonitor
 
         void ExcludeOldest()
         {
-            // 列に入れた分 (読む・後回し・順繰りの読み直し) も、上限に数える。
-            var room = FolderLimit - (walk.Folders + walk.Skipped.Count + walk.Unreadable.Count + pending.Count + late.Count + (walk.Skip?.Due.Count ?? 0));
+            // 列に入れた分 (読む・後回し・順繰りの読み直し) も、上限に数える。ただし、種別やリンクの先をまだ確かめていない項目は数えない
+            // (たいていはファイルか、入らないリンク。数えると、別の親の下でも、そのぶん Run のフォルダを外す。codex2 f3 A)。
+            var queued = pending.Count + late.Count - walk.QueuedUnsure + (walk.Skip?.Due.Count ?? 0);
+            var room = FolderLimit - (walk.Folders + walk.Skipped.Count + walk.Unreadable.Count + queued);
             if (batch.Count <= room)
             {
                 return;
             }
 
-            // 外すのは、種別がフォルダと分かっている項目だけ。種別を確かめる項目とリンクは、確かめる前には外さない (外すと、ファイルだった項目を
+            // 外すのは、フォルダと分かっている項目だけ。種別を確かめる項目とリンクは、確かめる前には外さない (外すと、ファイルだった項目を
             // 入らなかったフォルダに数え、黄色が消えない。codex2 m8 B)。それらの枠は空けておかない (たいていはファイルか、入らないリンク。
             // 空けておくと、そのぶん Run のフォルダを外す)。フォルダと分かって枠が足りなければ、これまでどおり、上限に当たったところで入らない。
-            var plain = batch.Count(static item => item.Plain && !item.Link);
+            // 同じ日時なら、名前の大きい方を新しいとみなす (番号の名前の Run。省く判断の「新しい方から 8 個」と同じ並び)。
             var keep = Math.Max(0, room);
-            if (plain <= keep)
+            if (batch.Count(static item => !IsUnsure(item)) <= keep)
             {
                 return;
             }
 
-            // 同じ日時なら、名前の大きい方を新しいとみなす (番号の名前の Run。省く判断の「新しい方から 8 個」と同じ並び)。
             var excluded = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var item in batch.Where(static item => item.Plain && !item.Link)
+            foreach (var item in batch.Where(static item => !IsUnsure(item))
                          .OrderByDescending(static item => item.Modified).ThenByDescending(static item => item.Folder, StringComparer.Ordinal).Skip(keep))
             {
                 excluded.Add(item.Folder);
@@ -1672,6 +1714,9 @@ internal sealed partial class RemoteMonitor
             batch.RemoveAll(item => excluded.Contains(item.Folder));
         }
     }
+
+    /// <summary>種別やリンクの先を、まだ確かめていない項目か (数の上限の枠に数えず、上限を超えても、確かめる前には外さない)。</summary>
+    private static bool IsUnsure(in FolderItem item) => item.Probe || item.Link;
 
     /// <summary>サブフォルダを読めなかった。</summary>
     /// <param name="notFolder">
@@ -1818,7 +1863,7 @@ internal sealed partial class RemoteMonitor
             if (inThisScan)
             {
                 walk.Probes++;
-                pending.Enqueue(item with { Taken = true });
+                walk.Queue(pending, item with { Taken = true });
             }
             else
             {
@@ -2583,6 +2628,9 @@ internal sealed partial class RemoteMonitor
 
         // 「追跡を外したフォルダ」の印の、いまの通し番号 (この後で付いた印は、この走査の終わりには消さない)。BeginFolderSkip より前に控える。
         var dirtySeq = _tracker.DirtyFolderSeq;
+
+        // 前の走査の間に追跡を外した名前の記録を捨てる (先に受けた一覧の守り。この走査の一覧は、どれもこの後に読み始める)。
+        _tracker.BeginListing();
         var walk = new TreeWalk { Skip = BeginFolderSkip(scanId), ScanId = scanId };
         _metrics.ScanStarted();
 
@@ -2632,7 +2680,12 @@ internal sealed partial class RemoteMonitor
                     matched++;
                     linkCount++;
                     _metrics.ScanProgressed(matched);
-                    if (_tracker.DeferUnresolvedLink(entry.Name, scanId))
+                    if (_tracker.SeenAfterChange(entry.Name, scanId, walk.SeenSeq))
+                    {
+                        // 同時に読んで先に受けた一覧で、読み始めた後に追跡が変わった (転送を終えた、など)。リンクの項目も当てはめず、
+                        // 名前が見えたことだけを使う (通常のファイルの Observe と同じ守り。codex2 f3 B)。
+                    }
+                    else if (_tracker.DeferUnresolvedLink(entry.Name, scanId))
                     {
                         (deferredLinks ??= new(StringComparer.Ordinal)).Add(entry.Name);
                     }

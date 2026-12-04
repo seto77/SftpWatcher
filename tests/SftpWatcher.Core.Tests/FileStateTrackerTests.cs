@@ -363,6 +363,59 @@ public sealed class FileStateTrackerTests : IDisposable
     }
 
     [Fact]
+    public void 先に受けた一覧で当てはめなかった名前も_同じ走査の後の観測では属性を当てる()
+    {
+        // 当てはめなかったときに「属性を当てた」印を付けると、同じ走査の後の観測 (種別の分からない項目の LSTAT など) で、新しい属性を
+        // 2 回目の観測として捨てていた (codex2 f3 B)。
+        var tracker = Create();
+        tracker.Observe(File("b.img", 100), scanId: 1);
+        var began = TrackedFile.ChangeSeqNow;
+        tracker.Observe(File("b.img", 150, 3), scanId: 2); // 読み始めた後に、新しい大きさを見た
+        _time.Advance(TimeSpan.FromSeconds(2));
+        Assert.Equal(ObserveOutcome.None, tracker.Observe(File("b.img", 100), scanId: 3, seenSeq: began));
+        Assert.Equal(ObserveOutcome.Queued, tracker.Observe(File("b.img", 150, 3), scanId: 3));
+    }
+
+    [Fact]
+    public void 先に受けた一覧に残っていても_読み始めた後に追跡を外した名前は_戻さない()
+    {
+        // 一覧を読み始めた後で、転送しようとしたら消えていた (追跡を外した)。先に受けた一覧に名前が残っていても、新しく見つけたことにしない
+        // (codex2 f3 B)。後の観測 (新しい一覧) では、これまでどおり見つける。
+        var tracker = Create();
+        tracker.Observe(File("a.img", 100), scanId: 1);
+        _time.Advance(TimeSpan.FromSeconds(2));
+        tracker.Observe(File("a.img", 100), scanId: 2);
+        Assert.True(tracker.TryDequeue(out var file, out _, out _));
+        var began = TrackedFile.ChangeSeqNow;
+        tracker.MarkGone(file);
+        Assert.False(tracker.IsTracked("a.img"));
+
+        Assert.Equal(ObserveOutcome.None, tracker.Observe(File("a.img", 100), scanId: 3, seenSeq: began));
+        Assert.False(tracker.IsTracked("a.img"));
+
+        // 外した名前の記録は、次の走査の始めに捨てる (その走査の一覧は、どれも後で読み始める)。その後は、これまでどおり見つける。
+        tracker.BeginListing();
+        Assert.Equal(ObserveOutcome.Discovered, tracker.Observe(File("a.img", 100), scanId: 4, seenSeq: began));
+        Assert.True(tracker.IsTracked("a.img"));
+    }
+
+    [Fact]
+    public void 先に受けた一覧のリンクの項目も_読み始めた後に変わった追跡には当てはめない()
+    {
+        var tracker = Create();
+        tracker.Observe(File("b.img", 100), scanId: 1);
+        var began = TrackedFile.ChangeSeqNow;
+        Assert.False(tracker.SeenAfterChange("b.img", 2, began)); // 変わっていない: これまでどおり当てはめる
+        Assert.False(tracker.SeenAfterChange("b.img", 2, null)); // 先に受けた一覧ではない
+        tracker.Observe(File("b.img", 150, 3), scanId: 2);
+        Assert.True(tracker.SeenAfterChange("b.img", 3, began));
+
+        // 名前が見えたことは使う: 走査 3 を最後まで終えても、消えたとはみなさない。
+        Assert.Equal(0, tracker.CompleteScan(3));
+        Assert.Equal(1, tracker.GetCounts().Stabilizing);
+    }
+
+    [Fact]
     public void 危ない名前と保存先の衝突は要確認にして転送しない()
     {
         System.IO.File.WriteAllBytes(_dir.File("exists.img"), new byte[5]);

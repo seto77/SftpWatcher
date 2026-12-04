@@ -1905,6 +1905,43 @@ public sealed class FolderSkipTests : IDisposable
     }
 
     [Fact]
+    public async Task フォルダが多すぎて外すときも_一覧に同じ名前が2回出たフォルダは_1つに数える()
+    {
+        // 同じ名前を 2 回返す機器がある。上限は 2 個で、フォルダは 2 個 (上限ちょうど)。古い方の名前が一覧に 2 回出ても、2 個とも読む
+        // (名前ごとに数えないと、上限を超えるとみなし、2 回目を外すときに、残すはずの 1 回目まで外していた。codex2 f3 A)。
+        _remote.Put("100001/a.img", 100);
+        _time.Advance(TimeSpan.FromSeconds(10));
+        _remote.Put("100002/a.img", 100);
+        _remote.ListingEntries = entries => entries.Concat(entries.Where(static e => e.Name == "100001").ToList());
+        var rig = await CreateAsync();
+        rig.Monitor.FolderLimit = 2;
+        await Scan(rig);
+        Assert.True(_remote.ListingsOf("100001") >= 1);
+        Assert.Equal(1, _remote.ListingsOf("100002"));
+        Assert.Equal(2, rig.Tracker.GetCounts().Pending);
+        Assert.False(_log.Contains("サブフォルダが多すぎる"));
+    }
+
+    [Fact]
+    public async Task フォルダが多すぎるか決めるときに_種別をまだ確かめていない項目の枠は空けておかない()
+    {
+        // 上限は 2 個。取得元の直下に、実験のフォルダ P (中に Run が 1 個) と、一覧では種別の分からない項目 zz.dat (実はファイル)。
+        // P を先に読む (新しい)。P の下の Run を足すとき、まだ確かめていない zz.dat の枠を空けておくと、Run を外していた
+        // (zz.dat がファイルと分かっても、外した Run は読み直さない。codex2 f3 A)。
+        _remote.Put("zz.dat", 10, _time.GetUtcNow().UtcDateTime);
+        _time.Advance(TimeSpan.FromSeconds(10));
+        _remote.Put("P/100001/a.img", 100);
+        _remote.ListingEntries = entries => entries.Select(static e => e.Name == "zz.dat" ? e with { Kind = RemoteEntryKind.Unknown } : e).ToList();
+        var rig = await CreateAsync(Options() with { FilePattern = "*.img" });
+        rig.Monitor.FolderLimit = 2;
+        await Scan(rig);
+        Assert.Equal(1, _remote.ListingsOf("P/100001"));
+        Assert.True(rig.Tracker.IsTracked("P/100001/a.img"));
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
+        Assert.False(_log.Contains("サブフォルダが多すぎる"));
+    }
+
+    [Fact]
     public async Task 順繰りの読み直しで接続が切れたら_次の走査は読み直しを休んで_最後まで終わる()
     {
         _remote.Put("100001/hang1.img", 100);

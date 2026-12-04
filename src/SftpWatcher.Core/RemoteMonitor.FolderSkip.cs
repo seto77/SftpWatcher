@@ -455,7 +455,7 @@ internal sealed partial class RemoteMonitor
         switch (DropHoldOf(item.Folder))
         {
             case DropHold.None:
-                pending.Enqueue(item);
+                walk.Queue(pending, item);
                 break;
 
             case DropHold.Held:
@@ -472,11 +472,11 @@ internal sealed partial class RemoteMonitor
                 {
                     // 前の走査で、ほかのフォルダの後に回していたために、中へ入るフォルダの数の上限で入れなかった。この走査では、後に回さずに
                     // 読む順で読む (後に回すと、上限に当たる走査では、名前順で前でも、いつまでも読まれない。また切れたら、また間を空ける。codex2 m10 B)。
-                    pending.Enqueue(item);
+                    walk.Queue(pending, item);
                 }
                 else
                 {
-                    late.Enqueue(item);
+                    walk.Queue(late, item);
                 }
 
                 break;

@@ -83,7 +83,10 @@ public sealed class TrackedFile
     /// </summary>
     internal long ChangeSeq { get; private set; }
 
-    private void Touch() => ChangeSeq = Interlocked.Increment(ref s_changeSeq);
+    private void Touch() => ChangeSeq = NextChangeSeq();
+
+    /// <summary>通し番号を 1 つ進めて返す (追跡を外したときの記録にも使う。<see cref="FileStateTracker"/> の _forgottenAt)。</summary>
+    internal static long NextChangeSeq() => Interlocked.Increment(ref s_changeSeq);
 
     /// <summary>要確認・再試行待ちになった理由。</summary>
     public string? Problem { get; internal set; }
@@ -1061,6 +1064,58 @@ public sealed partial class FileStateTracker
         }
     }
 
+    /// <summary>
+    /// 先に受けた一覧 (読み始めたときの通し番号 <paramref name="readSeq"/>) を、この名前に当てはめてはいけないか (鍵の中で呼ぶ)。
+    /// 読み始めた後で、この追跡が変わった (状態・覚えている大きさと日時・リンクかどうか): 一覧の大きさ・日時・種別は、それより古いので
+    /// 当てはめない (当てはめると、例えば取得を終えたファイルに、取得前の大きさを「取得後に変わった」として記録しうる。codex2 f2 B)。
+    /// 名前が見えたことだけを使う (この走査の終わりに、消えたとはみなさない)。属性を当てた印 (LastAttributeScan) は付けない
+    /// (同じ走査の後の観測で、新しい属性を当てられるように。codex2 f3 B)。個別の確認の引換券も古くしない (一覧の方が古いので)。
+    /// 読み始めた後で、この名前の追跡を外した (消えたと分かった): 一覧に残っていても、追跡に戻さない (codex2 f3 B)。
+    /// </summary>
+    private bool StaleFor(string name, long readSeq, long scanId)
+    {
+        if (_files.TryGetValue(name, out var changed))
+        {
+            if (changed.ChangeSeq <= readSeq)
+            {
+                return false;
+            }
+
+            changed.LastSeenScan = scanId;
+            return true;
+        }
+
+        return _forgottenAt.TryGetValue(name, out var forgotten) && forgotten > readSeq;
+    }
+
+    /// <summary>
+    /// 先に受けた一覧の、リンクの項目 (<paramref name="readSeq"/> は読み始めたときの通し番号。null なら先に受けた一覧ではない) を当てはめてはいけないか。
+    /// 当てはめてはいけなければ、名前が見えたことだけを使う (通常のファイルの <see cref="Observe"/> と同じ守り。codex2 f3 B)。
+    /// </summary>
+    internal bool SeenAfterChange(string name, long scanId, long? readSeq)
+    {
+        if (readSeq is not { } seq)
+        {
+            return false;
+        }
+
+        lock (_gate)
+        {
+            return StaleFor(name, seq, scanId);
+        }
+    }
+
+    /// <summary>
+    /// 走査を始める。前の走査の間に追跡を外した名前の記録 (<see cref="StaleFor"/>) を捨てる (この走査の一覧は、どれもこの後に読み始めるので要らない)。
+    /// </summary>
+    internal void BeginListing()
+    {
+        lock (_gate)
+        {
+            _forgottenAt.Clear();
+        }
+    }
+
     private ObserveOutcome ObserveCore(in RemoteEntry entry, long scanId, bool viaLink, string route, long? seenAt, long? seenSeq)
     {
         var now = _time.GetTimestamp();
@@ -1082,16 +1137,8 @@ public sealed partial class FileStateTracker
     private ObserveOutcome ObserveLocked(in RemoteEntry entry, long scanId, bool viaLink, long now, long seen, long? seenSeq)
     {
         {
-            if (seenSeq is { } readSeq && _files.TryGetValue(entry.Name, out var changed) && changed.ChangeSeq > readSeq)
+            if (seenSeq is { } readSeq && StaleFor(entry.Name, readSeq, scanId))
             {
-                // 先に受けた一覧を読み始めた後で、この追跡が変わった。一覧の大きさ・日時・種別は、それより古いので当てはめない
-                // (当てはめると、例えば取得を終えたファイルに、取得前の大きさを「取得後に変わった」として記録しうる)。名前が見えたことだけを使う。
-                if (changed.LastAttributeScan != scanId)
-                {
-                    changed.LastSeenScan = scanId;
-                    changed.LastAttributeScan = scanId;
-                }
-
                 return ObserveOutcome.None;
             }
 
@@ -1747,6 +1794,10 @@ public sealed partial class FileStateTracker
     // 外した後に始めた走査で、そのフォルダの中を最後まで読めるまで、毎回読ませる (BusyFolders)。時間では切らない: 次の走査が
     // 何分も後になることがある (走査の間隔の設定・つなぎ直しの待ち・長い走査。codex2 k1 B3)。
     private readonly Dictionary<string, long> _dirtyFolders = new(StringComparer.Ordinal);
+
+    // この走査の間に追跡を外した名前と、外したときの通し番号 (TrackedFile.ChangeSeq と同じ数え方)。同時に読んで先に受けた一覧に、
+    // 外した名前が残っていても、追跡に戻さない (StaleFor)。走査の始めに捨てる (BeginListing)。
+    private readonly Dictionary<string, long> _forgottenAt = new(StringComparer.Ordinal);
     private long _dirtySeq;
 
     /// <summary>サブフォルダの中の名前の追跡を外した。そのフォルダを、中を読み直すまで毎回読ませる (鍵の中で呼ぶ)。</summary>
@@ -3938,6 +3989,7 @@ public sealed partial class FileStateTracker
         }
 
         _files.Remove(file.Name);
+        _forgottenAt[file.Name] = TrackedFile.NextChangeSeq();
         _changed.Remove(file);
         _autoRefetchPending.Remove(file);
         _autoRefetchActive.Remove(file);
