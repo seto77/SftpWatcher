@@ -163,9 +163,12 @@ internal sealed partial class RemoteMonitor
     /// <param name="Rotation">変わっていないが、順繰りの読み直しで読む。</param>
     /// <param name="Link">フォルダを指す (かもしれない) リンク。先の場所を確かめてから入る (RemoteMonitor.cs の LinkLeadsOutsideAsync)。</param>
     /// <param name="UnderLink">リンクの先のフォルダの下にある。その中のリンクには入らない。</param>
-    /// <param name="Reprobe">前にフォルダと分からなかった項目の確かめ直し。確かめる数は、列に入れたときに数えた (RemoteMonitor.cs の TakeReprobes)。</param>
+    /// <param name="Taken">
+    /// 種別を確かめる順番を、後でまとめて決めた (前にフォルダと分からなかった項目の確かめ直しと、上限の近くで後に回した、まだ確かめていない項目)。
+    /// 確かめる数は、列に入れたときに数えた (RemoteMonitor.cs の TakeProbes)。
+    /// </param>
     private readonly record struct FolderItem(
-        string Folder, bool Probe, DateTime Modified, long Size, bool Plain, bool Rotation = false, bool Link = false, bool UnderLink = false, bool Reprobe = false);
+        string Folder, bool Probe, DateTime Modified, long Size, bool Plain, bool Rotation = false, bool Link = false, bool UnderLink = false, bool Taken = false);
 
     /// <summary>1 回の走査の中での、省く判断の材料と数。</summary>
     private sealed class FolderPass(long scanId, HashSet<string>? busy, TimeSpan rotationBudget)

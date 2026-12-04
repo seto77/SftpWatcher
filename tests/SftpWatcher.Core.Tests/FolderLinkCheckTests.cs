@@ -483,7 +483,7 @@ public sealed class FolderLinkCheckTests : IDisposable
     public async Task 種別を省くサーバーで_確かめ直しは_時期の古いものから回す()
     {
         // リンクの先の下に、種別の答えの無い項目が 3,000 個ある。新しい Run を確かめた最初の LSTAT だけ、種別を答えなかった。
-        // 確かめ直しを時期の新しいものから回すと、毎回、少し前に確かめ直した項目で上限を使い、最初に答えなかった Run の確かめ直しに、
+        // 確かめ直しを時期の新しいものから回すと、毎回、時期の新しい項目で確かめ直しの数を使い、最初に答えなかった Run の確かめ直しに、
         // いつまでも順番が回らない。時期の古いものから回す (codex2 m7 B)。
         _remote.FolderKind = RemoteEntryKind.Unknown;
         _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
@@ -501,15 +501,108 @@ public sealed class FolderLinkCheckTests : IDisposable
         await Scan(rig);
         Assert.Contains("latest/new", _remote.SelfLookupNames);
 
-        // 走査は 30 秒おき。まだ確かめていない項目を 12 回の走査で確かめ終えた後、確かめ直しは、時期の古い Run から。
+        // 10 秒おきに 2 回走査して、まだ確かめていない項目を確かめる (確かめ直す時期は、走査ごとに 10 秒ずつ後になる)。
         _remote.FolderAttributesUnknown = false;
-        var scans = 1;
-        while (!rig.Tracker.IsTracked("latest/new/a.img"))
+        for (var i = 0; i < 2; i++)
         {
-            Assert.True(++scans <= 14, "確かめ直す時期の古い Run に、順番が回る");
-            _time.Advance(TimeSpan.FromSeconds(25));
+            _time.Advance(TimeSpan.FromSeconds(5));
             await Scan(rig);
         }
+
+        // 間が空き、3 回分の確かめ直しの時期が同時に来る。時期の古い Run から確かめ直す。
+        _time.Advance(TimeSpan.FromSeconds(80));
+        var scans = 0;
+        while (!rig.Tracker.IsTracked("latest/new/a.img"))
+        {
+            Assert.True(++scans <= 2, "確かめ直す時期の古い Run に、順番が回る");
+            await Scan(rig);
+            _time.Advance(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
+    public async Task 種別を省くサーバーで_まだ確かめていない項目が毎回上限の数だけ現れても_一度だけ種別を答えなかったRunを確かめ直して取得する()
+    {
+        // リンクの先の下の新しい Run を確かめた LSTAT が、一度だけ種別を答えなかった。その後、まだ確かめていない項目 (名前が対象に合わない) が、
+        // 走査のたびに確かめる数の上限 (256 個) ずつ新しく現れる。確かめる数を、まだ確かめていない項目が毎回使い切ると、Run の確かめ直しに
+        // 順番が回らず、数えないので緑のまま、いつまでも取得しなかった (codex2 m8 B)。確かめ直しにも、確かめる数を分ける。
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+        _remote.Put(Elsewhere + "/run7/new/a.img", 100);
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        _remote.FolderAttributesUnknown = true;
+        var rig = await CreateAsync();
+        await Scan(rig);
+        Assert.Contains("latest/new", _remote.SelfLookupNames);
+        _remote.FolderAttributesUnknown = false;
+
+        for (var scans = 1; !rig.Tracker.IsTracked("latest/new/a.img"); scans++)
+        {
+            Assert.True(scans <= 3, "確かめ直す時期の後の走査で、Run を確かめ直す");
+
+            // 走査は 30 秒おき。そのたびに、まだ確かめていない項目が上限の数だけ新しく現れる (一覧では、Run より新しい)。
+            for (var i = 0; i < RemoteMonitor.MaxFolderProbes; i++)
+            {
+                var name = $"{Elsewhere}/run7/s{scans}_{i:D3}.dat";
+                _remote.Put(name, FakeRemote.ContentFor(name, 10), _time.GetUtcNow().UtcDateTime);
+            }
+
+            _time.Advance(TimeSpan.FromSeconds(25));
+            _remote.SelfLookupNames.Clear();
+            await Scan(rig);
+
+            // 1 回の走査で確かめる数は、これまでどおり上限まで。順番を待つ新しい項目は、数えない。
+            Assert.True(_remote.SelfLookupNames.Count(n => n.EndsWith(".dat", StringComparison.Ordinal)) <= RemoteMonitor.MaxFolderProbes);
+            Assert.Equal(0, rig.Monitor.UnreadableFolders);
+        }
+
+        await Fetch(rig, 1);
+        AssertFetchedFrom("latest/new/a.img", Elsewhere + "/run7/new/a.img", 100);
+    }
+
+    [Fact]
+    public async Task 種別を省くサーバーで_確かめ直すと毎回確かめられない項目が上限の数だけあっても_時期の後の確かめ直しに順番が回る()
+    {
+        // リンクの先の下に、ファイルと分かった項目が 256 個 (確かめる数の上限と同じ)。確かめ直す時期の後は、その LSTAT が毎回権限で失敗する。
+        // 失敗しても確かめ直す時期を変えずに並べると、走査が 1 分より長くおきのとき、毎回その 256 個が先に来て上限を使い切り、一度だけ種別を
+        // 答えなかった Run (確かめ直す時期が後) に順番が回らなかった (codex2 m8 B)。確かめられなかった試みも、順番に反映する。
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+        for (var i = 0; i < RemoteMonitor.MaxFolderProbes; i++)
+        {
+            var name = $"{Elsewhere}/run7/x{i:D3}.dat";
+            _remote.Put(name, FakeRemote.ContentFor(name, 10), _time.GetUtcNow().UtcDateTime);
+        }
+
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        var rig = await CreateAsync();
+        await Scan(rig);
+
+        // 確かめ直す時期の後。ファイルの LSTAT は、毎回権限で失敗する。新しい Run が現れ、最初の LSTAT だけ種別を答えない。
+        _time.Advance(RemoteMonitor.NotFolderRetry);
+        for (var i = 0; i < RemoteMonitor.MaxFolderProbes; i++)
+        {
+            _remote.SetAttributesUnreadable($"latest/x{i:D3}.dat", true);
+        }
+
+        _remote.Put(Elsewhere + "/run7/new/a.img", 100);
+        _remote.FolderAttributesUnknown = true;
+        _remote.SelfLookupNames.Clear();
+        await Scan(rig);
+        Assert.Contains("latest/new", _remote.SelfLookupNames);
+        _remote.FolderAttributesUnknown = false;
+
+        // 走査は 70 秒おき (確かめられなかった項目の確かめ直しの時刻を、毎回過ぎている)。Run の確かめ直しに順番が回り、取得する。
+        var scans = 0;
+        while (!rig.Tracker.IsTracked("latest/new/a.img"))
+        {
+            Assert.True(++scans <= 2, "確かめ直す時期の後の Run に、順番が回る");
+            _time.Advance(TimeSpan.FromSeconds(65));
+            await Scan(rig);
+        }
+
+        // 確かめられない項目は、数え続ける。
+        Assert.True(rig.Monitor.UnreadableFolders >= RemoteMonitor.MaxFolderProbes - 1);
     }
 
     [Fact]

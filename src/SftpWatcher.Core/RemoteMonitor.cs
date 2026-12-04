@@ -429,10 +429,16 @@ internal sealed partial class RemoteMonitor
         public HashSet<string>? HistoryFolders;
 
         /// <summary>
-        /// 前に確かめてフォルダと分からなかった項目 (ファイルと分かった・リンクの先の下で種別の答えが無かった) のうち、確かめ直す時期の来たもの。
-        /// まだ確かめていない項目を確かめた後で、時期の古いものから、残りの数で確かめ直す (<see cref="TakeReprobes"/>。codex2 m7 B)。
+        /// 前に確かめてフォルダと分からなかった項目 (ファイルと分かった・リンクの先の下で種別の答えが無かった・確かめられなかった) のうち、
+        /// 確かめ直す時期の来たもの。読むと決めたフォルダを読んだ後で、時期の古いものから確かめ直す (<see cref="TakeProbes"/>。codex2 m7・m8 B)。
         /// </summary>
         public List<FolderItem> Reprobes { get; } = [];
+
+        /// <summary>
+        /// まだ確かめていない項目のうち、確かめた数が <see cref="MaxFolderProbes"/> から <see cref="ReprobeShare"/> を引いた数に達した後に来たもの。
+        /// 読むと決めたフォルダを読んだ後で、確かめ直しと分け合って、残りの数で確かめる (<see cref="TakeProbes"/>。codex2 m8 B)。
+        /// </summary>
+        public List<FolderItem> LateProbes { get; } = [];
 
         /// <summary>種別の分からない項目を、フォルダかどうか確かめた数 (1 回の走査の上限 <see cref="MaxFolderProbes"/>)。</summary>
         public int Probes;
@@ -481,18 +487,20 @@ internal sealed partial class RemoteMonitor
 
     // 一覧で種別の分からなかった、対象の名前に合わない項目のうち、フォルダとして読めなかったもの (次にフォルダか試す時刻)。
     // 種別を省くサーバーでも、サブフォルダの中へ入るため。ファイルを毎回フォルダとして開こうとしないよう、間隔を空ける。
-    // 時刻を過ぎたものの確かめ直しは、まだ確かめていない項目の後に回す (TakeReprobes。codex2 m7 B)。
+    // 時刻を過ぎたものの確かめ直しは、まだ確かめていない項目の後に回す (TakeProbes。codex2 m7 B)。
     private readonly Dictionary<string, long> _notFolders = new(StringComparer.Ordinal);
     internal static readonly TimeSpan NotFolderRetry = TimeSpan.FromMinutes(10);
 
     // リンクの先の下で、LSTAT でも種別の分からなかった項目 (前にフォルダと分かったものを除く。ファイルのことが多い) と、その LSTAT の時刻。
     // 中へは入らない。候補からは外さず (その下の取得待ちを、消えたとはみなさない。codex2 m7 A)、確かめ直しは UnknownKindRetry の後、
-    // まだ確かめていない項目の後に回す (TakeReprobes。毎回一覧の順に確かめると、後ろの Run に順番が回らない。codex2 m6・m7 B)。
+    // まだ確かめていない項目の後に回す (TakeProbes。毎回一覧の順に確かめると、後ろの Run に順番が回らない。codex2 m6・m7 B)。
     private readonly Dictionary<string, long> _unknownKinds = new(StringComparer.Ordinal);
     internal static readonly TimeSpan UnknownKindRetry = TimeSpan.FromMinutes(1);
 
     // フォルダかを確かめられなかった (LSTAT が権限などで失敗した) 項目と、確かめ直す時刻。確かめ直すまでの間も、
     // その下の取得待ちは消えたとはみなさない (codex2 s3 A2)。ファイルと分かったもの (_notFolders) とは分けて覚える。
+    // 時刻を過ぎたものの確かめ直しも、まだ確かめていない項目の後に、確かめ直す時刻の古いものから回す (失敗した試みも、ここで順番に効く。
+    // 前の時期のまま並べると、毎回確かめられない項目が先に来て、後ろの項目に順番が回らない。TakeProbes。codex2 m8 B)。
     private readonly Dictionary<string, long> _unsureFolders = new(StringComparer.Ordinal);
     private static readonly TimeSpan UnsureRetry = TimeSpan.FromMinutes(1);
     private bool _unsureFolderLogged;
@@ -504,6 +512,13 @@ internal sealed partial class RemoteMonitor
 
     /// <summary>1 回の走査で、種別の分からない項目をフォルダか確かめる (LSTAT) 数の上限。残りは次の走査で確かめる。</summary>
     internal const int MaxFolderProbes = 256;
+
+    /// <summary>
+    /// 確かめる数 (<see cref="MaxFolderProbes"/>) のうち、確かめ直す時期の来た項目があれば、それに残す数 (16 分の 1)。まだ確かめていない項目が
+    /// 毎回上限より多く現れても、確かめ直しに順番が回る (リンクの先の下で一度だけ種別を答えなかった Run を、取得しないままにしない。codex2 m8 B)。
+    /// 確かめ直しが無ければ、まだ確かめていない項目に使う。
+    /// </summary>
+    internal const int ReprobeShare = MaxFolderProbes / 16;
 
     /// <summary>1 回の走査で中を見るサブフォルダの数の上限 (<see cref="RemoteFolders.MaxFolders"/>。試験で小さくする)。</summary>
     internal int FolderLimit { get; set; } = RemoteFolders.MaxFolders;
@@ -1115,11 +1130,10 @@ internal sealed partial class RemoteMonitor
                     continue;
                 }
 
-                if (walk.Reprobes.Count > 0)
+                if (walk.Reprobes.Count > 0 || walk.LateProbes.Count > 0)
                 {
-                    // まだ確かめていない種別の分からない項目を、確かめ終えた。前にフォルダと分からなかった項目を、確かめ直す時期の古いものから、
-                    // 残りの数で確かめ直す。
-                    TakeReprobes(walk, pending);
+                    // 読むと決めたフォルダを読み終えた。後に回した種別の分からない項目を、残りの数で確かめる (確かめ直しにも分ける)。
+                    TakeProbes(walk, pending);
                     continue;
                 }
 
@@ -1146,21 +1160,6 @@ internal sealed partial class RemoteMonitor
                 NoteRotationAttempt(item.Folder);
             }
 
-            if (walk.Folders + walk.Skipped.Count + walk.Unreadable.Count >= FolderLimit)
-            {
-                walk.NotEntered.Add(item.Folder);
-                walk.NotEntered.AddRange(pending.Select(p => p.Folder));
-                pending.Clear();
-                walk.NotEntered.AddRange(late.Select(p => p.Folder));
-                late.Clear();
-                while (walk.Skip is { } left && left.Due.TryDequeue(out var rest, out _))
-                {
-                    walk.NotEntered.Add(rest.Folder);
-                }
-
-                break;
-            }
-
             // ここから先で接続が切れたら、このフォルダで切れたと覚える (続けて切れるフォルダは、次から後回しにする)。
             walk.Current = item.Folder;
             walk.CurrentRotation = item.Rotation;
@@ -1169,13 +1168,14 @@ internal sealed partial class RemoteMonitor
                 // 種別の分からない項目。開いてみる前に、LSTAT でフォルダかを確かめる (開くとリンクの先へ入ってしまうため)。
                 // 確かめる数には上限を置く (残りは次の走査で)。念のため、その下の取得待ちは消えたとはみなさない (codex2 s2 A4)。
                 // リンクの先の下の、前にフォルダと確かめた項目の確かめ直しは、上限に数えない (毎回確かめるので、上限に当たると、いつまでも入れない)。
+                // 中へ入るフォルダの数の上限は、種別を確かめた後で見る (下。ファイルと分かる項目を、上限で入らなかったフォルダに数えない。codex2 m8 B)。
                 var recheck = item.UnderLink && _knownFolders.Contains(item.Folder);
-                if (!recheck && !item.Reprobe)
+                if (!recheck && !item.Taken)
                 {
                     if (ReprobeDue(item.Folder) is { } due)
                     {
-                        // 前に確かめて、フォルダと分からなかった項目 (ファイルと分かった・リンクの先の下で種別の答えが無かった)。確かめ直しは、
-                        // まだ確かめていない項目の後で、確かめ直す時期の古いものから、残りの数で行う (TakeReprobes)。一覧の順に確かめ直すと、
+                        // 前に確かめて、フォルダと分からなかった項目 (ファイルと分かった・リンクの先の下で種別の答えが無かった・確かめられなかった)。
+                        // 確かめ直しは、読むと決めたフォルダを読んだ後で、確かめ直す時期の古いものから行う (TakeProbes)。一覧の順に確かめ直すと、
                         // こうした項目が前に多く並ぶとき、確かめる数の上限を毎回それで使い切り、後ろの新しい Run に順番が回らない (codex2 m6・m7 B)。
                         if (due)
                         {
@@ -1189,10 +1189,11 @@ internal sealed partial class RemoteMonitor
                         continue;
                     }
 
-                    if (walk.Probes >= MaxFolderProbes)
+                    if (walk.Probes >= MaxFolderProbes - ReprobeShare)
                     {
-                        // 順番待ち (残りは次の走査で)。
-                        WaitForProbe(item.Folder, walk);
+                        // まだ確かめていない項目が多い。ここから先は、読むと決めたフォルダを読んだ後で、確かめ直しと分け合って確かめる
+                        // (確かめ直す時期の来た項目があれば、ReprobeShare 個はそれに残す。TakeProbes。codex2 m8 B)。
+                        walk.LateProbes.Add(item);
                         continue;
                     }
 
@@ -1246,7 +1247,7 @@ internal sealed partial class RemoteMonitor
                         FolderDropCleared(item.Folder);
                         walk.Uncounted.Add(item.Folder);
 
-                        // 確かめ直しは、まだ確かめていない項目の後に回す (TakeReprobes)。毎回一覧の順に確かめると、こうした項目が
+                        // 確かめ直しは、まだ確かめていない項目の後に回す (TakeProbes)。毎回一覧の順に確かめると、こうした項目が
                         // MaxFolderProbes 個より多いとき、確かめる数の上限を毎回同じ項目で使い切り、後ろの Run のフォルダに順番が回らない
                         // (Run は順番待ちのまま数えられず、緑のまま取得しない。codex2 m6 B)。候補からは外さない (確かめ直すまでの間も、
                         // その下の取得待ちを消えたとはみなさない。m7 A)。一時的に答えなかっただけのこともあるので、確かめ直す時期は短くする (m7 B)。
@@ -1258,6 +1259,23 @@ internal sealed partial class RemoteMonitor
                 }
 
                 // LSTAT でも種別が分からない。これまでどおり、フォルダとして開けるかで確かめる。
+            }
+
+            if (walk.Folders + walk.Skipped.Count + walk.Unreadable.Count >= FolderLimit)
+            {
+                // 中へ入るフォルダの数の上限。種別の分からない項目は、確かめてから、ここへ来る (ファイルと分かったものは、上で除いた。
+                // 確かめる前にここで止めると、フォルダを全部読めた走査でも、確かめ直しの項目を入らなかったフォルダに数え、黄色が消えなかった。codex2 m8 B)。
+                walk.NotEntered.Add(item.Folder);
+                walk.NotEntered.AddRange(pending.Select(p => p.Folder));
+                pending.Clear();
+                walk.NotEntered.AddRange(late.Select(p => p.Folder));
+                late.Clear();
+                while (walk.Skip is { } left && left.Due.TryDequeue(out var rest, out _))
+                {
+                    walk.NotEntered.Add(rest.Folder);
+                }
+
+                break;
             }
 
             if (item.Link)
@@ -1465,14 +1483,15 @@ internal sealed partial class RemoteMonitor
             walk.LinkChecks.Clear();
         }
 
-        if (walk.Reprobes.Count > 0)
+        if (walk.Reprobes.Count > 0 || walk.LateProbes.Count > 0)
         {
-            // 確かめ直す前に、走査を切り上げた (数の上限)。確かめる数の上限の順番待ちと同じに扱う (前にフォルダと分からなかった項目)。
-            foreach (var item in walk.Reprobes)
+            // 後に回した項目を確かめる前に、走査を切り上げた (中へ入るフォルダの数の上限)。確かめる数の上限の順番待ちと同じに扱う。
+            foreach (var item in walk.LateProbes.Concat(walk.Reprobes))
             {
                 WaitForProbe(item.Folder, walk);
             }
 
+            walk.LateProbes.Clear();
             walk.Reprobes.Clear();
         }
 
@@ -1567,23 +1586,30 @@ internal sealed partial class RemoteMonitor
     }
 
     /// <summary>
-    /// 前に確かめて、フォルダと分からなかった項目か。null: そうではない (まだ確かめていない・前にフォルダと分かった・確かめられなかった)。
+    /// 前に確かめて、フォルダと分からなかった項目か。null: そうではない (まだ確かめていない・前にフォルダと分かった)。
     /// true: 確かめ直す時期が来た。false: まだ (この走査では確かめない)。
     /// </summary>
     /// <remarks>
-    /// ファイルと分かった項目 (<see cref="_notFolders"/>) は、確かめ直す時刻を過ぎたものだけが、ここまで来る (それまでは候補にしない。FolderCandidate)。
-    /// リンクの先の下で種別の答えが無かった項目 (<see cref="_unknownKinds"/>) は、候補から外さないので、ここで時期を見る。
+    /// ファイルと分かった項目 (<see cref="_notFolders"/>) と、確かめられなかった項目 (<see cref="_unsureFolders"/>) は、確かめ直す時刻を
+    /// 過ぎたものだけが、ここまで来る (それまでは候補にしない。FolderCandidate)。リンクの先の下で種別の答えが無かった項目
+    /// (<see cref="_unknownKinds"/>) は、候補から外さないので、ここで時期を見る。
     /// </remarks>
     private bool? ReprobeDue(string folder) =>
         _unknownKinds.TryGetValue(folder, out var probedAt) ? _time.GetElapsedTime(probedAt) >= UnknownKindRetry
-        : _notFolders.ContainsKey(folder) ? true
+        : _notFolders.ContainsKey(folder) || _unsureFolders.ContainsKey(folder) ? true
         : null;
 
-    /// <summary>確かめ直す時期 (古いものから確かめ直す。<see cref="TakeReprobes"/>)。</summary>
-    private long ReprobeDueAt(string folder) =>
-        _unknownKinds.TryGetValue(folder, out var probedAt) ? probedAt + (long)(UnknownKindRetry.TotalSeconds * _time.TimestampFrequency)
-        : _notFolders.TryGetValue(folder, out var retryAt) ? retryAt
-        : 0;
+    /// <summary>
+    /// 確かめ直す時期 (古いものから確かめ直す。<see cref="TakeProbes"/>)。確かめられなかった試み (<see cref="_unsureFolders"/>) の後は、
+    /// その確かめ直しの時刻より前にしない: 前の時期のまま並べると、毎回確かめられない項目が毎回先に来て、時期の後の項目に順番が回らない (codex2 m8 B)。
+    /// </summary>
+    private long ReprobeDueAt(string folder)
+    {
+        var dueAt = _unknownKinds.TryGetValue(folder, out var probedAt) ? probedAt + (long)(UnknownKindRetry.TotalSeconds * _time.TimestampFrequency)
+            : _notFolders.TryGetValue(folder, out var retryAt) ? retryAt
+            : 0;
+        return _unsureFolders.TryGetValue(folder, out var unsureUntil) && unsureUntil > dueAt ? unsureUntil : dueAt;
+    }
 
     /// <summary>
     /// 種別の分からない項目を、この走査では確かめない (確かめる数の上限の順番待ち・確かめ直す時期の前)。その下の取得待ちは、消えたとはみなさない。
@@ -1601,12 +1627,24 @@ internal sealed partial class RemoteMonitor
     }
 
     /// <summary>
-    /// 確かめ直す時期の来た項目 (<see cref="TreeWalk.Reprobes"/>) を、読む順の列に入れる。まだ確かめていない項目を確かめた後の残りの数
-    /// (<see cref="MaxFolderProbes"/> まで) で、確かめ直す時期の古いものから (同じなら、更新日時の新しいものから)。残りは次の走査で
-    /// (順番待ちと同じに扱う)。時期の古いものから回すので、どの項目にも、いつか順番が回る (codex2 m7 B)。
+    /// 後に回した種別の分からない項目 (<see cref="TreeWalk.LateProbes"/> と <see cref="TreeWalk.Reprobes"/>) を、確かめる数の残り
+    /// (<see cref="MaxFolderProbes"/> まで) で、読む順の列に入れる。確かめ直す時期の来た項目があれば、<see cref="ReprobeShare"/> 個までは
+    /// それに残し、まだ確かめていない項目に残りを使う。余れば、確かめ直しに回す (まだ確かめていない項目が毎回上限より多く現れても、
+    /// 確かめ直しに順番が回る。codex2 m8 B)。まだ確かめていない項目は一覧の順に、確かめ直しは時期の古いものから (同じなら、更新日時の
+    /// 新しいものから)。時期の古いものから回すので、どの項目にも、いつか順番が回る (codex2 m7 B)。残りは次の走査で (順番待ちと同じに扱う)。
     /// </summary>
-    private void TakeReprobes(TreeWalk walk, Queue<FolderItem> pending)
+    private void TakeProbes(TreeWalk walk, Queue<FolderItem> pending)
     {
+        var left = Math.Max(0, MaxFolderProbes - walk.Probes);
+        var share = Math.Min(Math.Min(walk.Reprobes.Count, ReprobeShare), left);
+        var first = Math.Min(walk.LateProbes.Count, left - share);
+        var again = Math.Min(walk.Reprobes.Count, left - first);
+        for (var i = 0; i < walk.LateProbes.Count; i++)
+        {
+            Take(walk.LateProbes[i], i < first);
+        }
+
+        walk.LateProbes.Clear();
         var due = new List<(FolderItem Item, long DueAt)>(walk.Reprobes.Count);
         foreach (var item in walk.Reprobes)
         {
@@ -1625,12 +1663,17 @@ internal sealed partial class RemoteMonitor
             var byTime = b.Item.Modified.CompareTo(a.Item.Modified);
             return byTime != 0 ? byTime : string.CompareOrdinal(a.Item.Folder, b.Item.Folder);
         });
-        foreach (var (item, _) in due)
+        for (var i = 0; i < due.Count; i++)
         {
-            if (walk.Probes < MaxFolderProbes)
+            Take(due[i].Item, i < again);
+        }
+
+        void Take(in FolderItem item, bool now)
+        {
+            if (now)
             {
                 walk.Probes++;
-                pending.Enqueue(item with { Reprobe = true });
+                pending.Enqueue(item with { Taken = true });
             }
             else
             {

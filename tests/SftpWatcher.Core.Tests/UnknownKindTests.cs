@@ -120,6 +120,70 @@ public sealed class UnknownKindTests : IDisposable
     }
 
     [Fact]
+    public async Task 確かめられなかった項目が上限より多くても_まだ確かめていない新しいRunを先に確かめる()
+    {
+        // 種別を返さない機器で、LSTAT が権限で失敗する項目が 300 個 (確かめる数の上限より多い)。確かめ直しの時刻を過ぎた後、これを一覧の順に
+        // 確かめ直すと、走査が 1 分より長くおきのとき、毎回それで上限を使い切り、後ろに現れた新しい Run (まだ確かめていない) に順番が
+        // 回らなかった (codex2 m8 B)。確かめられなかった項目の確かめ直しも、まだ確かめていない項目の後に回す。
+        var remote = new FakeRemote { Root = "/data/run1", FolderKind = RemoteEntryKind.Unknown };
+        for (var i = 0; i < 300; i++)
+        {
+            var name = $"0000_{i:D3}";
+            remote.Put(name, FakeRemote.ContentFor(name, 10), T0, RemoteEntryKind.Unknown);
+            remote.SetAttributesUnreadable(name, true);
+        }
+
+        var options = Options();
+        var (tracker, monitor) = Create(options);
+        var session = remote.Create(options.Connection);
+        await session.ConnectAsync(default);
+        await monitor.ScanOnceAsync(session, default);
+        _time.Advance(TimeSpan.FromSeconds(10));
+        await monitor.ScanOnceAsync(session, default);
+        Assert.Equal(300, monitor.UnreadableFolders);
+
+        // 2 分後 (全部の確かめ直しの時刻が来ている) に、新しい Run が現れる (一覧では最も古く、確かめる順で最後)。その走査で、中の画像を見つける。
+        _time.Advance(TimeSpan.FromMinutes(2));
+        remote.Put("0001/data.img", 100);
+        remote.SetFolderModified("0001", T0.AddDays(-1));
+        await monitor.ScanOnceAsync(session, default);
+        Assert.True(tracker.IsTracked("0001/data.img"), "まだ確かめていない Run を先に確かめる");
+
+        // 確かめられなかった項目は、順番を待つ間も数え続ける。
+        Assert.Equal(300, monitor.UnreadableFolders);
+    }
+
+    [Fact]
+    public async Task 中へ入るフォルダの数の上限ちょうどでも_ファイルと分かる項目の確かめ直しを_入らなかったフォルダに数えない()
+    {
+        // 一覧に種別を含めない機器で、名前の条件 (*.img) に合わないファイル 000.dat と、Run のフォルダが 2 個。中へ入るフォルダの数の上限を 2 にする。
+        // ファイルと分かった 000.dat の確かめ直しの時期が来た走査で、Run を 2 個読んだ後、確かめる前に数の上限で止め、「入らなかったフォルダ」に
+        // 数えていた。フォルダを全部読めたのに、黄色が消えなかった (codex2 m8 B)。種別を確かめてから、数の上限を見る。
+        var remote = new FakeRemote { Root = "/data/run1" };
+        remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+        remote.Put("000.dat", FakeRemote.ContentFor("000.dat", 10), T0);
+        remote.Put("0001/data.img", 100);
+        remote.Put("0002/data.img", 100);
+        remote.SetFolderModified("0001", T0.AddDays(-1)); // 確かめる順は、一覧で新しいものから。000.dat を先に確かめる
+        remote.SetFolderModified("0002", T0.AddDays(-1));
+        var options = Options();
+        var (tracker, monitor) = Create(options);
+        monitor.FolderLimit = 2;
+        var session = remote.Create(options.Connection);
+        await session.ConnectAsync(default);
+        await monitor.ScanOnceAsync(session, default);
+        Assert.Equal(2, tracker.GetCounts().Tracked);
+        Assert.Equal(0, monitor.UnreadableFolders);
+
+        // 確かめ直す時期の後。Run を 2 個読んだ後で 000.dat を確かめ直し、ファイルと分かる。数えない。
+        _time.Advance(RemoteMonitor.NotFolderRetry);
+        remote.SelfLookupNames.Clear();
+        await monitor.ScanOnceAsync(session, default);
+        Assert.Contains("000.dat", remote.SelfLookupNames);
+        Assert.Equal(0, monitor.UnreadableFolders);
+    }
+
+    [Fact]
     public async Task 前に確かめられなかった項目は_確かめる順番を待つ間も_読めないフォルダに数え続ける()
     {
         // 種別を返さない機器で、LSTAT が権限で失敗する項目が、1 回の走査で確かめる上限 (256 個) より多い (300 個)。
