@@ -414,7 +414,7 @@ public partial class MainForm : Form
     private RunChoice AskRunChoiceDialog(RunChoiceQuestion question)
     {
         // 黙ってどちらかを選ばず、両方を示して選んでもらう。
-        var shownName = question.FromRecord ? "前回の Run" : "この Run";
+        var shownName = question.FromRecord ? "前回の監視" : "この監視";
         var lines = string.Join("\r\n", RunChoiceLines(question).Select(d => $"{d.Label}\r\n    {shownName}: {d.This}\r\n    保存してある設定: {d.Other}"));
         var lastScan = question.LastScanUtc is { } scan ? scan.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss") + (question.FromRecord ? " (記録時点)" : string.Empty) : "なし";
         // 続きから取得するボタンは、窓の [監視を再開] と同じ言葉にする (2026-12-05 作者の依頼「「このRUNを再開」ではなく、「監視を再開」に」)。
@@ -424,14 +424,14 @@ public partial class MainForm : Form
         var choice = UiLog.Ask(this, new TaskDialogPage
         {
             Caption = "SftpWatcher",
-            Heading = $"{shownName} と、保存してある設定が違います",
-            Text = $"どちらで監視を始めるかを選んでください。\r\n\r\n{lines}\r\n\r\n{shownName} の最後のサーバー確認: {lastScan}",
+            Heading = $"{shownName}と、保存してある設定が違います",
+            Text = $"どちらで監視を始めるかを選んでください。\r\n\r\n{lines}\r\n\r\n{shownName}の最後のサーバー確認: {lastScan}",
             Icon = TaskDialogIcon.Warning,
             Buttons = { resumeShown, useSettings, cancel },
             DefaultButton = cancel,
             AllowCancel = true,
             SizeToContent = true,
-        }, _log, "Run と設定が違うとき");
+        }, _log, "監視と設定が違うとき");
         return choice == resumeShown ? RunChoice.Shown : choice == useSettings ? RunChoice.Saved : RunChoice.Cancel;
     }
 
@@ -444,7 +444,7 @@ public partial class MainForm : Form
     private bool AskStartInNewDestinationDialog(string missing, string fresh)
     {
         // 再開では、フォルダを作らない (同じドライブ文字に別の媒体が来ていても、「前の続き」に見えてしまうため)。
-        // フォルダを消してしまった人のために、新しい Run として始める入口を、別のボタンで置く (既定は「やめる」)。
+        // フォルダを消してしまった人のために、新しい監視として始める入口を、別のボタンで置く (既定は「やめる」)。
         var cancel = new TaskDialogButton("やめる (ドライブを戻す)");
         var startNew = new TaskDialogButton("新しい保存先で開始");
         return UiLog.Ask(this, new TaskDialogPage
@@ -456,7 +456,7 @@ public partial class MainForm : Form
                    + "元のドライブを戻してから、もう一度 [監視を再開] を押してください (前の続きから取得します)。",
             Footnote = new TaskDialogFootnote(
                 "フォルダを消してしまったなど、戻せないときは [新しい保存先で開始] を選べます。前の続きではありません: "
-                + $"いまの設定の保存先 ({(fresh.Length > 0 ? fresh : "未設定")}) にフォルダを作り、新しい Run として、サーバーに残っている画像を最初から取得します。"),
+                + $"いまの設定の保存先 ({(fresh.Length > 0 ? fresh : "未設定")}) にフォルダを作り、新しい監視として、サーバーに残っている画像を最初から取得します。"),
             Icon = TaskDialogIcon.Warning,
             Buttons = { cancel, startNew },
             DefaultButton = cancel,
@@ -496,7 +496,7 @@ public partial class MainForm : Form
         else
         {
             page.Text += question.IsResume
-                ? "\r\n\r\n前回の Run の続きは、この保存先には取得できません。新しいフォルダは作りません (前の続きにならないため)。\r\n保存先を選び直すと、新しい Run として始められます。"
+                ? "\r\n\r\n前回の監視の続きは、この保存先には取得できません。新しいフォルダは作りません (前の続きにならないため)。\r\n保存先を選び直すと、新しい監視として始められます。"
                 : "\r\n\r\n保存先を選び直してください。";
             page.DefaultButton = cancel;
         }
@@ -509,26 +509,26 @@ public partial class MainForm : Form
             : DestinationChoice.Cancel;
     }
 
-    /// <summary>再開する Run の保存先ではなかった (保存先 ID が違う) ときに、どうするかを尋ねる。既定は「やめる」(元の媒体を戻す)。</summary>
+    /// <summary>再開する監視の保存先ではなかった (保存先 ID が違う) ときに、どうするかを尋ねる。既定は「やめる」(元の媒体を戻す)。</summary>
     private DestinationChoice AskDestinationNotSameDialog(string directory, string reason)
     {
-        var startNew = new TaskDialogButton("新しい Run として始める");
+        var startNew = new TaskDialogButton("新しい監視として始める");
         var choose = new TaskDialogButton("保存先を選び直す");
         var cancel = new TaskDialogButton("やめる");
         var choice = UiLog.Ask(this, new TaskDialogPage
         {
             Caption = "SftpWatcher",
-            Heading = "この保存先は、前回の Run の保存先ではありません",
+            Heading = "この保存先は、前回の監視の保存先ではありません",
             Text = $"保存先: {directory}\r\n違い: {reason}\r\n\r\n"
                    + "同じ名前の別の媒体か、作り直したフォルダです。元の媒体を戻してから、もう一度 [監視を再開] を押してください。"
                    + "この保存先には、何も書いていません。",
-            Footnote = new TaskDialogFootnote("戻せないときは [新しい Run として始める] を選べます。前の続きではなく、この保存先に新しい Run として取得します。"),
+            Footnote = new TaskDialogFootnote("戻せないときは [新しい監視として始める] を選べます。前の続きではなく、新しい監視として、この保存先に取得します。"),
             Icon = TaskDialogIcon.Warning,
             Buttons = { startNew, choose, cancel },
             DefaultButton = cancel,
             AllowCancel = true,
             SizeToContent = true,
-        }, _log, "前回の Run の保存先ではないとき");
+        }, _log, "前回の監視の保存先ではないとき");
         return choice == startNew ? DestinationChoice.NewRunHere
             : choice == choose ? DestinationChoice.ChooseAgain
             : DestinationChoice.Cancel;
@@ -537,16 +537,16 @@ public partial class MainForm : Form
     private UnverifiedResumeChoice AskResumeWithoutDestinationIdDialog(string directory)
     {
         var resume = new TaskDialogButton("再開する");
-        var startNew = new TaskDialogButton("新しい Run として始める");
+        var startNew = new TaskDialogButton("新しい監視として始める");
         var cancel = new TaskDialogButton("やめる");
         var choice = UiLog.Ask(this, new TaskDialogPage
         {
             Caption = "SftpWatcher",
             Heading = "前回と同じ保存先か確かめてください",
             Text = $"保存先: {directory}\r\n\r\n"
-                   + "前回の Run は前の版で取得したので、保存先を見分ける記録がありません。"
+                   + "前回は前の版で取得したので、保存先を見分ける記録がありません。"
                    + "前回と同じ媒体 (USB・外付けのディスク) なら、[再開する] を押してください。",
-            Footnote = new TaskDialogFootnote("別の媒体なら、元の媒体を戻してから再開してください。戻せないときは [新しい Run として始める] を選べます。前の続きではなく、新しい Run として取得します。"),
+            Footnote = new TaskDialogFootnote("別の媒体なら、元の媒体を戻してから再開してください。戻せないときは [新しい監視として始める] を選べます。前の続きではなく、新しい監視として取得します。"),
             Icon = TaskDialogIcon.Warning,
             Buttons = { resume, startNew, cancel },
             DefaultButton = cancel,
@@ -600,8 +600,8 @@ public partial class MainForm : Form
         return UiLog.Ask(this, new TaskDialogPage
         {
             Caption = "SftpWatcher",
-            Heading = "前回の Run の記録を読めませんでした",
-            Text = $"前回どの Run を取得していたかを確かめられません ({_recordLoaded.Problem})\r\n\r\n"
+            Heading = "前回の監視の記録を読めませんでした",
+            Text = $"前回どこを監視していたかを確かめられません ({_recordLoaded.Problem})\r\n\r\n"
                    + $"いまの設定の対象で始めます。取得元と保存先が正しいか、確かめてください。\r\n\r\n取得元: {target.Identity}\r\n            {target.RemoteDirectory}\r\n保存先: {target.LocalDirectory}",
             Icon = TaskDialogIcon.Warning,
             Buttons = { start, cancel },
@@ -642,11 +642,11 @@ public partial class MainForm : Form
 
         if (_recordLoaded.Kind == RunRecordLoadKind.Broken)
         {
-            _log.Warn($"前回の Run の記録を読めませんでした: {_recordLoaded.Problem} ({_records.Path})");
+            _log.Warn($"前回の監視の記録を読めませんでした: {_recordLoaded.Problem} ({_records.Path})");
         }
         else if (_previous is { } previous)
         {
-            _log.Info($"前回の Run: {previous.Target.Identity}:{previous.Target.RemoteDirectory} → {previous.Target.LocalDirectory} ({PreviousEnding(previous)})");
+            _log.Info($"前回の監視: {previous.Target.Identity}:{previous.Target.RemoteDirectory} → {previous.Target.LocalDirectory} ({PreviousEnding(previous)})");
         }
     }
 
@@ -949,7 +949,7 @@ public partial class MainForm : Form
 
         // 利用者が、いま、取得する対象 (または取得の結果を変える条件) を設定し直した。次に始めるのはその設定なので、
         // 「前回の Run」の案内と、止まっている監視の表示 (件数や時刻) は片付けて、新しい設定の対象を見せる。
-        _log.Info($"保存した設定は、前の対象と違う Run です ({string.Join(" / ", before.Differences(RunTarget.FromSettings(Settings)).Select(d => $"{d.Label}: {d.This} → {d.Other}"))})。小窓には、新しい設定の対象を出します。");
+        _log.Info($"保存した設定は、前の監視と対象が違います ({string.Join(" / ", before.Differences(RunTarget.FromSettings(Settings)).Select(d => $"{d.Label}: {d.This} → {d.Other}"))})。小窓には、新しい設定の対象を出します。");
         _previous = null;
         if (_controller is { } finished && IsFinished(finished.State))
         {
@@ -1105,7 +1105,7 @@ public partial class MainForm : Form
 
         _log.Info(forced is null
             ? $"利用者の操作: [{StartButtonText}]"
-            : $"利用者の選択で、保存先 {SettingsRules.ResolveLocalDirectory(forced)} に新しい Run として始めます。");
+            : $"利用者の選択で、保存先 {SettingsRules.ResolveLocalDirectory(forced)} に新しい監視として始めます。");
         SetBusy(true);
         try
         {
@@ -1154,7 +1154,7 @@ public partial class MainForm : Form
             // 再開なら、続ける Run の保存先 ID を照合させる (違えば、保存先に何も書かずに止まる)。
             var expectedDestinationId = _startExpectedDestinationId;
             var options = prepared with { ExpectedDestinationId = expectedDestinationId };
-            _log.Info($"監視を始めます ({(_startIsResume ? "前回の Run (または止めた Run) の続き" : "新しい Run")}): {options.Connection.Identity}:{options.RemoteDirectory} → {options.LocalDirectory}"
+            _log.Info($"監視を始めます ({(_startIsResume ? "前回の監視 (または止めた監視) の続き" : "新しい監視")}): {options.Connection.Identity}:{options.RemoteDirectory} → {options.LocalDirectory}"
                 + (expectedDestinationId is { } id ? $" (保存先 ID {id} を照合します)" : string.Empty));
 
             if (_controller is not null)
@@ -1410,7 +1410,7 @@ public partial class MainForm : Form
             resume,
             notSame);
         var kind = question.OtherSource is { } other ? "別の取得元 " + other + " の保存先"
-            : notSame is not null ? "前回の Run の保存先ではない: " + notSame
+            : notSame is not null ? "前回の監視の保存先ではない: " + notSame
             : "由来を確かめられない: " + question.Reason;
         _log.Info($"保存先 {question.Directory} を使えなかったので、どうするかを尋ねます ({kind}、新しいフォルダの候補 {question.NewDirectory ?? "なし"}、再開 {(question.IsResume ? "はい" : "いいえ")})。");
         var destinationChoice = AskDestinationRejected(question);
@@ -1418,14 +1418,14 @@ public partial class MainForm : Form
         {
             DestinationChoice.NewFolder => "新しいフォルダで始めることが選ばれました。",
             DestinationChoice.ChooseAgain => "保存先を選び直すことが選ばれました (設定を開きます)。",
-            DestinationChoice.NewRunHere => "この保存先で、新しい Run として始めることが選ばれました (前の続きではありません)。",
+            DestinationChoice.NewRunHere => "この保存先で、新しい監視として始めることが選ばれました (前の続きではありません)。",
             _ => "やめることが選ばれました。",
         });
         switch (destinationChoice)
         {
             case DestinationChoice.NewRunHere when notSame is not null:
-                // 同じ保存先・同じ対象のまま、保存先 ID を照合しない新しい Run として始める。
-                _log.Warn($"保存先 {rejection.DestinationDirectory} は前回の Run の保存先ではないので、利用者の選択で、新しい Run として始めます (前の続きではありません)。");
+                // 同じ保存先・同じ対象のまま、保存先 ID を照合しない新しい監視として始める。
+                _log.Warn($"保存先 {rejection.DestinationDirectory} は前回の監視の保存先ではないので、利用者の選択で、新しい監視として始めます (前の続きではありません)。");
                 await StartAsync(source.Clone());
                 break;
 
@@ -1612,11 +1612,11 @@ public partial class MainForm : Form
             // 日時の指定だけの違いでは尋ねない (同じ Run に新しい日時を使う) が、尋ねるときは添える (小窓の Run を選ぶと、その日時に戻るため)。
             var question = new RunChoiceQuestion(fromRecord, shown, saved, differences, lastScan, shown.SinceDifference(saved));
             var choice = AskRunChoice(question);
-            _log.Info($"Run と設定が違うときの確認 (違い: {string.Join(" / ", RunChoiceLines(question).Select(d => $"{d.Label} {d.This} ↔ {d.Other}"))}) で、"
+            _log.Info($"監視と設定が違うときの確認 (違い: {string.Join(" / ", RunChoiceLines(question).Select(d => $"{d.Label} {d.This} ↔ {d.Other}"))}) で、"
                 + choice switch
                 {
-                    RunChoice.Shown => $"[監視を再開する] が選ばれました ({(fromRecord ? "前回の Run" : "この Run")} の続き)。",
-                    RunChoice.Saved => "保存してある設定で、新しい Run として始めることが選ばれました。",
+                    RunChoice.Shown => $"[監視を再開する] が選ばれました ({(fromRecord ? "前回の監視" : "この監視")}の続き)。",
+                    RunChoice.Saved => "保存してある設定で、新しい監視として始めることが選ばれました。",
                     _ => "やめることが選ばれました。",
                 });
             switch (choice)
@@ -1651,7 +1651,7 @@ public partial class MainForm : Form
                     return null;
                 }
 
-                _log.Warn($"前回の保存先 {directory} が見つからないので、利用者の選択で、設定の保存先に新しい Run として始めます (前の続きではありません)。");
+                _log.Warn($"前回の保存先 {directory} が見つからないので、利用者の選択で、設定の保存先に新しい監視として始めます (前の続きではありません)。");
                 _startIsResume = false;
                 return settings;
             }
@@ -1659,14 +1659,14 @@ public partial class MainForm : Form
             if (expectedId is null && !neverRan)
             {
                 // 前の版が書いた記録には、保存先 ID が無い。同じ媒体かを、この 1 回だけ利用者に確かめる (再開すれば、この後は ID で照合する)。
-                _log.Info($"前回の Run の記録に保存先 ID がありません (前の版の記録)。保存先 {directory} が前回と同じかを尋ねます。");
+                _log.Info($"前回の監視の記録に保存先 ID がありません (前の版の記録)。保存先 {directory} が前回と同じかを尋ねます。");
                 switch (AskResumeWithoutDestinationId(directory))
                 {
                     case UnverifiedResumeChoice.Resume:
                         _log.Info("前回の記録に保存先 ID が無いときの確認で、同じ保存先として再開することが選ばれました。");
                         break;
                     case UnverifiedResumeChoice.NewRun:
-                        _log.Warn($"前回の記録に保存先 ID が無いときの確認で、保存先 {directory} に新しい Run として始めることが選ばれました (前の続きではありません)。");
+                        _log.Warn($"前回の記録に保存先 ID が無いときの確認で、保存先 {directory} に新しい監視として始めることが選ばれました (前の続きではありません)。");
                         _startIsResume = false;
                         return source;
                     default:
@@ -2057,12 +2057,12 @@ public partial class MainForm : Form
             if (!_records.IsPersisted)
             {
                 var problem = _records.WriteProblem ?? "時間内に書き終わりませんでした";
-                _log.Error($"前回の Run の記録を保存できないまま終了します ({problem})。次に起動したときに出る「前回の Run」は、古いものかもしれません。記録の場所: {_records.Path}");
+                _log.Error($"前回の監視の記録を保存できないまま終了します ({problem})。次に起動したときに出る「前回の監視」は、古いものかもしれません。記録の場所: {_records.Path}");
                 if (e.CloseReason == CloseReason.UserClosing)
                 {
                     // 利用者が自分で閉じたときだけ、画面でも知らせる (Windows の終了などでは、引き止めない)。
                     MessageBox.Show(
-                        $"前回の Run の記録を保存できませんでした。\r\n\r\n{problem}\r\n\r\n次に起動したときに出る「前回の Run」は、古いものかもしれません。"
+                        $"前回の監視の記録を保存できませんでした。\r\n\r\n{problem}\r\n\r\n次に起動したときに出る「前回の監視」は、古いものかもしれません。"
                         + "再開するときは、取得元と保存先を確かめてください。\r\n\r\n記録の場所: " + _records.Path,
                         "SftpWatcher",
                         MessageBoxButtons.OK,
@@ -2140,11 +2140,11 @@ public partial class MainForm : Form
             _recordProblemLogged = problem;
             if (problem is not null)
             {
-                _log.Warn($"前回の Run の記録を保存できません ({problem})。監視は続けます。記録の場所: {_records.Path}");
+                _log.Warn($"前回の監視の記録を保存できません ({problem})。監視は続けます。記録の場所: {_records.Path}");
             }
             else if (hadProblem)
             {
-                _log.Info($"前回の Run の記録を、また保存できるようになりました ({_records.Path})。");
+                _log.Info($"前回の監視の記録を、また保存できるようになりました ({_records.Path})。");
             }
         }
     }
@@ -3130,7 +3130,7 @@ public partial class MainForm : Form
             var last = _records.LastWrittenUtc is { } written
                 ? $"最後に保存できたのは {StatusText.FormatClockTime(written.ToLocalTime(), DateTime.Now)} です"
                 : "この起動では、まだ 1 度も保存できていません";
-            notices.Add(new AppNotice(StatusHelp.Join($"前回の Run の記録を保存できません ({recordProblem.TrimEnd('。')})。", $"{last}。", "監視は続けられますが、次に起動したときに出る「前回の Run」が、古いものになります。"), Warning: true));
+            notices.Add(new AppNotice(StatusHelp.Join($"前回の監視の記録を保存できません ({recordProblem.TrimEnd('。')})。", $"{last}。", "監視は続けられますが、次に起動したときに出る「前回の監視」が、古いものになります。"), Warning: true));
         }
 
         if (status is not null && !IsFinished(status.State) && !_demo)
@@ -3161,7 +3161,7 @@ public partial class MainForm : Form
             if (IsFinished(status.State) && _activeSource is { } active && !_demo
                 && !RunTarget.FromSettings(active).SameRunAs(RunTarget.FromSettings(Settings)))
             {
-                notices.Insert(0, new AppNotice(StatusHelp.Join("保存してある設定が、この Run と違っています。", "[監視を再開] を押すと、どちらで始めるかを選べます。"), Warning: true));
+                notices.Insert(0, new AppNotice(StatusHelp.Join("保存してある設定が、この監視と違っています。", "[監視を再開] を押すと、どちらで始めるかを選べます。"), Warning: true));
             }
 
             // この起動で監視している (していた)。実際に使っている対象を見せる。
@@ -3214,7 +3214,7 @@ public partial class MainForm : Form
             }
             else if (previous.State == RunEndState.Failed)
             {
-                notices.Add(new AppNotice(StatusHelp.Join($"前回の Run は、エラーで止まっています{(string.IsNullOrWhiteSpace(previous.EndDetail) ? string.Empty : $" ({previous.EndDetail!.TrimEnd('。')})")}。", "原因を確認してから [監視を再開] を押してください。"), Warning: true));
+                notices.Add(new AppNotice(StatusHelp.Join($"前回の監視は、エラーで止まっています{(string.IsNullOrWhiteSpace(previous.EndDetail) ? string.Empty : $" ({previous.EndDetail!.TrimEnd('。')})")}。", "原因を確認してから [監視を再開] を押してください。"), Warning: true));
             }
             else
             {
@@ -3223,7 +3223,7 @@ public partial class MainForm : Form
 
             if (differs)
             {
-                notices.Insert(0, new AppNotice(StatusHelp.Join("保存してある設定が、前回の Run と違っています。", "[監視を再開] を押すと、どちらで始めるかを選べます。"), Warning: true));
+                notices.Insert(0, new AppNotice(StatusHelp.Join("保存してある設定が、前回の監視と違っています。", "[監視を再開] を押すと、どちらで始めるかを選べます。"), Warning: true));
             }
 
             return new StatusContext
@@ -3243,7 +3243,7 @@ public partial class MainForm : Form
 
         if (_recordLoaded.Kind == RunRecordLoadKind.Broken && !_unreadableRecordConfirmed && !_demo)
         {
-            notices.Add(new AppNotice("前回の Run の記録を読めませんでした。取得元と保存先を確かめてから、監視を始めてください。", Warning: true));
+            notices.Add(new AppNotice("前回の監視の記録を読めませんでした。取得元と保存先を確かめてから、監視を始めてください。", Warning: true));
         }
 
         // まだ監視していない。設定から決まる対象を見せる。

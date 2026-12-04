@@ -60,7 +60,7 @@ public sealed class DestinationOriginUnknownException(string directory, string r
 /// 同じドライブ文字に挿した別の USB や、消した後に作り直した同じ名前のフォルダ。元の続きとして書かないよう、開始を止める。
 /// </summary>
 public sealed class DestinationNotSameException(string directory, string reason)
-    : DestinationRejectedException(directory, $"保存先 {directory} は、この Run の保存先ではありません ({reason})。別の媒体に続きを書かないよう、この保存先では始めません。")
+    : DestinationRejectedException(directory, $"保存先 {directory} は、この監視の保存先ではありません ({reason})。別の媒体に続きを書かないよう、この保存先では始めません。")
 {
     /// <summary>同じと言えない理由 (表示用)。</summary>
     public string Reason { get; } = reason;

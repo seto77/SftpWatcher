@@ -139,7 +139,7 @@ internal static class AppDiagnostics
     {
         var lines = new List<string>
         {
-            $"[監視の開始] 種類: {(resume ? "前回の Run (または止めた Run) の再開" : "新しい Run")}、前回の Run の記録の番号 {previousRunId ?? "なし"}、"
+            $"[監視の開始] 種類: {(resume ? "前回の監視 (または止めた監視) の再開" : "新しい監視")}、前回の監視の記録の番号 {previousRunId ?? "なし"}、"
                 + $"アプリ {Build.Short}、取得元のフォルダを分ける {(source.LocalSubfolder ? "はい" : "いいえ")}",
         };
         lines.AddRange(SettingsLines("[監視の開始]", source));

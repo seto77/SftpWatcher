@@ -251,8 +251,8 @@ public static class StatusHelp
         "[監視を再開] を押すと、新しいフォルダで始めるか、保存先を選び直すかを選べます。");
 
     public static readonly StatusHelpEntry DestinationNotSame = new(
-        "要対応　前回の Run の保存先ではありません",
-        "この保存先は、前回の Run を保存した媒体やフォルダではないので、始めていません。",
+        "要対応　前回の監視の保存先ではありません",
+        "この保存先は、前回の監視で使った媒体やフォルダではないので、始めていません。",
         "元の媒体を戻してから [監視を再開] を押してください。");
 
     public static readonly StatusHelpEntry DestinationInUse = new(
@@ -475,7 +475,7 @@ public static class StatusHelp
 
     public static readonly StatusHelpEntry Interrupted = new(
         "停止中　前回は中断",
-        "前回の Run は、停止の操作をしないまま終わっています (PC の再起動、Windows の更新など)。",
+        "前回の監視は、停止の操作をしないまま終わっています (PC の再起動、Windows の更新など)。",
         "[監視を再開] で、続きから取得します。");
 
     /// <summary>この保存先を前に使ったときと、サーバーのホスト鍵 (身元の確認) が変わっているときの一言。</summary>

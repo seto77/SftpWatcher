@@ -804,7 +804,7 @@ public sealed class RunRecordStore
                 || run.Target.Host is null || run.Target.UserName is null || run.Target.RemoteDirectory is null
                 || run.Target.LocalDirectory is null || run.Target.FilePattern is null)
             {
-                throw new JsonException("前回の Run の対象が欠けています。");
+                throw new JsonException("前回の監視の対象が欠けています。");
             }
 
             // 取得しないファイルの名前の条件は、無くても (古い記録・手で書き換えた記録) 外すものが無いとして読む。

@@ -63,7 +63,7 @@ WinSCP が現場で遅かった本当の原因は、まだ確定していませ�
 | お知らせのログ | `%LOCALAPPDATA%\SftpWatcher\logs\sftpwatcher.log` | 画面のログと同じ内容。5 MB ごとに繰り上げ、5 世代 |
 | 詳しいログ | `%LOCALAPPDATA%\SftpWatcher\logs\detail-<開始の日時>-<pid>.log` | 常に記録 (利用者の設定は不要)。1 ファイル 20 MB、合計 500 MB を超えたら古いものから消します |
 | 予期しないエラー | `%LOCALAPPDATA%\SftpWatcher\logs\crash.log` | 捕まえていない例外のスタック |
-| 前回の Run の記録 | `%LOCALAPPDATA%\SftpWatcher\profiles\<設定ファイルごとの名前>\runtime.json` | [監視を再開] で続ける相手。同じフォルダの `instance.lock` で、同じ設定の二重起動を防ぎます |
+| 前回の監視の記録 | `%LOCALAPPDATA%\SftpWatcher\profiles\<設定ファイルごとの名前>\runtime.json` | [監視を再開] で続ける相手。同じフォルダの `instance.lock` で、同じ設定の二重起動を防ぎます |
 | 取得の記録・作業ファイル | `<保存先>\.sftpwatcher\` (隠しフォルダ) | 持ち主 (`owner.json`)・取得の履歴 (`history-*.tsv`)・訂正の一覧 (`corrections.tsv`)・一時ファイル・差し替え待ちの版・退避した古い版 |
 
 - `%LOCALAPPDATA%\SftpWatcher` は、環境変数 `SFTPWATCHER_STATE_DIR` で別のフォルダに替えられます (開発時の試験で、本物の記録に触れないため)。

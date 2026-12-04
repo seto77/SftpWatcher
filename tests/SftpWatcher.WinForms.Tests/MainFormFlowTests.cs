@@ -445,7 +445,7 @@ public sealed class MainFormFlowTests : IDisposable
         // 表示するのは前回の Run (黙って、いまの設定の対象に切り替えない)。違っていることを、いちばん先に知らせる。
         Assert.Equal("/data/run1", form.Context.RemoteDirectory);
         Assert.True(form.Context.IsPrevious);
-        Assert.StartsWith("保存してある設定が、前回の Run と違っています。", form.View.NoticeLine);
+        Assert.StartsWith("保存してある設定が、前回の監視と違っています。", form.View.NoticeLine);
         Assert.True(form.View.NoticeWarning);
         Assert.Null(form.Controller);
     });
@@ -460,7 +460,7 @@ public sealed class MainFormFlowTests : IDisposable
 
         Assert.Equal("停止中", form.View.Headline);
         Assert.False(form.Context.IsPrevious);
-        Assert.Contains("前回の Run の記録を読めませんでした。", form.View.NoticeLine);
+        Assert.Contains("前回の監視の記録を読めませんでした。", form.View.NoticeLine);
         Assert.Equal("監視開始", form.StartButtonText);
         Assert.Equal("{ broken", File.ReadAllText(RecordFile));
     });

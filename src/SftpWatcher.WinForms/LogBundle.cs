@@ -204,11 +204,11 @@ internal static class LogBundle
 
         if (File.Exists(record))
         {
-            AddTextFile(zip, manifest, "runtime.json", record, "前回の Run の記録");
+            AddTextFile(zip, manifest, "runtime.json", record, "前回の監視の記録");
         }
         else
         {
-            manifest.Note($"前回の Run の記録: {record} はありません。");
+            manifest.Note($"前回の監視の記録: {record} はありません。");
         }
     }
 

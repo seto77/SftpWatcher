@@ -187,7 +187,7 @@ public sealed class ReviewFixTests : IDisposable
         window.Stop();
         window.Form.Tick();
 
-        Assert.StartsWith("保存してある設定が、この Run と違っています。", window.Form.View.NoticeLine);
+        Assert.StartsWith("保存してある設定が、この監視と違っています。", window.Form.View.NoticeLine);
         Assert.True(window.Form.View.NoticeWarning);
     });
 
@@ -204,7 +204,7 @@ public sealed class ReviewFixTests : IDisposable
 
         using var window = new Window(this);
         window.Form.Tick();
-        Assert.StartsWith("保存してある設定が、前回の Run と違っています。", window.Form.View.NoticeLine);
+        Assert.StartsWith("保存してある設定が、前回の監視と違っています。", window.Form.View.NoticeLine);
 
         window.NextChoice = MainForm.RunChoice.Shown;
         window.Start();
@@ -315,7 +315,7 @@ public sealed class ReviewFixTests : IDisposable
         window.Form.Tick();
 
         Assert.True(window.Form.View.Running);
-        Assert.Contains(window.Form.View.Notices, n => n.StartsWith("前回の Run の記録を保存できません", StringComparison.Ordinal));
+        Assert.Contains(window.Form.View.Notices, n => n.StartsWith("前回の監視の記録を保存できません", StringComparison.Ordinal));
         Assert.Contains("まだ 1 度も保存できていません", string.Join("\n", window.Form.View.Notices));
         Assert.False(records.IsPersisted);
 
@@ -324,7 +324,7 @@ public sealed class ReviewFixTests : IDisposable
         records.RetryWrite();
         window.Until(() => records.IsPersisted, "記録の書き込み");
         window.Form.Tick();
-        Assert.DoesNotContain(window.Form.View.Notices, n => n.StartsWith("前回の Run の記録を保存できません", StringComparison.Ordinal));
+        Assert.DoesNotContain(window.Form.View.Notices, n => n.StartsWith("前回の監視の記録を保存できません", StringComparison.Ordinal));
         Assert.NotNull(records.LastWrittenUtc);
     });
 
@@ -346,14 +346,14 @@ public sealed class ReviewFixTests : IDisposable
             window.Stop();
             window.Until(() => records.WriteProblem is not null, "記録の書き込みの失敗");
             window.Form.Tick();
-            Assert.Contains(window.Form.View.Notices, n => n.StartsWith("前回の Run の記録を保存できません", StringComparison.Ordinal));
+            Assert.Contains(window.Form.View.Notices, n => n.StartsWith("前回の監視の記録を保存できません", StringComparison.Ordinal));
         }
 
         // 書けるようになった。止まっている間は、時刻の更新による次の書き込みが来ないが、間を置いて書き直す
         // (書けないままだと、終了の前に電源が落ちたときに、次の起動で「利用者が停止」ではなく「中断」と出る)。
         window.Until(() => records.IsPersisted, "記録の書き直し", timeoutMs: 15000);
         window.Form.Tick();
-        Assert.DoesNotContain(window.Form.View.Notices, n => n.StartsWith("前回の Run の記録を保存できません", StringComparison.Ordinal));
+        Assert.DoesNotContain(window.Form.View.Notices, n => n.StartsWith("前回の監視の記録を保存できません", StringComparison.Ordinal));
         var load = new RunRecordStore(recordFile).Load();
         Assert.Equal(RunRecordLoadKind.Loaded, load.Kind);
         Assert.Equal(RunEndState.UserStopped, load.Record.LastRun!.State);

@@ -406,7 +406,7 @@ public sealed class DestinationOutageTests : IDisposable
         File.WriteAllBytes(foreignPart, [9, 9, 9]);
         probe.Reachable = true;
         await Advance(time, () => _log.DetailEntries.Any(e => e.Message.Contains("保存先 ID の照合: 期待する ID " + id, StringComparison.Ordinal)), "準備のやり直しの失敗", stepSeconds: 1);
-        await Advance(time, () => controller.GetStatus().Detail?.Contains("この Run の保存先ではありません") == true, "理由の表示", stepSeconds: 1);
+        await Advance(time, () => controller.GetStatus().Detail?.Contains("この監視の保存先ではありません") == true, "理由の表示", stepSeconds: 1);
         Assert.Equal(WatcherState.DestinationUnavailable, controller.State);
         Assert.Equal(id, probe.LastExpected); // 確かめは、最初の保存先 ID のまま
         Assert.Equal([9, 9, 9], File.ReadAllBytes(foreignPart));

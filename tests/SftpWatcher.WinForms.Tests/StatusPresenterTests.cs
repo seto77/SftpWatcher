@@ -330,7 +330,7 @@ public sealed class StatusPresenterTests
         {
             Host = "h", RemoteDirectory = "/data/run1", LocalDirectory = @"D:\Data\run1", IsPrevious = true,
             StoppedReason = "前回は中断", PreviousScanUtc = Now.AddDays(-1), PreviousSaveUtc = null,
-            AppNotices = [new AppNotice("前回の Run は、利用者の停止ではなく中断されています。", Warning: true)],
+            AppNotices = [new AppNotice("前回の監視は、利用者の停止ではなく中断されています。", Warning: true)],
         };
         var view = Build(null, context);
         Assert.Equal("前回の取得元", view.SourceCaption);
@@ -339,7 +339,7 @@ public sealed class StatusPresenterTests
         Assert.StartsWith("前回のサーバー確認 ", view.ScanClock);
         Assert.EndsWith("(記録時点)", view.ScanClock);
         Assert.Equal("前回の新着保存 なし", view.SaveClock);
-        Assert.Equal("前回の Run は、利用者の停止ではなく中断されています。", view.NoticeLine);
+        Assert.Equal("前回の監視は、利用者の停止ではなく中断されています。", view.NoticeLine);
         Assert.Contains("前回の取得元: /data/run1", view.Details);
     }
 
@@ -1548,8 +1548,11 @@ public sealed class StatusPresenterTests
         "タイムアウト", "リトライ", "セッション", "プロトコル", "keyboard-interactive", "Exception", "例外", "スレッド", "ロック",
     ];
 
-    /// <summary>名前を替えた、前のボタンの名前 (2026-12-05 [この Run を再開] → [監視を再開])。同じ文で、残っていないかも確かめる。</summary>
-    private static readonly string[] RetiredButtonNames = ["この Run を再開"];
+    /// <summary>
+    /// 替えた前の言い方 (2026-12-05 ボタン [この Run を再開] → [監視を再開]。監視 1 回ぶんの意味の「Run」→「監視」(0.3.6))。
+    /// 同じ文で、残っていないかも確かめる (実験の Run (フォルダ) の意味の「Run」は、残してよい)。
+    /// </summary>
+    private static readonly string[] RetiredButtonNames = ["この Run を再開", "前回の Run", "この Run", "新しい Run として", "止めた Run"];
 
     [Fact]
     public void 小窓と確認の画面と状態の一覧の文に_専門の言葉を出さない()

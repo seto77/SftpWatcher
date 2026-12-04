@@ -66,7 +66,7 @@ public sealed class ResumeDestinationTests : IDisposable
         var before = Snapshot(Data);
         var different = Assert.Throws<DestinationNotSameException>(() => new LocalFileStore(Data, Source) { ExpectedDestinationId = id }.Initialize());
         Assert.Equal("保存先 ID が違います", different.Reason);
-        Assert.Contains("この Run の保存先ではありません", different.Message);
+        Assert.Contains("この監視の保存先ではありません", different.Message);
         Assert.Equal(Data, different.DestinationDirectory);
         Assert.Equal(before, Snapshot(Data));
         Directory.Move(Data, other);

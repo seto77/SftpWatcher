@@ -125,7 +125,7 @@ public sealed class OperationLogTests : IDisposable
         Assert.Contains("秘密鍵のパスフレーズの欄: 変えました (値は書きません。保存もしません)", detailText);
         Assert.Contains("利用者の操作: [詳細・ログ] — 表示を 通常表示 から 通常表示 + [詳細・ログ] に切り替えます。", detailText);
         Assert.Contains("利用者の操作: [監視開始]", detailText);
-        Assert.Contains("監視を始めます (新しい Run): u@fake:22:/data/run1 → ", detailText);
+        Assert.Contains("監視を始めます (新しい監視): u@fake:22:/data/run1 → ", detailText);
         Assert.Contains("質問の画面を出しました: 「Verification code:」", detailText);
         Assert.Contains("質問「Verification code:」に、入力がありました (質問の画面を閉じました: 送信、", detailText);
         Assert.Contains("小窓の表示: (起動) → ■ 停止中", detailText);
