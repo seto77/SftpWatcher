@@ -570,6 +570,51 @@ public sealed class FolderLinkCheckTests : IDisposable
     }
 
     [Fact]
+    public async Task 種別を省くサーバーで_新しい項目が毎回入れ替わり_親の一覧を一回おきに読めなくても_一覧で後ろの古いRunに順番が回る()
+    {
+        // 上の試験と同じ形で、Run の親 (リンクの先) の一覧が、一回おきに権限で読めない。読めない回に、順番を待ち始めた時刻を捨てると、
+        // 読める回には毎回、初めて見た項目として後ろに戻り、Run にいつまでも順番が回らなかった (codex2 m10 B)。親を読めて、見えなくなったと
+        // 分かったときだけ捨てる。
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+        for (var i = 0; i < RemoteMonitor.ReprobeShare; i++)
+        {
+            var name = $"{Elsewhere}/run7/u{i:D2}.dat";
+            _remote.Put(name, FakeRemote.ContentFor(name, 10), _time.GetUtcNow().UtcDateTime, RemoteEntryKind.Unknown);
+        }
+
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        var rig = await CreateAsync();
+        await Scan(rig);
+
+        _remote.Put(Elsewhere + "/run7/new/a.img", 100);
+        var flood = new List<string>();
+        for (var scans = 1; !rig.Tracker.IsTracked("latest/new/a.img"); scans++)
+        {
+            Assert.True(scans <= 3, "順番を待った Run に、親を次に読めた走査で順番が回る");
+            foreach (var name in flood)
+            {
+                _remote.Remove(name);
+            }
+
+            flood.Clear();
+            _time.Advance(TimeSpan.FromSeconds(65));
+            for (var i = 0; i < RemoteMonitor.MaxFolderProbes - RemoteMonitor.ReprobeShare; i++)
+            {
+                var name = $"{Elsewhere}/run7/s{scans}_{i:D3}.dat";
+                _remote.Put(name, FakeRemote.ContentFor(name, 10), _time.GetUtcNow().UtcDateTime);
+                flood.Add(name);
+            }
+
+            // 2 回目は、親の一覧を読めない (読めないフォルダとして数え、その下の取得待ちは残す)。
+            var denied = scans % 2 == 0;
+            _remote.SetFolderUnreadable("latest", denied);
+            await Scan(rig);
+            Assert.Equal(denied ? 1 : 0, rig.Monitor.UnreadableFolders);
+        }
+    }
+
+    [Fact]
     public async Task 種別を省くサーバーで_まだ確かめていない項目が毎回上限の数だけ現れても_一度だけ種別を答えなかったRunを確かめ直して取得する()
     {
         // リンクの先の下の新しい Run を確かめた LSTAT が、一度だけ種別を答えなかった。その後、まだ確かめていない項目 (名前が対象に合わない) が、
@@ -654,17 +699,20 @@ public sealed class FolderLinkCheckTests : IDisposable
         Assert.True(rig.Monitor.UnreadableFolders >= RemoteMonitor.MaxFolderProbes - 1);
     }
 
-    [Fact]
-    public async Task リンクの先の下のRunの中を読む途中で切れた後_種別の答えが無くても_追跡中の画像を消さずに数える()
+    [Theory]
+    [InlineData("*.img")]
+    [InlineData("*")]
+    public async Task リンクの先の下のRunの中を読む途中で切れた後_種別の答えが無くても_追跡中の画像を消さずに数える(string pattern)
     {
         // リンクの先の下の新しい Run は、一覧ではフォルダと分かり、中を読み始めて画像を 1 件返した直後に接続が切れた。画像の追跡は始まったが、
         // フォルダと確かめた記録も、取得の履歴もまだ無い。その後、一覧も LSTAT も種別を答えなくなる。確かめ直しを休むと、その下の取得待ちを守らず、
         // 追跡中の画像を「消えた」とみなしていた (codex2 m7 A)。前にフォルダと分かった項目として数え、画像は追跡したまま残す。
+        // 名前の条件が既定の「*」でも同じ (読み終えた後でしかフォルダと覚えなかったので、Run をファイルの候補として扱い、守りが効かなかった。点検の指摘)。
         _remote.Put(Elsewhere + "/run7/new/a.img", 100);
         _remote.Put(Elsewhere + "/run7/new/b.img", 100);
         _remote.PutFolderLink("latest", Elsewhere + "/run7");
         _remote.ListingEntries = list => DropAfter(list, "a.img");
-        var rig = await CreateAsync();
+        var rig = await CreateAsync(pattern);
         _time.Advance(TimeSpan.FromSeconds(5));
         await Assert.ThrowsAsync<SftpConnectionLostException>(() => rig.Monitor.ScanOnceAsync(rig.Session, default));
         Assert.True(rig.Tracker.IsTracked("latest/new/a.img"));
@@ -685,6 +733,88 @@ public sealed class FolderLinkCheckTests : IDisposable
         await Fetch(rig, 2);
         AssertFetchedFrom("latest/new/a.img", Elsewhere + "/run7/new/a.img", 100);
         AssertFetchedFrom("latest/new/b.img", Elsewhere + "/run7/new/b.img", 100);
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
+    }
+
+    [Fact]
+    public async Task 種別を省くようになったサーバーで_Runの中を読む途中で切れた後_全部の名前を取得する設定でも_追跡中の画像を消さずに中を読む()
+    {
+        // 一覧でフォルダと分かる新しい Run の中を読み始め、画像を 1 件返した直後に接続が切れた。その後、一覧も LSTAT もフォルダの種別を答えなくなる。
+        // 名前の条件が「*」だと、フォルダと確かめた記録の無い Run は、ファイルの候補として扱われて中へ入らず、追跡中の画像を「消えた」とみなしていた
+        // (点検の指摘)。中の一覧を受け始めた時点でフォルダと覚え、次の走査でも中へ入る。
+        _remote.Put("run1/a.img", 100);
+        _remote.Put("run1/b.img", 100);
+        _remote.ListingEntries = list => DropAfter(list, "a.img");
+        var rig = await CreateAsync("*");
+        _time.Advance(TimeSpan.FromSeconds(5));
+        await Assert.ThrowsAsync<SftpConnectionLostException>(() => rig.Monitor.ScanOnceAsync(rig.Session, default));
+        Assert.True(rig.Tracker.IsTracked("run1/a.img"));
+
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.ListingEntries = null;
+        _remote.FolderAttributesUnknown = true;
+        await Scan(rig);
+        Assert.True(rig.Tracker.IsTracked("run1/a.img"), "追跡中の画像を、消えたとみなさない");
+        Assert.True(rig.Tracker.IsTracked("run1/b.img"), "次の走査でも中へ入る");
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
+        await Fetch(rig, 2);
+        AssertFetchedFrom("run1/b.img", "run1/b.img", 100);
+    }
+
+    [Fact]
+    public async Task LSTATでも種別を答えないサーバーで_中を読む途中で切れたRunを次に開けなくても_ファイルとみなさず_読めないフォルダに数えて画像を残す()
+    {
+        // 一覧でも LSTAT でもフォルダの種別を返さないサーバー。Run の中を読み始め、画像を 1 件返した直後に接続が切れた。次の走査で Run を開くと、
+        // 権限で失敗する (一時的に権限を外された、など)。開けなかった項目をファイルとみなすと、数えずに緑のまま、追跡中の画像を「消えた」とみなし、
+        // 10 分は読み直さなかった (点検の指摘)。中の一覧を受け始めた Run はフォルダと覚え、開けなければ読めないフォルダとして数える。
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.FolderAttributesUnknown = true;
+        _remote.Put("run1/a.img", 100);
+        _remote.Put("run1/b.img", 100);
+        _remote.ListingEntries = list => DropAfter(list, "a.img");
+        var rig = await CreateAsync();
+        _time.Advance(TimeSpan.FromSeconds(5));
+        await Assert.ThrowsAsync<SftpConnectionLostException>(() => rig.Monitor.ScanOnceAsync(rig.Session, default));
+        Assert.True(rig.Tracker.IsTracked("run1/a.img"));
+
+        _remote.ListingEntries = null;
+        _remote.SetFolderUnreadable("run1", true);
+        await Scan(rig);
+        Assert.True(rig.Tracker.IsTracked("run1/a.img"), "追跡中の画像を、消えたとみなさない");
+        Assert.Equal((1, "run1"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
+
+        // 読めるようになれば、中を読んで取得し、数から外れる。
+        _remote.SetFolderUnreadable("run1", false);
+        await Fetch(rig, 2);
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
+    }
+
+    [Fact]
+    public async Task LSTATでも種別を答えないサーバーで_監視を始め直した後_取得の履歴のあるRunを開けなければ_読めないフォルダに数える()
+    {
+        // 一覧でも LSTAT でもフォルダの種別を返さないサーバー。前の監視で Run の中を取得した。監視を始め直すと、前に開けた記録は消える。
+        // その Run を開くと権限で失敗するとき、ファイルとみなすと、数えずに緑のまま、中に増えた画像を取得しなかった (点検の指摘)。
+        // 取得の履歴に、その下のファイルがあれば、読めないフォルダとして数える。
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.FolderAttributesUnknown = true;
+        _remote.Put("run1/a.img", 100);
+        var first = await CreateAsync();
+        await Fetch(first, 1);
+        Assert.Equal(0, first.Monitor.UnreadableFolders);
+
+        _remote.Put("run1/b.img", 100);
+        _remote.SetFolderUnreadable("run1", true);
+        var rig = await RestartAsync();
+        for (var i = 0; i < 2; i++)
+        {
+            await Scan(rig);
+            Assert.Equal((1, "run1"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
+        }
+
+        // 読めるようになれば、中を読んで取得し、数から外れる。
+        _remote.SetFolderUnreadable("run1", false);
+        await Fetch(rig, 2);
+        AssertFetchedFrom("run1/b.img", "run1/b.img", 100);
         Assert.Equal(0, rig.Monitor.UnreadableFolders);
     }
 

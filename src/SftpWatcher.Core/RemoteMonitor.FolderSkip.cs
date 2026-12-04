@@ -458,6 +458,12 @@ internal sealed partial class RemoteMonitor
                     // 直前に、こうした読み直しで接続が切れた。この走査は、読み直しを休んで、最後まで終える。
                     walk.Unreadable.Add(item.Folder);
                 }
+                else if (_limitDeferred.Contains(item.Folder))
+                {
+                    // 前の走査で、ほかのフォルダの後に回していたために、中へ入るフォルダの数の上限で入れなかった。この走査では、後に回さずに
+                    // 読む順で読む (後に回すと、上限に当たる走査では、名前順で前でも、いつまでも読まれない。また切れたら、また間を空ける。codex2 m10 B)。
+                    pending.Enqueue(item);
+                }
                 else
                 {
                     late.Enqueue(item);
@@ -864,15 +870,25 @@ internal sealed partial class RemoteMonitor
             }
         }
 
-        if (_probeWaits.Count > 0)
+        if (_probeWaits.Count > 0 || _limitDeferred.Count > 0)
         {
-            // 確かめる順番を待っている項目のうち、この走査で候補に出てこなかったもの (無くなった・親を読まなかった)。また見えたら、
-            // 初めて見た項目として扱う (一覧の順に確かめ、入らなければ、そこから待つ)。
+            // 確かめる順番を待っている項目と、数の上限で入れなかった項目のうち、親の中をこの走査で読めたのに見えなかったもの (無くなった・
+            // フォルダではないと分かった)。また見えたら、初めて見た項目として扱う。親を読めなかった・省いた・数の上限で入らなかった回には
+            // 捨てない (捨てると、親を一回おきに読めないだけで、読める回には毎回初めて見た項目に戻り、後ろの古い Run に順番が回らない。codex2 m10 B)。
             var seen = new HashSet<string>(walk.Seen, StringComparer.Ordinal);
-            foreach (var name in _probeWaits.Keys.Where(name => !seen.Contains(name)).ToList())
+            var listed = new HashSet<string>(walk.Listed.Select(static f => f.Folder), StringComparer.Ordinal);
+            bool Gone(string name)
+            {
+                var cut = name.LastIndexOf('/');
+                return !seen.Contains(name) && (cut < 0 || listed.Contains(name[..cut]));
+            }
+
+            foreach (var name in _probeWaits.Keys.Where(Gone).ToList())
             {
                 _probeWaits.Remove(name);
             }
+
+            _limitDeferred.RemoveWhere(Gone);
         }
 
         if (walk.Skip is not { } pass)

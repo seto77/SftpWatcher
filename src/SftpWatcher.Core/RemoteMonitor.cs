@@ -515,8 +515,14 @@ internal sealed partial class RemoteMonitor
     // まだ確かめていない項目のうち、確かめる数の上限のために順番を待ったものと、初めて待った時刻。次の走査からは、確かめ直しと同じに、
     // 時刻の古いものから回す (TakeProbes)。一覧の順のままにすると、一覧で前に来る新しい項目が毎回上限の近くまで現れるとき、後ろの (古い)
     // Run に、いつまでも順番が回らない (待っている間は数えないので、緑のまま取得しない。codex2 m9 B)。確かめたら (答えにかかわらず) 消す。
-    // 見えなくなったら消す (EndFolderSkip)。
+    // 親の中を読めて、見えなくなったら消す (EndFolderSkip。親を読めなかった回には消さない。codex2 m10 B)。
     private readonly Dictionary<string, long> _probeWaits = new(StringComparer.Ordinal);
+
+    // 中へ入るフォルダの数の上限 (FolderLimit) に当たった走査で、後に回していたために入れなかった項目 (続けて接続が切れたので、ほかのフォルダの
+    // 後で読むフォルダ・後に回して確かめ、LSTAT でも種別の答えが無かった、開いて確かめる項目)。次の走査では、後に回さずに、ほかのフォルダと
+    // 同じ読む順 (上限を超える見込みのときは名前の順) で読む・確かめる。後に回したままだと、上限に当たる走査では、名前順で前の Run でも、毎回
+    // 後ろのフォルダが先に上限を使い切り、いつまでも読まれない (上限で入らないのは、名前順で最後のもの。codex2 m10 B)。読む順番が来たら消す。
+    private readonly HashSet<string> _limitDeferred = new(StringComparer.Ordinal);
 
     // 一覧で種別の分からなかった項目のうち、フォルダと分かったもの (LSTAT の答え、またはフォルダとして読めた)。
     // 次からはフォルダとして中へ入り、読めないときは「読めないフォルダ」として扱う (中の取得待ちを、消えたとはみなさない)。
@@ -1177,6 +1183,9 @@ internal sealed partial class RemoteMonitor
             // ここから先で接続が切れたら、このフォルダで切れたと覚える (続けて切れるフォルダは、次から後回しにする)。
             walk.Current = item.Folder;
             walk.CurrentRotation = item.Rotation;
+
+            // 前の走査で、後に回していたために、数の上限で入れなかった項目か (読む順番が来たので、記録は消す)。
+            var limitFirst = _limitDeferred.Count > 0 && _limitDeferred.Remove(item.Folder);
             if (item.Probe && !item.Link)
             {
                 // 種別の分からない項目。開いてみる前に、LSTAT でフォルダかを確かめる (開くとリンクの先へ入ってしまうため)。
@@ -1186,7 +1195,16 @@ internal sealed partial class RemoteMonitor
                 var recheck = item.UnderLink && _knownFolders.Contains(item.Folder);
                 if (!recheck && !item.Taken)
                 {
-                    if (ReprobeDue(item.Folder) is { } due)
+                    // 前の走査で、後に回して確かめたために、開いて確かめる前に数の上限に当たった項目は、後に回さずに、ここで (読む順で) 確かめる
+                    // (確かめる数は、これまでどおり 256 個のうち。後に回すと、上限に当たる走査では、名前順で前でも毎回開けない。codex2 m10 B)。
+                    var inOrder = limitFirst && walk.Probes < MaxFolderProbes;
+                    if (limitFirst && !inOrder)
+                    {
+                        // 確かめる数を使い切っていた。次の走査で、また読む順で確かめる。
+                        _limitDeferred.Add(item.Folder);
+                    }
+
+                    if (!inOrder && ReprobeDue(item.Folder) is { } due)
                     {
                         // 前に確かめて、フォルダと分からなかった項目 (ファイルと分かった・リンクの先の下で種別の答えが無かった・確かめられなかった)。
                         // 確かめ直しは、読むと決めたフォルダを読んだ後で、確かめ直す時期の古いものから行う (TakeProbes)。一覧の順に確かめ直すと、
@@ -1203,7 +1221,7 @@ internal sealed partial class RemoteMonitor
                         continue;
                     }
 
-                    if (walk.Probes >= MaxFolderProbes - ReprobeShare)
+                    if (!inOrder && walk.Probes >= MaxFolderProbes - ReprobeShare)
                     {
                         // まだ確かめていない項目が多い。ここから先は、読むと決めたフォルダを読んだ後で、確かめ直しと分け合って確かめる
                         // (確かめ直す時期の来た項目があれば、ReprobeShare 個はそれに残す。TakeProbes。codex2 m8 B)。
@@ -1287,6 +1305,12 @@ internal sealed partial class RemoteMonitor
                     // LSTAT でも種別が分からない (フォルダとして開いて確かめる項目)。次の走査では、後に回さずに一覧の順で確かめる
                     // (後に回すと、上限のある走査では毎回ここに来て、名前順で前のフォルダでも、開いて確かめられない)。
                     _notFolders.Remove(item.Folder);
+                    if (item.Taken)
+                    {
+                        // 後に回して確かめたので、開いて確かめる前に、読む順で後ろのフォルダが上限を使った。次の走査では、まだ確かめていない
+                        // 項目が前に多く並んでも、後に回さずに読む順で確かめる (codex2 m10 B)。
+                        _limitDeferred.Add(item.Folder);
+                    }
                 }
 
                 if (!walk.Full)
@@ -1310,7 +1334,14 @@ internal sealed partial class RemoteMonitor
                         }
                     }
 
-                    walk.NotEntered.AddRange(late.Select(p => p.Folder));
+                    foreach (var next in late)
+                    {
+                        // 続けて接続が切れたので、ほかのフォルダの後に回していたフォルダ。次の走査では、後に回さずに読む順で読む
+                        // (後に回すと、上限に当たる走査では、名前順で前でも、いつまでも読まれない。codex2 m10 B)。
+                        walk.NotEntered.Add(next.Folder);
+                        _limitDeferred.Add(next.Folder);
+                    }
+
                     late.Clear();
                     while (walk.Skip is { } left && left.Due.TryDequeue(out var skipped, out _))
                     {
@@ -1394,6 +1425,14 @@ internal sealed partial class RemoteMonitor
                     }
 
                     listed++;
+                    if (listed == 1 && !item.Link)
+                    {
+                        // 中の一覧を受け始めた (フォルダと分かった)。ここで覚える: 読み終える前に切れても、次の走査で一覧に種別が無ければ、
+                        // フォルダとして入り (名前の条件が「*」でも、ファイルの候補にしない)、開けなければ読めないフォルダとして数え、中の取得待ちを
+                        // 残す (読み終えた後で覚えると、途中で切れた Run の、追跡中の画像を「消えた」とみなしえた。点検の指摘。m7 A と同じ守り)。
+                        _knownFolders.Add(item.Folder);
+                    }
+
                     if (!RemoteFolders.IsFolderName(entry.Name))
                     {
                         // "." と ".."、パスの一部にできない名前 (区切りを含むなど) は、サブフォルダの中では扱わない。
@@ -1593,10 +1632,14 @@ internal sealed partial class RemoteMonitor
     }
 
     /// <summary>サブフォルダを読めなかった。</summary>
-    /// <param name="notFolder">種別の分からない項目を、フォルダか試して開けなかった (ファイルだったとみなす)。</param>
+    /// <param name="notFolder">
+    /// 種別の分からない項目を、フォルダか試して開けなかった (ファイルだったとみなす)。ただし、その下に取得の履歴か追跡中の名前があれば、
+    /// 前にフォルダだったと分かるので、読めないフォルダとして扱う (中の取得待ちを残し、数える。監視を始め直すと、前に読めた記録は消えるので、
+    /// 履歴で補う。ファイルとみなすと、読む権限を外された Run を、緑のまま 10 分ずつ読まなかった。点検の指摘)。
+    /// </param>
     private void FolderFailed(TreeWalk walk, string folder, bool notFolder, Exception ex)
     {
-        if (notFolder)
+        if (notFolder && (ex is RemoteNotFoundException || !HadFilesUnder(folder, walk)))
         {
             NotFolder(folder, "フォルダとして開けない: " + DiagnosticText.OneLine(ex.Message));
             return;
