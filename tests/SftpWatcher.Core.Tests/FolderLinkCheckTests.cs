@@ -963,6 +963,7 @@ public sealed class FolderLinkCheckTests : IDisposable
         Assert.Equal(0, rig.Monitor.UnreadableFolders);
 
         // 新しいリンク zzz ができ、Run のフォルダにも画像が増えた (3 個とも読み直す)。上限で切り上げると、zzz と in は確かめないまま残る。
+        // Run のフォルダは、いちばん古いもの (同じ日時なので、名前の小さい 100001) に入らない。
         _remote.Put(Elsewhere + "/run7/b.img", 110);
         _remote.PutFolderLink("zzz", Elsewhere + "/run7");
         for (var i = 1; i <= 3; i++)
@@ -977,7 +978,7 @@ public sealed class FolderLinkCheckTests : IDisposable
         Assert.Equal(2, rig.Monitor.UnreadableFolders); // 入らなかった Run のフォルダ 1 個と、確かめなかった zzz (in は数えない)
         Assert.Equal("zzz", rig.Monitor.UnreadableFolderExample);
         Assert.StartsWith("zzz: サブフォルダが多すぎるので (2 個まで)", rig.Monitor.UnreadableFolderReasons[0], StringComparison.Ordinal); // 理由は、リンクの先ではなく上限
-        Assert.Contains(rig.Monitor.UnreadableFolderReasons, reason => reason.StartsWith("100003: サブフォルダが多すぎるので (2 個まで)", StringComparison.Ordinal));
+        Assert.Contains(rig.Monitor.UnreadableFolderReasons, reason => reason.StartsWith("100001: サブフォルダが多すぎるので (2 個まで)", StringComparison.Ordinal));
 
         rig.Monitor.FolderLimit = 100;
         await Fetch(rig, 7);

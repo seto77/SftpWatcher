@@ -329,6 +329,40 @@ public sealed class FileStateTrackerTests : IDisposable
     }
 
     [Fact]
+    public void 先に受けた一覧は_読み始めた後に変わった追跡には当てはめず_見えたことだけを使う()
+    {
+        // サブフォルダを同時に読むと、一覧を読み始めてから処理するまでに間がある。その間に追跡が変わったら (個別の確かめで新しい大きさを
+        // 見た、取得を終えた、など)、一覧の大きさ・日時は古いので当てはめない。名前が見えたことだけを使う (0.3.6)。
+        var tracker = Create();
+        tracker.Observe(File("a.img", 100), scanId: 1);
+        _time.Advance(TimeSpan.FromSeconds(2));
+        tracker.Observe(File("a.img", 100), scanId: 2);
+        Assert.True(tracker.TryDequeue(out var file, out _, out _));
+        tracker.MarkCompleted(file, "x");
+        tracker.Observe(File("b.img", 100), scanId: 2);
+
+        // 一覧を読み始めた (a.img・b.img とも 100 バイト)。その後、a.img の書き足しを個別の確かめで見て、b.img も別の確かめで大きくなったと見た。
+        var began = TrackedFile.ChangeSeqNow;
+        var ticket = Assert.Single(tracker.TakeRecentCompleted(1, TimeSpan.FromMinutes(1), 10));
+        Assert.Equal(ObserveOutcome.ChangedAfterCompletion, tracker.ApplyRecentRecheck(ticket, File("a.img", 120, 9)));
+        tracker.Observe(File("b.img", 150, 3), scanId: 3);
+
+        // 先に受けた一覧を、後で処理する。大きさは、新しく見た方のまま (100 に戻さない)。
+        Assert.Equal(ObserveOutcome.None, tracker.Observe(File("a.img", 100), scanId: 4, seenSeq: began));
+        Assert.Equal(ObserveOutcome.None, tracker.Observe(File("b.img", 100), scanId: 4, seenSeq: began));
+        Assert.Equal(120, file.RemoteSizeNow);
+        Assert.Equal(FileState.Completed, file.State);
+
+        // 名前が見えたことは使う: 走査 4 を最後まで終えても、b.img (取得前) を消えたとはみなさない。
+        Assert.Equal(0, tracker.CompleteScan(4));
+        Assert.Equal(1, tracker.GetCounts().Stabilizing);
+
+        // 読み始めた後に変わっていなければ、これまでどおり当てはめる。
+        _time.Advance(TimeSpan.FromSeconds(2));
+        Assert.Equal(ObserveOutcome.Queued, tracker.Observe(File("b.img", 150, 3), scanId: 5, seenSeq: TrackedFile.ChangeSeqNow));
+    }
+
+    [Fact]
     public void 危ない名前と保存先の衝突は要確認にして転送しない()
     {
         System.IO.File.WriteAllBytes(_dir.File("exists.img"), new byte[5]);

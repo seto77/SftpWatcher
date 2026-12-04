@@ -411,6 +411,12 @@ internal sealed partial class RemoteMonitor
         /// </summary>
         public long? SeenAt;
 
+        /// <summary>
+        /// いま流している、先に受けた一覧を読み始めたときの、追跡の変更の通し番号 (<see cref="TrackedFile.ChangeSeqNow"/>。<see cref="SeenAt"/> と同じときだけ)。
+        /// 状態管理へ渡す (<see cref="FileStateTracker.Observe"/> の seenSeq。それより後に変わった追跡には、一覧の大きさ・日時を当てはめない)。
+        /// </summary>
+        public long? SeenSeq;
+
         /// <summary>数の上限 (<see cref="RemoteFolders.MaxFolders"/>) のために入らなかったサブフォルダ。その下の名前も、消えたとはみなさない。</summary>
         public List<string> NotEntered { get; } = [];
 
@@ -1138,7 +1144,7 @@ internal sealed partial class RemoteMonitor
             var together = false;
             if (pending.TryDequeue(out var item))
             {
-                together = walk.Ahead is { } window && CanReadAhead(item, window);
+                together = walk.Ahead is { } window && CanReadAhead(item, window, walk.ScanId);
             }
             else if (!late.TryDequeue(out item))
             {
@@ -1389,6 +1395,7 @@ internal sealed partial class RemoteMonitor
                 // 項目を見た時刻は、読み始めた時刻 (処理する時刻ではない)。状態管理は、同じ大きさ・日時を見たときの判定に、この時刻を使う。
                 began = read.Began;
                 walk.SeenAt = read.Began;
+                walk.SeenSeq = read.BeganSeq;
                 enumerator = new Replay(read, cancellationToken);
             }
             else
@@ -1477,6 +1484,7 @@ internal sealed partial class RemoteMonitor
             finally
             {
                 walk.SeenAt = null;
+                walk.SeenSeq = null;
                 await enumerator.DisposeAsync().ConfigureAwait(false);
             }
 
@@ -1613,11 +1621,14 @@ internal sealed partial class RemoteMonitor
 
             found.Clear();
 
+            // この親の下を足すと数の上限を超えるときは、種別がフォルダと分かっている項目のうち、更新日時の古いものから中へ入らない
+            // (2026-12-05 作者の決定「超えたら、古いものから見張りを外す」。0.3.5 までは、この親の下を省かずに名前順に読み、名前順の最後に
+            // 入らなかった: 番号の名前の Run では、いちばん新しいものを外し、上限を超えている間は毎回、全部を読んでいた)。
+            // 判断は親の一覧ごと: 階層が 2 段以上のときは、先に読んだ親 (更新日時の新しい方) の下から入る。
+            ExcludeOldest();
+
             // 変わっていないフォルダは省き、読むものは更新日時の新しいものから読む (RemoteMonitor.FolderSkip.cs)。
-            // この親の下を足すと数の上限を超えるときは、この親の下は、これまでどおり名前順に全部読む (上限で入らないのは、名前順の最後)。
-            // 判断は親の一覧ごと: 階層が 2 段以上のときは、先に読んだ親 (更新日時の新しい方) の下は、省く・新しい順のまま。
-            if (walk.Skip is { } pass && !_folderSkipOff
-                && walk.Folders + walk.Skipped.Count + walk.Unreadable.Count + pending.Count + late.Count + pass.Due.Count + batch.Count <= FolderLimit)
+            if (walk.Skip is { } pass && !_folderSkipOff)
             {
                 PlanFolders(batch, walk, pass, pending, late);
             }
@@ -1628,6 +1639,37 @@ internal sealed partial class RemoteMonitor
                     Route(item, walk, pending, late);
                 }
             }
+        }
+
+        void ExcludeOldest()
+        {
+            // 列に入れた分 (読む・後回し・順繰りの読み直し) も、上限に数える。
+            var room = FolderLimit - (walk.Folders + walk.Skipped.Count + walk.Unreadable.Count + pending.Count + late.Count + (walk.Skip?.Due.Count ?? 0));
+            if (batch.Count <= room)
+            {
+                return;
+            }
+
+            // 外すのは、種別がフォルダと分かっている項目だけ。種別を確かめる項目とリンクは、確かめる前には外さない (外すと、ファイルだった項目を
+            // 入らなかったフォルダに数え、黄色が消えない。codex2 m8 B)。それらの枠は空けておかない (たいていはファイルか、入らないリンク。
+            // 空けておくと、そのぶん Run のフォルダを外す)。フォルダと分かって枠が足りなければ、これまでどおり、上限に当たったところで入らない。
+            var plain = batch.Count(static item => item.Plain && !item.Link);
+            var keep = Math.Max(0, room);
+            if (plain <= keep)
+            {
+                return;
+            }
+
+            // 同じ日時なら、名前の大きい方を新しいとみなす (番号の名前の Run。省く判断の「新しい方から 8 個」と同じ並び)。
+            var excluded = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var item in batch.Where(static item => item.Plain && !item.Link)
+                         .OrderByDescending(static item => item.Modified).ThenByDescending(static item => item.Folder, StringComparer.Ordinal).Skip(keep))
+            {
+                excluded.Add(item.Folder);
+                walk.NotEntered.Add(item.Folder);
+            }
+
+            batch.RemoveAll(item => excluded.Contains(item.Folder));
         }
     }
 
@@ -1963,7 +2005,7 @@ internal sealed partial class RemoteMonitor
         if (walk.NotEntered.Count > 0 && !_folderLimitLogged)
         {
             _folderLimitLogged = true;
-            _log.Warn($"サブフォルダが多すぎるため ({FolderLimit:N0} 個まで)、{walk.NotEntered.Count:N0} 個のフォルダの中を見ていません (例: {PathOf(walk.NotEntered[0])})。取得元が広すぎないか、確かめてください (通常は、実験のフォルダを指定します)。");
+            _log.Warn($"サブフォルダが多すぎるため ({FolderLimit:N0} 個まで)、{walk.NotEntered.Count:N0} 個のフォルダの中を見ていません (更新日時の古いものから外しています。例: {PathOf(walk.NotEntered[0])})。取得元が広すぎないか、確かめてください (通常は、実験のフォルダを指定します)。");
         }
 
         if (walk.TooDeep.Count > 0 && !_depthLimitLogged)
@@ -2631,8 +2673,8 @@ internal sealed partial class RemoteMonitor
                 }
 
                 _metrics.ScanProgressed(matched);
-                // 同時に読んで先に受けた一覧の項目なら、サーバーで読み始めた時刻を添える (RemoteMonitor.ReadAhead.cs)。
-                Report(entry.Name, _tracker.Observe(entry, scanId, seenAt: walk.SeenAt));
+                // 同時に読んで先に受けた一覧の項目なら、サーバーで読み始めた時刻と、そのときの追跡の変更の通し番号を添える (RemoteMonitor.ReadAhead.cs)。
+                Report(entry.Name, _tracker.Observe(entry, scanId, seenAt: walk.SeenAt, seenSeq: walk.SeenSeq));
             }
 
             listed = true;

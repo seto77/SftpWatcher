@@ -32,13 +32,58 @@ public sealed class TrackedFile
 
     public string Name { get; }
 
-    public FileState State { get; internal set; }
+    public FileState State
+    {
+        get => _state;
+        internal set
+        {
+            _state = value;
+            Touch();
+        }
+    }
 
     /// <summary>最後に観測した (転送中は転送開始時点の) サイズ。</summary>
-    public long Size { get; internal set; }
+    public long Size
+    {
+        get => _size;
+        internal set
+        {
+            _size = value;
+            Touch();
+        }
+    }
 
     /// <summary>最後に観測した (転送中は転送開始時点の) 更新日時。</summary>
-    public DateTime LastWriteTimeUtc { get; internal set; }
+    public DateTime LastWriteTimeUtc
+    {
+        get => _lastWriteTimeUtc;
+        internal set
+        {
+            _lastWriteTimeUtc = value;
+            Touch();
+        }
+    }
+
+    private FileState _state;
+    private long _size;
+    private DateTime _lastWriteTimeUtc;
+    private long _remoteSizeNow;
+    private DateTime _remoteLastWriteTimeUtcNow;
+    private bool _isLink;
+
+    // 変更の通し番号 (全部の追跡で共通。状態・覚えている大きさと日時・リンクかどうかを変えるたびに進む)。
+    private static long s_changeSeq;
+
+    /// <summary>いまの変更の通し番号 (<see cref="ChangeSeq"/> と比べる)。</summary>
+    internal static long ChangeSeqNow => Volatile.Read(ref s_changeSeq);
+
+    /// <summary>
+    /// この追跡の状態・覚えている大きさと日時・リンクかどうかを、最後に変えたときの通し番号。サブフォルダを同時に読んで先に受けた一覧を
+    /// 後で処理するとき、読み始めた後に変わった追跡には、その一覧の大きさ・日時を当てはめない (<see cref="FileStateTracker.Observe"/> の seenSeq)。
+    /// </summary>
+    internal long ChangeSeq { get; private set; }
+
+    private void Touch() => ChangeSeq = Interlocked.Increment(ref s_changeSeq);
 
     /// <summary>要確認・再試行待ちになった理由。</summary>
     public string? Problem { get; internal set; }
@@ -77,11 +122,37 @@ public sealed class TrackedFile
     internal bool ChangeAfterCompletionReported;
     internal long SizeAtDownload;
     internal DateTime LastWriteTimeUtcAtDownload;
-    internal long RemoteSizeNow;
-    internal DateTime RemoteLastWriteTimeUtcNow;
+
+    internal long RemoteSizeNow
+    {
+        get => _remoteSizeNow;
+        set
+        {
+            _remoteSizeNow = value;
+            Touch();
+        }
+    }
+
+    internal DateTime RemoteLastWriteTimeUtcNow
+    {
+        get => _remoteLastWriteTimeUtcNow;
+        set
+        {
+            _remoteLastWriteTimeUtcNow = value;
+            Touch();
+        }
+    }
 
     // シンボリックリンクとして一覧に出ているか (リンクの先の属性は一覧に含まれないので、1 件ずつ問い合わせて確かめる)。
-    internal bool IsLink;
+    internal bool IsLink
+    {
+        get => _isLink;
+        set
+        {
+            _isLink = value;
+            Touch();
+        }
+    }
 
     // この実行の中で取得を終えた時刻 (履歴で取得済みと分かったものは 0)。
     internal long CompletedAt;
@@ -973,11 +1044,16 @@ public sealed partial class FileStateTracker
     /// この時刻で行う (処理した時刻で測ると、見た時刻が実際より遅くなり、安定待ちを満たしたことになりかねない)。
     /// 変わったのを見たときは、いまの時刻から測り直す (待つ時間は長くなる側)。
     /// </param>
-    public ObserveOutcome Observe(in RemoteEntry entry, long scanId, bool viaLink = false, string? route = null, long? seenAt = null)
+    /// <param name="seenSeq">
+    /// その一覧を読み始めたときの変更の通し番号 (<see cref="TrackedFile.ChangeSeqNow"/>。<paramref name="seenAt"/> と一緒に渡す)。
+    /// それより後に、ほかの経路 (個別の確認・転送・取り直し・利用者の指示など) がこの追跡を変えていたら、一覧の大きさ・日時は古いので
+    /// 当てはめず、名前が見えたことだけを使う (消えたとはみなさない。2026-12-05、codex2 f2 B: 落ち着いていないフォルダも同時に読むため)。
+    /// </param>
+    public ObserveOutcome Observe(in RemoteEntry entry, long scanId, bool viaLink = false, string? route = null, long? seenAt = null, long? seenSeq = null)
     {
         try
         {
-            return ObserveCore(entry, scanId, viaLink, route ?? (viaLink ? "一覧 (リンクの先)" : "一覧"), seenAt);
+            return ObserveCore(entry, scanId, viaLink, route ?? (viaLink ? "一覧 (リンクの先)" : "一覧"), seenAt, seenSeq);
         }
         finally
         {
@@ -985,7 +1061,7 @@ public sealed partial class FileStateTracker
         }
     }
 
-    private ObserveOutcome ObserveCore(in RemoteEntry entry, long scanId, bool viaLink, string route, long? seenAt)
+    private ObserveOutcome ObserveCore(in RemoteEntry entry, long scanId, bool viaLink, string route, long? seenAt, long? seenSeq)
     {
         var now = _time.GetTimestamp();
         var seen = seenAt is { } at && at < now ? at : now;
@@ -994,7 +1070,7 @@ public sealed partial class FileStateTracker
             _route = route;
             try
             {
-                return ObserveLocked(entry, scanId, viaLink, now, seen);
+                return ObserveLocked(entry, scanId, viaLink, now, seen, seenSeq);
             }
             finally
             {
@@ -1003,9 +1079,22 @@ public sealed partial class FileStateTracker
         }
     }
 
-    private ObserveOutcome ObserveLocked(in RemoteEntry entry, long scanId, bool viaLink, long now, long seen)
+    private ObserveOutcome ObserveLocked(in RemoteEntry entry, long scanId, bool viaLink, long now, long seen, long? seenSeq)
     {
         {
+            if (seenSeq is { } readSeq && _files.TryGetValue(entry.Name, out var changed) && changed.ChangeSeq > readSeq)
+            {
+                // 先に受けた一覧を読み始めた後で、この追跡が変わった。一覧の大きさ・日時・種別は、それより古いので当てはめない
+                // (当てはめると、例えば取得を終えたファイルに、取得前の大きさを「取得後に変わった」として記録しうる)。名前が見えたことだけを使う。
+                if (changed.LastAttributeScan != scanId)
+                {
+                    changed.LastSeenScan = scanId;
+                    changed.LastAttributeScan = scanId;
+                }
+
+                return ObserveOutcome.None;
+            }
+
             _unresolvedLinks.Remove(entry.Name);
             if (!_files.TryGetValue(entry.Name, out var file))
             {
@@ -1588,7 +1677,13 @@ public sealed partial class FileStateTracker
     /// 中の名前の追跡を外した後、まだ中を読み直していないフォルダ (<see cref="SettleDirtyFolders"/>) も入れる。
     /// 追跡中の名前を 1 回なめるだけ (件数に比例)。
     /// </summary>
-    internal HashSet<string> BusyFolders(TimeSpan quiet)
+    /// <param name="quiet">この実行で転送したものを、落ち着いたとみなすまでの時間。</param>
+    /// <param name="hot">
+    /// 渡せば、落ち着いていないフォルダのうち、待っているだけではないもの (<see cref="IsWaitingOnly"/> でない追跡のあるフォルダ・
+    /// 先を読めていないリンクのあるフォルダ・中を読み直していないフォルダ。上の階層も含む) を入れる。それ以外の落ち着いていないフォルダは、
+    /// ほかの一覧と同時に読んでよい (RemoteMonitor.ReadAhead.cs)。
+    /// </param>
+    internal HashSet<string> BusyFolders(TimeSpan quiet, HashSet<string>? hot = null)
     {
         var busy = new HashSet<string>(StringComparer.Ordinal);
         var now = _time.GetTimestamp();
@@ -1600,6 +1695,10 @@ public sealed partial class FileStateTracker
                 if (file.Name.Contains('/') && !IsSettled(file, now, quietTicks))
                 {
                     AddFolders(busy, file.Name);
+                    if (hot is not null && !IsWaitingOnly(file))
+                    {
+                        AddFolders(hot, file.Name);
+                    }
                 }
             }
 
@@ -1610,11 +1709,20 @@ public sealed partial class FileStateTracker
                 {
                     AddFolders(busy, folder);
                 }
+
+                if (hot is not null && hot.Add(folder))
+                {
+                    AddFolders(hot, folder);
+                }
             }
 
             foreach (var name in _unresolvedLinks.Keys)
             {
                 AddFolders(busy, name);
+                if (hot is not null)
+                {
+                    AddFolders(hot, name);
+                }
             }
         }
 
@@ -1740,10 +1848,25 @@ public sealed partial class FileStateTracker
     /// <summary>この追跡が落ち着いているか (<see cref="BusyFolders"/>)。鍵の中で呼ぶ。迷うものは「落ち着いていない」に倒す。</summary>
     private bool IsSettled(TrackedFile file, long now, long quietTicks) =>
         file.State == FileState.Completed
-        && !file.IsRefetch
+        && (file.ActiveAt == 0 || now - file.ActiveAt >= quietTicks)
+        && IsCalm(file);
+
+    /// <summary>
+    /// この追跡は、待っているだけか: リンクではなく、完成待ち・転送待ち・転送中、または取得済みで、取り直し・照合・変化の記録・内容の読み直し
+    /// の途中でない (取得したばかりで、落ち着くまでの時間の中にあるものを含む)。こうした追跡しかない (落ち着いていない) フォルダは、
+    /// ほかの一覧と同時に読んでよい (<see cref="BusyFolders"/> の hot。2026-12-05 作者の決定: 書き込みの終わりや転送を待っているだけの
+    /// フォルダが多いとき、1 つずつ読むと走査が長くなるため)。鍵の中で呼ぶ。迷うものは「待っているだけではない」に倒す。
+    /// </summary>
+    private bool IsWaitingOnly(TrackedFile file) =>
+        file.State is FileState.Stabilizing or FileState.Queued or FileState.Downloading or FileState.Completed
+        && !file.IsLink
+        && IsCalm(file);
+
+    /// <summary>取り直し・照合・変化の記録・内容の読み直し・リンクの確かめ直しの途中でないか (<see cref="IsSettled"/>・<see cref="IsWaitingOnly"/>)。</summary>
+    private bool IsCalm(TrackedFile file) =>
+        !file.IsRefetch
         && !file.IsAutoRefetch
         && !file.RefetchHeldSmaller
-        && (file.ActiveAt == 0 || now - file.ActiveAt >= quietTicks)
         // リンクは、先の確かめ直しが済んでいること。ただし、直前の最後まで終わった走査で見えなかったリンク (サーバーから消えた) は、
         // 確かめ直しの予定が進まないので、ここでは数えない (消えたリンクのために、そのフォルダを毎回読み続けない)。
         && (!file.IsLink || file.LastSeenScan < _lastCompletedScan || (file.LinkFailures == 0 && file.NextLinkRecheckAt == long.MaxValue))

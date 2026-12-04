@@ -21,7 +21,9 @@ namespace SftpWatcher.Core;
 /// その先は始めない。そのため、条件を満たさないフォルダを読むときは、ほかの一覧は走っていない)。</item>
 /// <item>種別の確かめ (Probe)・リンク・リンクの先の下・順繰りの読み直し・後回し (late) のどれでもない。</item>
 /// <item>走査の始め (省く仕組みの記録が無い走査では、初めてサブフォルダを読むとき) に、中に落ち着いていないファイル (完成待ち・
-/// 取得待ち・取り直し・内容の読み直しの途中など。<see cref="FileStateTracker.BusyFolders"/>) が無かった。</item>
+/// 取得待ち・取り直し・内容の読み直しの途中など。<see cref="FileStateTracker.BusyFolders"/>) が無かった。または、あっても待っているだけ
+/// (完成待ち・転送待ち・転送中・取得したばかりのものだけ) で、前に中を最後まで読んだときから、中の名前が増えも減りもしていない
+/// (<see cref="IsWaitingFolder"/>。0.3.6。それまでは、こうしたフォルダも 1 つずつ読んでいたので、取得待ちが何万件もある間は、走査が長くなった)。</item>
 /// <item>前に同時に読んだとき、受けておく量 (<see cref="ReadAheadEntryLimit"/>) を超えなかった (<see cref="_bigFolders"/>)。</item>
 /// <item>中を読んでいる途中で接続が切れた記録が無い (<see cref="_folderDrops"/>)。</item>
 /// <item>この接続で、取得元の一覧に先行発行が働いた (逐次の一覧に落ちた接続・逐次へ切り替えている間は使わない。codex2 k8 B)。</item>
@@ -32,7 +34,9 @@ namespace SftpWatcher.Core;
 /// 満たしたことになりかねない (codex2 k6 A1)。そこで、同時に読んだ一覧の項目は、読み始めた時刻を添えて状態管理へ渡し、同じ大きさ・
 /// 日時を見たときの判定は、その時刻で行う (<see cref="FileStateTracker.Observe"/> の seenAt。変わったのを見たときは、処理した時刻で
 /// 測り直すので、待つ時間は長くなる側)。走査の途中で、ほかの仕組み (個別の確認・転送の前後の確認) がファイルの状態を変えても、
-/// この時刻より後に始まった安定待ちを、この一覧で満たすことはない (codex2 k8 B)。
+/// この時刻より後に始まった安定待ちを、この一覧で満たすことはない (codex2 k8 B)。また、読み始めた後に、ほかの仕組みが状態・覚えている
+/// 大きさと日時を変えた追跡には、この一覧の大きさ・日時を当てはめない (名前が見えたことだけを使う。seenSeq。0.3.6、codex2 f2 B:
+/// 例えば、取得を終えたファイルに、取得前の大きさを「取得後に変わった」として記録しない)。
 /// フォルダの記録の時間 (覚えるまでの 90 秒・名前が欠けたままの 10 分・増えたままの 2 分) も、満了の判定は読み始めた時刻で行う。
 /// </para>
 /// <para>
@@ -50,8 +54,9 @@ namespace SftpWatcher.Core;
 /// </para>
 /// <para>
 /// 弱い点 (codex2 k9): 同時に読んだフォルダは、一覧を読み終えてから処理するので、その中の新しいファイルを見つけるのは、一覧 1 本を
-/// 読む時間だけ遅れる (落ち着いていないファイルのあるフォルダ、つまり書いている途中の Run は、同時に読まないので遅れない。ただし、
-/// 監視を始めた直後と、Run のフォルダを初めて読むときは、まだ追跡している名前が無いので同時に読む)。
+/// 読む時間だけ遅れる (中の名前が増えていくフォルダ、つまり書いている途中の Run は、同時に読まないので遅れない。ただし、
+/// 監視を始めた直後と、Run のフォルダを初めて読むときは、まだ追跡している名前が無いので同時に読む。同じ名前のまま書き足している
+/// ファイルだけのフォルダは、待っているだけとして同時に読むので、書き足しに気付くのが同じだけ遅れる)。
 /// 受けておく量を初めて超えたフォルダは、受けた分を手放し、同時に始めたほかの一覧を待ってから読み直すので、さらに遅れる
 /// (その間に現れて消えるファイルは見つけられない。codex2 k10 A。標準の形の Run は 2 件なので当たらない)。
 /// 数の上限で打ち切った走査では、始めたまま要らなくなった一覧も、終わるまで待ってから抜ける (取り消すと、後始末の期限が短くなる)。
@@ -72,17 +77,20 @@ internal sealed partial class RemoteMonitor
     internal static readonly TimeSpan ReadAheadForgive = TimeSpan.FromHours(24);
 
     /// <summary>1 回の走査の中で、同時に読んでいる一覧。</summary>
-    private sealed class ReadAhead(Func<HashSet<string>> busy, int limit, CancellationToken scan) : IDisposable
+    private sealed class ReadAhead(Func<(HashSet<string> Busy, HashSet<string> Hot)> folders, int limit, CancellationToken scan) : IDisposable
     {
         // 走査が取り消されたら、同時に読んでいる一覧も取り消す。
         private readonly CancellationTokenSource _stop = CancellationTokenSource.CreateLinkedTokenSource(scan);
-        private HashSet<string>? _busy;
+        private (HashSet<string> Busy, HashSet<string> Hot)? _folders;
 
         /// <summary>
-        /// 中に落ち着いていないファイルがあるフォルダ (同時には読まない)。省く仕組みが走査の始めに調べていればそれを、無ければ、
+        /// 中に落ち着いていないファイルがあるフォルダ。省く仕組みが走査の始めに調べていればそれを、無ければ、
         /// 初めて要るときに調べる (サブフォルダの無い取得元では調べない。調べるには、追跡している名前を全部なめる。codex2 k9 A)。
         /// </summary>
-        public HashSet<string> Busy => _busy ??= busy();
+        public HashSet<string> Busy => (_folders ??= folders()).Busy;
+
+        /// <summary>落ち着いていないフォルダのうち、待っているだけではないもの (同時には読まない。<see cref="FileStateTracker.BusyFolders"/> の hot)。</summary>
+        public HashSet<string> Hot => (_folders ??= folders()).Hot;
 
         /// <summary>同時に走らせる一覧の数の上限 (いま処理するフォルダを含む)。</summary>
         public int Limit => limit;
@@ -111,10 +119,10 @@ internal sealed partial class RemoteMonitor
     }
 
     /// <summary>
-    /// 先に受けた一覧 1 本: 読み始めた時刻 (単調時計)、受けた項目、終わり方 (例外。最後まで読めたら null)、
-    /// 受けておく量を超えたか、一覧の計測 (この一覧のものと確かめられたときだけ)。
+    /// 先に受けた一覧 1 本: 読み始めた時刻 (単調時計)、そのときの追跡の変更の通し番号 (<see cref="TrackedFile.ChangeSeqNow"/>)、受けた項目、
+    /// 終わり方 (例外。最後まで読めたら null)、受けておく量を超えたか、一覧の計測 (この一覧のものと確かめられたときだけ)。
     /// </summary>
-    private sealed record FolderRead(long Began, List<RemoteEntry> Entries, ExceptionDispatchInfo? Error, bool Overflow, ListingMeasurement? Measurement);
+    private sealed record FolderRead(long Began, long BeganSeq, List<RemoteEntry> Entries, ExceptionDispatchInfo? Error, bool Overflow, ListingMeasurement? Measurement);
 
     // 同時に読むのを休む期限 (単調時計。0 なら休んでいない)、同時に読んで失敗した回数、最後に失敗した時刻。走査の流れの中だけで触る。
     private long _readAheadPausedUntil;
@@ -140,17 +148,40 @@ internal sealed partial class RemoteMonitor
             return null;
         }
 
-        var known = pass is { BusyKnown: true } ? pass.Busy : null;
-        return new ReadAhead(() => known ?? _tracker.BusyFolders(FolderSkip.Quiet), _options.FolderReadAhead, cancellationToken);
+        var known = pass is { BusyKnown: true } ? (pass.Busy, pass.Hot) : ((HashSet<string> Busy, HashSet<string> Hot)?)null;
+        return new ReadAhead(() => known ?? Measure(), _options.FolderReadAhead, cancellationToken);
+
+        (HashSet<string> Busy, HashSet<string> Hot) Measure()
+        {
+            var hot = new HashSet<string>(StringComparer.Ordinal);
+            return (_tracker.BusyFolders(FolderSkip.Quiet, hot), hot);
+        }
     }
 
     /// <summary>このフォルダを、ほかの一覧と同時に読んでよいか。</summary>
-    private bool CanReadAhead(in FolderItem item, ReadAhead ahead) =>
+    private bool CanReadAhead(in FolderItem item, ReadAhead ahead, long scanId) =>
         !ahead.Stopped
         && !item.Probe && !item.Link && !item.UnderLink && !item.Rotation
-        && !ahead.Busy.Contains(item.Folder)
+        && (!ahead.Busy.Contains(item.Folder) || IsWaitingFolder(item, ahead, scanId))
         && !_folderDrops.ContainsKey(item.Folder)
         && (_bigFolders.Count == 0 || !_bigFolders.Contains(item.Folder));
+
+    /// <summary>
+    /// 落ち着いていないが、待っているだけのフォルダか (同時に読んでよい。2026-12-05 作者の決定): 中の追跡が、完成待ち・転送待ち・転送中・
+    /// 取得したばかりのものだけで (<see cref="ReadAhead.Hot"/> に無い)、前に中を最後まで読んだときから、親の一覧の更新日時も大きさも
+    /// 変わっていない (中の名前が増えも減りもしていない。書いている途中で、ファイルが増えていく Run は、これまでどおり 1 つずつ読み、
+    /// 新しいファイルを見つけるのを遅らせない)。
+    /// </summary>
+    /// <remarks>
+    /// 先に受けた一覧を後で処理する間に、ほかの経路 (個別の確認・転送) が追跡を変えることがある。その追跡には、一覧の大きさ・日時を
+    /// 当てはめない (<see cref="FileStateTracker.Observe"/> の seenSeq)。完成待ちの判定は、これまでどおり読み始めた時刻で行う (seenAt)。
+    /// </remarks>
+    private bool IsWaitingFolder(in FolderItem item, ReadAhead ahead, long scanId) =>
+        item.Plain && item.Modified > DateTime.UnixEpoch
+        && !ahead.Hot.Contains(item.Folder)
+        && _folderRecords.TryGetValue(item.Folder, out var record)
+        && record.SeenScan == scanId && record.ListedAt != 0 && record.LastNames is not null
+        && record.LastTicks == record.SeenTicks && record.LastSize == record.SeenSize;
 
     /// <summary>
     /// いま処理するフォルダ (<paramref name="current"/>。列から取り出し済み) と、列の先頭から続く、同時に読んでよいフォルダの一覧を、
@@ -169,7 +200,7 @@ internal sealed partial class RemoteMonitor
         var position = 1;
         foreach (var next in pending)
         {
-            if (ahead.Started.Count >= ahead.Limit || position >= room || !CanReadAhead(next, ahead))
+            if (ahead.Started.Count >= ahead.Limit || position >= room || !CanReadAhead(next, ahead, walk.ScanId))
             {
                 break;
             }
@@ -190,6 +221,8 @@ internal sealed partial class RemoteMonitor
     /// <summary>一覧 1 本を、最後まで (または例外まで) 受ける。例外は投げずに、結果に入れて返す。</summary>
     private async Task<FolderRead> ReadFolderAsync(ISftpSession session, string path, int depth, CancellationToken cancellationToken)
     {
+        // 通し番号は、時刻より先に控える (控えた後、要求を出すまでに変わった追跡には、この一覧を当てはめない側に倒す)。
+        var beganSeq = TrackedFile.ChangeSeqNow;
         var began = _time.GetTimestamp();
         var entries = new List<RemoteEntry>();
         var overflow = false;
@@ -216,11 +249,11 @@ internal sealed partial class RemoteMonitor
 
             // 接続ごとの計測は、最後に終わった一覧のもの。同時に終わったほかの一覧のものかもしれないので、項目の数が合うときだけ使う。
             var measured = !overflow && session.LastListing is { } listing && listing.Entries == entries.Count ? listing : null;
-            return new FolderRead(began, entries, null, overflow, measured);
+            return new FolderRead(began, beganSeq, entries, null, overflow, measured);
         }
         catch (Exception ex)
         {
-            return new FolderRead(began, entries, ExceptionDispatchInfo.Capture(ex), overflow, null);
+            return new FolderRead(began, beganSeq, entries, ExceptionDispatchInfo.Capture(ex), overflow, null);
         }
     }
 

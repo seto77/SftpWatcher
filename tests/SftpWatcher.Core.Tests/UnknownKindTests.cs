@@ -307,15 +307,16 @@ public sealed class UnknownKindTests : IDisposable
     }
 
     [Fact]
-    public async Task 数の上限に当たる走査で_続けて切れたので後に回したRunも_切れなくなれば名前の順に読む()
+    public async Task 数の上限に当たる走査で_続けて切れたので後に回したRunも_切れなくなれば読む()
     {
-        // 中へ入るフォルダの数の上限を 1 にし、Run のフォルダを 3 個置く。名前順で先頭の 0001 は、中を読むと 2 回続けて接続が切れた
-        // (間を空け、ほかのフォルダの後に回して読む)。その後は切れない。後に回したままだと、上限に当たる走査では、毎回 0002 が上限を使い、
-        // 0001 は名前順で前なのに、いつまでも読まれなかった (codex2 m10 B)。次の走査では、後に回さずに名前の順で読む。
+        // 中へ入るフォルダの数の上限を 1 にし、Run のフォルダを 3 個置く。いちばん新しい 0001 は、中を読むと 2 回続けて接続が切れた
+        // (間を空け、ほかのフォルダの後に回して読む)。その後は切れない。後に回したままだと、上限に当たる走査では、毎回ほかのフォルダが
+        // 上限を使い、0001 はいつまでも読まれなかった (codex2 m10 B)。上限を超えた分は古いものから外すので (0.3.6)、0001 は外さずに読む。
         var remote = new FakeRemote { Root = "/data/run1" };
         remote.Put("0001/data.img", 100);
         remote.Put("0002/data.img", 100);
         remote.Put("0003/data.img", 100);
+        remote.SetFolderModified("0001", DateTime.UtcNow.AddDays(1));
         var dropping = true;
         remote.ListingHook = (path, _) => dropping && path == "0001" ? throw new SftpConnectionLostException("応答がありません") : Task.CompletedTask;
         var options = Options();
@@ -348,7 +349,7 @@ public sealed class UnknownKindTests : IDisposable
             await monitor.ScanOnceAsync(session, default);
         }
 
-        Assert.True(tracker.IsTracked("0001/data.img"), "名前順で先頭の Run を読む");
+        Assert.True(tracker.IsTracked("0001/data.img"), "いちばん新しい Run を読む");
         Assert.Equal((2, "0003"), (monitor.UnreadableFolders, monitor.UnreadableFolderExample));
     }
 

@@ -57,10 +57,11 @@ namespace SftpWatcher.Core;
 /// 走査を最後まで終える (読めないフォルダと同じ扱い。走査の後に行う確かめと片付けに、届かなくならないように。codex2 k2 A2)。
 /// </para>
 /// <para>
-/// フォルダの数が上限 (<see cref="FolderLimit"/>) を超える取得元: 判断は、親の一覧 1 回ごと。その親の下を足すと合計が上限を超えるなら、
-/// その親の下は、省かずに名前順に全部読む (0.2.0 と同じ。上限で入らないのは、名前順の最後のフォルダ)。階層が 2 段以上のときは、
-/// 先に読んだ親 (更新日時の新しい方 = いま測っている実験) の下は、省く・新しい順のまま。上の段の更新日時の順が変わると、
-/// 入らないフォルダも入れ替わる (codex2 k1 B4。いま測っている実験が、上限の中に入りやすい)。
+/// フォルダの数が上限 (<see cref="FolderLimit"/>。省いたフォルダも数える) を超える取得元: 判断は、親の一覧 1 回ごと。その親の下を足すと
+/// 合計が上限を超えるなら、種別がフォルダと分かっている項目のうち、更新日時の古いものから中へ入らない (残りは、省く・新しい順のまま。
+/// 0.3.6。0.3.5 までは、その親の下を省かずに名前順に全部読み、名前順の最後に入らなかった)。階層が 2 段以上のときは、
+/// 先に読んだ親 (更新日時の新しい方 = いま測っている実験) の下から入る。上の段の更新日時の順が変わると、入らないフォルダも入れ替わる
+/// (codex2 k1 B4。いま測っている実験が、上限の中に入りやすい)。
 /// </para>
 /// <para>
 /// 記録はメモリの中だけ (再接続では残り、監視を始め直すと無くなる)。したがって、監視を始めた直後の走査は、全部のフォルダを読む。
@@ -171,7 +172,7 @@ internal sealed partial class RemoteMonitor
         string Folder, bool Probe, DateTime Modified, long Size, bool Plain, bool Rotation = false, bool Link = false, bool UnderLink = false, bool Taken = false);
 
     /// <summary>1 回の走査の中での、省く判断の材料と数。</summary>
-    private sealed class FolderPass(long scanId, HashSet<string>? busy, TimeSpan rotationBudget)
+    private sealed class FolderPass(long scanId, HashSet<string>? busy, HashSet<string>? hot, TimeSpan rotationBudget)
     {
         private static readonly HashSet<string> None = [];
 
@@ -179,6 +180,9 @@ internal sealed partial class RemoteMonitor
 
         /// <summary>中の追跡が落ち着いていないフォルダ (走査の始めに調べた。調べていなければ空)。</summary>
         public HashSet<string> Busy => busy ?? None;
+
+        /// <summary>落ち着いていないフォルダのうち、待っているだけではないもの (<see cref="FileStateTracker.BusyFolders"/> の hot)。</summary>
+        public HashSet<string> Hot => hot ?? None;
 
         /// <summary>走査の始めに、落ち着いていないフォルダを調べたか (記録の無い走査では調べない)。</summary>
         public bool BusyKnown => busy is not null;
@@ -294,7 +298,13 @@ internal sealed partial class RemoteMonitor
 
         // 記録の無い走査 (監視を始めた直後・サブフォルダの無い取得元) では、どのフォルダも読むので、落ち着いていないフォルダを調べなくてよい
         // (調べるには、追跡している名前を全部なめる)。サブフォルダを同時に読むときは、要るときに調べる (RemoteMonitor.ReadAhead.cs)。
-        return new FolderPass(scanId, _folderRecords.Count == 0 ? null : _tracker.BusyFolders(FolderSkip.Quiet), budget);
+        if (_folderRecords.Count == 0)
+        {
+            return new FolderPass(scanId, null, null, budget);
+        }
+
+        var hot = new HashSet<string>(StringComparer.Ordinal);
+        return new FolderPass(scanId, _tracker.BusyFolders(FolderSkip.Quiet, hot), hot, budget);
     }
 
     /// <summary>
@@ -587,7 +597,7 @@ internal sealed partial class RemoteMonitor
     {
         if (!_folderRecords.TryGetValue(item.Folder, out var record) || record.SeenScan != pass.ScanId)
         {
-            // 省く対象にならないフォルダ (種別や日時が無い、数の上限の近くで名前順に読んだ)。
+            // 省く対象にならないフォルダ (種別や日時が無い)。
             return;
         }
 

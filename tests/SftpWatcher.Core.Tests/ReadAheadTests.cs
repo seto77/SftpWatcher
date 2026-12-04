@@ -183,10 +183,10 @@ public sealed class ReadAheadTests : IDisposable
     }
 
     [Fact]
-    public async Task 完成待ちのファイルのあるフォルダは_ほかの一覧と重ねずに読む()
+    public async Task 変わっていないフォルダを省かない設定では_完成待ちのファイルのあるフォルダは_ほかの一覧と重ねずに読む()
     {
-        // 初めの走査で見つけた 40 件は、どれも完成待ち。次の走査では、どのフォルダも、ほかと重ねずに読む
-        // (先に受けた一覧を後で処理すると、ファイルを見た時刻が遅く記録され、安定待ちを満たしたことになりかねない)。
+        // 初めの走査で見つけた 40 件は、どれも完成待ち。省かない設定では、前に読んだときのフォルダの記録が無く、フォルダが変わっていないかを
+        // 見分けられないので、次の走査では、どのフォルダも、ほかと重ねずに読む (0.3.5 までと同じ)。
         PutRuns(20);
         var rig = await CreateAsync(Options());
         await Scan(rig);
@@ -217,6 +217,75 @@ public sealed class ReadAheadTests : IDisposable
         _remote.ResetListingsAtOnce();
         await Scan(rig);
         Assert.Equal(8, _remote.MostListingsAtOnce);
+    }
+
+    [Fact]
+    public async Task 完成待ちや転送待ちだけのフォルダは_変わっていなければ_ほかと同時に読む()
+    {
+        // 0.3.6 (2026-12-05 作者の決定): 書き込みの終わりや転送を待っているだけのフォルダは、フォルダの更新日時が前に読んだときと
+        // 同じなら、ほかの一覧と同時に読む (0.3.5 までは 1 つずつ読み、こうしたフォルダが多いと走査が長くなった)。
+        // ファイルを見た時刻は読み始めた時刻なので、安定待ちを早く満たしたことにはならない。
+        PutRuns(20);
+        var rig = await CreateAsync(Options(skip: true));
+        await Scan(rig);
+        Assert.Equal(40, rig.Tracker.GetCounts().Stabilizing);
+
+        SlowListings();
+        _time.Advance(TimeSpan.FromSeconds(1));
+        _remote.ResetListingsAtOnce();
+        await Scan(rig);
+        Assert.Equal(8, _remote.MostListingsAtOnce);
+        Assert.Equal(40, rig.Tracker.GetCounts().Stabilizing); // 見つけてから 1 秒。まだ完成とみなさない
+
+        // 転送待ちになっても、同時に読む。中身は、1 つずつ読むときと同じに取得する。
+        _time.Advance(rig.Tracker.CurrentStabilityInterval);
+        _remote.ResetListingsAtOnce();
+        await Scan(rig);
+        Assert.Equal(8, _remote.MostListingsAtOnce);
+        Assert.Equal(40, rig.Tracker.GetCounts().Queued);
+        await FetchAndSettle(rig, 40);
+        Assert.Equal(40, rig.Tracker.GetCounts().Completed);
+        Assert.True(File.Exists(Path.Combine(_dir.Path, "100020", "100020.log")));
+    }
+
+    [Fact]
+    public async Task 更新日時の変わったフォルダと_要確認のファイルのあるフォルダは_ほかと重ねずに読む()
+    {
+        // 完成待ちだけのフォルダでも、更新日時が変わった (名前が増えた・消えた) ものは、これまでどおり 1 つずつ読む。待っているだけではない
+        // 追跡 (要確認・再試行待ち・取り直しや照合の途中など) のあるフォルダも、同じ。
+        PutRuns(20);
+        Directory.CreateDirectory(Path.Combine(_dir.Path, "100005"));
+        File.WriteAllBytes(Path.Combine(_dir.Path, "100005", "100005.dat"), new byte[5]); // 保存先に、大きさの違う同じ名前のファイルがある
+        var rig = await CreateAsync(Options(skip: true));
+        await Scan(rig);
+        Assert.Equal(1, rig.Tracker.GetCounts().NeedsAttention);
+
+        _time.Advance(TimeSpan.FromSeconds(1));
+        _remote.Put("100007/100007.txt", 10); // 新しい名前ができ、100007 の更新日時が変わる
+
+        // 変わった日時を、ほかより古くして、読む順の最後に回す (読む順の先頭の一覧は、始めた時点では 1 本だけなので、重なったかを見分けられない)。
+        _remote.SetFolderModified("100007", _time.GetUtcNow().UtcDateTime.AddHours(-1));
+        var overlapped = new List<string>();
+        _remote.ListingHook = async (path, ct) =>
+        {
+            if (path.Length > 0 && _remote.ListingsInFlight > 1)
+            {
+                lock (overlapped)
+                {
+                    overlapped.Add(path);
+                }
+            }
+
+            await Task.Delay(20, ct);
+        };
+        _remote.ResetListingsAtOnce();
+        await Scan(rig);
+        Assert.Equal(8, _remote.MostListingsAtOnce);
+        Assert.DoesNotContain("100005", overlapped);
+        Assert.DoesNotContain("100007", overlapped);
+        // ほかの 18 個は、ほかと重ねて読む (1 つずつ読むフォルダの直後に始める一覧は、始めた時点では 1 本だけのことがある)。
+        Assert.True(overlapped.Count >= 10, string.Join(", ", overlapped));
+        Assert.True(rig.Tracker.IsTracked("100007/100007.txt"));
     }
 
     [Fact]

@@ -1735,11 +1735,14 @@ public sealed class FolderSkipTests : IDisposable
     }
 
     [Fact]
-    public async Task フォルダが多すぎるときは_名前順に読み_入らなかったフォルダの取得待ちを残す()
+    public async Task フォルダが多すぎるときは_更新日時の古いものから外し_残りは省いたまま_外したフォルダの取得待ちを残す()
     {
+        // 古い順に 100001・100002 (取得済みにする)・100003 (未完成として待ち続ける)。
         _remote.Put("100001/a.img", 100);
+        _time.Advance(TimeSpan.FromSeconds(10));
         _remote.Put("100002/a.img", 100);
-        _remote.Put("100003/x.img", 0); // 未完成として待ち続ける
+        _time.Advance(TimeSpan.FromSeconds(10));
+        _remote.Put("100003/x.img", 0);
         var rig = await CreateAsync();
         rig.Monitor.FolderLimit = 3;
         await Fetch(rig, 2);
@@ -1754,30 +1757,38 @@ public sealed class FolderSkipTests : IDisposable
         Assert.False(_log.Contains("サブフォルダが多すぎる"));
         Assert.Equal(0, rig.Monitor.UnreadableFolders);
 
-        // 名前順で先頭になるフォルダが増え、上限を超える。名前順に 3 個読み、最後の 100003 には入らない。
+        // 新しい Run 100004 ができ、上限を超える。いちばん古い 100001 に入らない (0.3.5 までは、名前順の最後を外し、省かずに全部読んでいた)。
+        // 残りは、これまでどおり省く・新しい順に読む。
         _time.Advance(TimeSpan.FromSeconds(5));
-        _remote.Put("100000/a.img", 100);
+        _remote.Put("100004/a.img", 100);
         for (var i = 0; i < 3; i++)
         {
             _remote.ClearListedPaths();
             await Scan(rig);
-            Assert.Equal([RootPath, RootPath + "/100000", RootPath + "/100001", RootPath + "/100002"], _remote.ListedPaths);
-            Assert.Equal(0, rig.Monitor.SkippedFolders);
+            Assert.Equal([RootPath, RootPath + "/100004", RootPath + "/100003"], _remote.ListedPaths);
+            Assert.Equal(1, rig.Monitor.SkippedFolders); // 100002
 
-            // 入らなかったフォルダの下の取得待ち (100003/x.img) は、消えたとはみなさない (もう 1 件は、新しく見つけた 100000/a.img)。
-            Assert.Equal(2, rig.Tracker.GetCounts().Pending);
+            // 入らなかったフォルダの下の取得済み (100001/a.img) は、消えたとはみなさない。取得待ちは、未完成の 100003/x.img と、新しい 100004/a.img。
+            Assert.Equal(2, rig.Tracker.GetCounts().Completed);
+            Assert.True(rig.Tracker.IsTracked("100001/a.img"));
 
             // 入らなかったフォルダは、読めないフォルダとして小窓に出し続ける (ログの警告は 1 回だけ。codex2 m2 B)。
-            Assert.Equal((1, "100003"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
+            Assert.Equal((1, "100001"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
+            Assert.StartsWith("100001: サブフォルダが多すぎるので (3 個まで)", rig.Monitor.UnreadableFolderReasons[0], StringComparison.Ordinal);
             _time.Advance(TimeSpan.FromSeconds(5));
         }
 
-        Assert.True(_log.Contains("サブフォルダが多すぎる"));
+        Assert.Equal(1, _log.Entries.Count(e => e.Level == LogLevel.Warning && e.Message.Contains("サブフォルダが多すぎるため (3 個まで)、1 個のフォルダの中を見ていません (更新日時の古いものから外しています。例: ", StringComparison.Ordinal)));
         await Fetch(rig, 3);
         Assert.Equal(1, rig.Tracker.GetCounts().Pending);
 
-        // 上限に収まれば、覚え直して、また省く。
-        _remote.Remove("100000/a.img");
+        // 上限に収まれば、外していたフォルダも読み、覚え直して、また省く。
+        _remote.Remove("100004/a.img");
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.ClearListedPaths();
+        await Scan(rig);
+        Assert.Equal(1, _remote.ListingsOf("100001"));
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
         await Settle(rig);
         _time.Advance(TimeSpan.FromSeconds(5));
         _remote.ClearListedPaths();
@@ -1839,20 +1850,26 @@ public sealed class FolderSkipTests : IDisposable
         await Settle(rig);
         Assert.Equal(3, rig.Monitor.SkippedFolders);
 
-        // 3 個とも読み直しの時期。そこへ新しい Run が 2 個増える: 合計 5 個で上限を超えるので、この走査は名前順に読む。
+        // 3 個とも読み直しの時期。そこへ新しい Run が 2 個増える: 合計 5 個で上限 (4 個) を超えるので、いちばん古い 1 個に入らない
+        // (同じ日時なら、名前の小さい方を古いとみなす)。新しい Run は 2 個とも読む。
         _time.Advance(rig.Monitor.FolderSkip.SweepPeriod);
         _remote.Put("100004/a.img", 100);
         _remote.Put("100005/a.img", 100);
         _remote.ClearListedPaths();
         await Scan(rig);
-        Assert.Equal(5, _remote.ListedPaths.Count); // 親と、名前順の 4 個
-        Assert.Equal(0, _remote.ListingsOf("100005"));
+        Assert.Equal(0, _remote.ListingsOf("100001"));
+        Assert.Equal(1, _remote.ListingsOf("100004"));
+        Assert.Equal(1, _remote.ListingsOf("100005"));
+        Assert.Equal((1, "100001"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
+
+        // 入らなかったフォルダの下の取得済みは、消えたとはみなさない。
+        Assert.True(rig.Tracker.IsTracked("100001/a.img"));
         Assert.Equal(3, rig.Tracker.GetCounts().Completed);
-        Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+        Assert.Equal(2, rig.Tracker.GetCounts().Pending);
     }
 
     [Fact]
-    public async Task フォルダが多すぎる取得元が2段のときは_更新日時の新しい親の下を先に読む()
+    public async Task フォルダが多すぎる取得元が2段のときは_更新日時の新しい親の下を先に読み_古いRunから外す()
     {
         // 実験のフォルダ A・B の下に、Run のフォルダが 2 個ずつ。上限は 5 個 (A・B と、Run 3 個まで)。
         _remote.Put("A/100001/a.img", 100);
@@ -1863,26 +1880,28 @@ public sealed class FolderSkipTests : IDisposable
         var rig = await CreateAsync();
         rig.Monitor.FolderLimit = 5;
 
-        // B の方が新しい。B の下を先に読み、A の下の、名前順の最後 (A/100002) に入らない。
+        // B の方が新しい。B の下を先に読み、A の下の古い方 (同じ日時なので、名前の小さい A/100001) に入らない。
         for (var i = 0; i < 2; i++)
         {
             _remote.ClearListedPaths();
             await Scan(rig);
             Assert.Equal(1, _remote.ListingsOf("B/100003"));
             Assert.Equal(1, _remote.ListingsOf("B/100004"));
-            Assert.Equal(1, _remote.ListingsOf("A/100001"));
-            Assert.Equal(0, _remote.ListingsOf("A/100002"));
+            Assert.Equal(0, _remote.ListingsOf("A/100001"));
+            Assert.Equal(1, _remote.ListingsOf("A/100002"));
+            Assert.Equal((1, "A/100001"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
             _time.Advance(TimeSpan.FromSeconds(5));
         }
 
-        // A が新しくなる (いま測っている実験が A に移った)。今度は A の下を先に読み、B の下の最後に入らない。
+        // A が新しくなる (いま測っている実験が A に移った)。今度は A の下を先に読み、B の下の古い方 (B/100003) に入らない。
         _remote.SetFolderModified("A", _time.GetUtcNow().UtcDateTime);
         _remote.ClearListedPaths();
         await Scan(rig);
         Assert.Equal(1, _remote.ListingsOf("A/100001"));
         Assert.Equal(1, _remote.ListingsOf("A/100002"));
-        Assert.Equal(1, _remote.ListingsOf("B/100003"));
-        Assert.Equal(0, _remote.ListingsOf("B/100004"));
+        Assert.Equal(0, _remote.ListingsOf("B/100003"));
+        Assert.Equal(1, _remote.ListingsOf("B/100004"));
+        Assert.Equal((1, "B/100003"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
     }
 
     [Fact]
@@ -1941,7 +1960,9 @@ public sealed class FolderSkipTests : IDisposable
     public async Task 間を空けていたフォルダの読み直しで切れたら_次の走査は_ほかの間を空けたフォルダも読まずに_最後まで終わる()
     {
         _remote.Put("100001/a.img", 100);
-        var rig = await CreateAsync();
+        // 1 つずつ読むときの、切れたフォルダの数え方を確かめる (取得待ちのあるフォルダも、待っているだけなら同時に読む (0.3.6)。
+        // 同時に読んで切れたときは、どのフォルダにも数えず、同時に読むのを休んでから数える。ReadAheadTests)。
+        var rig = await CreateAsync(Options() with { FolderReadAhead = 1 });
         await Fetch(rig, 1);
         _time.Advance(TimeSpan.FromSeconds(10));
         _remote.Put("100003/hangA.img", 100);
@@ -2064,7 +2085,9 @@ public sealed class FolderSkipTests : IDisposable
     public async Task 間を空けたフォルダが2つあり_片方だけ読めるようになったら_待ち時間が長くなっても_そちらに届く()
     {
         _remote.Put("100001/a.img", 100);
-        var rig = await CreateAsync();
+        // 1 つずつ読むときの、切れたフォルダの数え方を確かめる (取得待ちのあるフォルダも、待っているだけなら同時に読む (0.3.6)。
+        // 同時に読んで切れたときは、どのフォルダにも数えず、同時に読むのを休んでから数える。ReadAheadTests)。
+        var rig = await CreateAsync(Options() with { FolderReadAhead = 1 });
         await Fetch(rig, 1);
         _time.Advance(TimeSpan.FromSeconds(10));
         _remote.Put("100003/hangY.img", 100);
