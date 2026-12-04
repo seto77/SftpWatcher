@@ -446,8 +446,10 @@ public sealed class DestinationOutageTests : IDisposable
         // 外れている間に、新しい画像が現れた。
         _remote.Put("b.img", [4, 5, 6]);
         probe.Reachable = true;
-        await Advance(time, () => Downloaded("b.img"), "再開後の取得", stepSeconds: 1);
 
+        // 完了の通知は、保存先に置いた (改名した) 後で出る。置いたのを見た直後には、まだ届いていないことがあるので、通知を待つ。
+        await Advance(time, () => { lock (completed) { return completed.Any(file => file.Name == "b.img"); } }, "再開後の取得", stepSeconds: 1);
+        Assert.True(Downloaded("b.img"));
         Assert.True(_log.Contains("保存先が戻りました"));
         Assert.False(_log.Contains("前回の実行は、正常に終了していません"));
         lock (completed)

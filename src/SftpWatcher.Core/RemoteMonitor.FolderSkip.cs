@@ -934,7 +934,7 @@ internal sealed partial class RemoteMonitor
         {
             _folderSkipLogged = true;
             _log.Info($"中身の変わっていないフォルダ {walk.Skipped.Count:N0} 個の中は、読まずに済ませました (フォルダの更新日時で見分けます)。"
-                + $"これらも、順番に読み直して確かめます ({FolderSkip.SweepPeriod.TotalMinutes:0.#} 分ほどで一巡するのが目安です)。");
+                + $"これらも、順番に読み直して確かめます ({FolderSkip.SweepPeriod.TotalMinutes:0.#} 分ほどで一巡するのが目安です。フォルダが多く、回線が遅いと、もっとかかります)。");
         }
     }
 

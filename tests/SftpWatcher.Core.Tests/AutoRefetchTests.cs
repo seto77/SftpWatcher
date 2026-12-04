@@ -254,6 +254,8 @@ public sealed class AutoRefetchTests : IDisposable
         _remote.Put("a.img", full, T0.AddSeconds(5));
         _remote.Put("b.img", 2000, T0.AddSeconds(6));
         await Until(() => controller.GetStatus() is { AutoRefetched: 1, Counts.Completed: 2, AutoRefetchInProgress: 0 }, "自動の取り直しと、新しい画像の取得");
+        // 完了の通知は、保存先に置いて数えた後で出る。数えたのを見た直後には、まだ届いていないことがあるので、通知を待つ。
+        await Until(() => { lock (notified) { return notified.Count == 3; } }, "完了の通知");
 
         Assert.Equal(full, File.ReadAllBytes(_dir.File("a.img")));
         Assert.Equal(full[..1500], File.ReadAllBytes(Assert.Single(Replaced)));
