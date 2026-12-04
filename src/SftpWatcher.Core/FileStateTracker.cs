@@ -1250,11 +1250,22 @@ public sealed partial class FileStateTracker
     /// </returns>
     public bool NoteLinkSeen(string name, long scanId) => NoteLinkSeen(name, scanId, out _);
 
-    internal bool NoteLinkSeen(string name, long scanId, out LinkResolutionTicket ticket)
+    /// <param name="readSeq">
+    /// 同時に読んで先に受けた一覧の項目なら、読み始めたときの通し番号 (<see cref="Observe"/> の seenSeq と同じ)。読み始めた後に追跡が変わっていれば、
+    /// 名前が見えたことだけを記録して false を返す (呼び出し側の確かめの後、鍵を放した間に転送を終えると、古い一覧で取得済みの追跡をリンクに
+    /// 戻していた。codex2 f4 B)。
+    /// </param>
+    internal bool NoteLinkSeen(string name, long scanId, out LinkResolutionTicket ticket, long? readSeq = null)
     {
         var now = _time.GetTimestamp();
         lock (_gate)
         {
+            if (readSeq is { } seq && StaleFor(name, seq, scanId))
+            {
+                ticket = default;
+                return false;
+            }
+
             if (!_files.TryGetValue(name, out var file))
             {
                 ticket = new(name, scanId, null, 0);

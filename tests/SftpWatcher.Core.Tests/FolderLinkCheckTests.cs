@@ -947,6 +947,24 @@ public sealed class FolderLinkCheckTests : IDisposable
     }
 
     [Fact]
+    public async Task リンクの先の下で_同じ名前が種別の無い項目とフォルダとして2回出たら_フォルダとして読む()
+    {
+        // 同じ名前を一覧で 2 回返す機器で、1 回目は種別が無く、2 回目はフォルダと返す。サーバーは LSTAT でもフォルダの種別を答えない。
+        // 名前を 1 つにまとめるとき、先に出た種別の無い方を採ると、リンクの先の下では確かめても種別が分からず、中へ一度も入らなかった
+        // (取得の履歴も無いので、黄色にも出ない。codex2 f4 A)。
+        _remote.FolderAttributesUnknown = true;
+        _remote.ListingEntries = list => list.SelectMany(static e => e.Name == "sub" && e.Kind == RemoteEntryKind.Directory
+            ? new[] { e with { Kind = RemoteEntryKind.Unknown }, e }
+            : [e]).ToList();
+        _remote.Put(Elsewhere + "/run7/sub/a.img", 100);
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        var rig = await CreateAsync();
+        await Fetch(rig, 1);
+        AssertFetchedFrom("latest/sub/a.img", Elsewhere + "/run7/sub/a.img", 100);
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
+    }
+
+    [Fact]
     public async Task フォルダの数の上限で確かめ切れなかったリンクは_読めないフォルダに数える()
     {
         // 数の上限まで読んだところで走査を切り上げると、確かめていないリンクが残る。その先は読んでいないので、数える (緑にしない)。

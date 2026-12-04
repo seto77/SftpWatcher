@@ -1122,7 +1122,7 @@ internal sealed partial class RemoteMonitor
         // 変わっていないフォルダを省く判断の材料にする、中の名前 (名前ごとの要約。フォルダごとに使い回す)。
         var names = new List<ulong>();
         var batch = new List<FolderItem>();
-        var batchNames = new HashSet<string>(StringComparer.Ordinal);
+        var batchNames = new Dictionary<string, int>(StringComparer.Ordinal);
         var rootCount = 0;
         string? newestFolder = null;
         var newestTime = DateTime.MinValue;
@@ -1644,19 +1644,27 @@ internal sealed partial class RemoteMonitor
             batchNames.Clear();
             foreach (var item in found.OrderBy(f => f.Folder, StringComparer.Ordinal))
             {
-                if (!batchNames.Add(item.Folder))
+                if (batchNames.TryGetValue(item.Folder, out var at))
                 {
                     // 同じ名前を一覧で 2 回返す機器がある。1 回だけ読む (2 回読むと、数の上限に 2 つと数え、入らなかったフォルダとして黄色に出しえた。
-                    // codex2 f3 A)。
+                    // codex2 f3 A)。片方だけフォルダと分かっていれば、そちらを採る (種別の無い方を採ると、リンクの先の下では LSTAT でも種別が
+                    // 分からず、中へ一度も入らなかった。codex2 f4 A)。
+                    if (at >= 0 && IsUnsure(batch[at]) && !IsUnsure(item))
+                    {
+                        batch[at] = item;
+                    }
+
                     continue;
                 }
 
                 if (RemoteFolders.DepthOf(item.Folder) >= RemoteFolders.MaxDepth)
                 {
+                    batchNames[item.Folder] = -1;
                     walk.TooDeep.Add(item.Folder);
                     continue;
                 }
 
+                batchNames[item.Folder] = batch.Count;
                 batch.Add(item);
             }
 
@@ -2655,6 +2663,14 @@ internal sealed partial class RemoteMonitor
                         continue;
                     }
 
+                    if (_tracker.SeenAfterChange(entry.Name, scanId, walk.SeenSeq))
+                    {
+                        // 同時に読んで先に受けた一覧で、読み始めた後に追跡が変わった (転送を終えた、など)。リンクの項目は当てはめず、
+                        // 名前が見えたことだけを使う (通常のファイルの Observe と同じ守り。codex2 f3 B)。リンクの数にも、同じ名前を確かめた印にも
+                        // 入れない (同じ名前の項目が後に来たら、そちらで確かめる。ファイルのリンクを取らない設定でも、見えた印は付ける。codex2 f4 B)。
+                        continue;
+                    }
+
                     if (!_options.FollowSymlinks)
                     {
                         // 既定ではリンクは取らない。黙って無視せず、件数を数えて後で知らせる。
@@ -2680,12 +2696,7 @@ internal sealed partial class RemoteMonitor
                     matched++;
                     linkCount++;
                     _metrics.ScanProgressed(matched);
-                    if (_tracker.SeenAfterChange(entry.Name, scanId, walk.SeenSeq))
-                    {
-                        // 同時に読んで先に受けた一覧で、読み始めた後に追跡が変わった (転送を終えた、など)。リンクの項目も当てはめず、
-                        // 名前が見えたことだけを使う (通常のファイルの Observe と同じ守り。codex2 f3 B)。
-                    }
-                    else if (_tracker.DeferUnresolvedLink(entry.Name, scanId))
+                    if (_tracker.DeferUnresolvedLink(entry.Name, scanId))
                     {
                         (deferredLinks ??= new(StringComparer.Ordinal)).Add(entry.Name);
                     }
@@ -2693,7 +2704,7 @@ internal sealed partial class RemoteMonitor
                     {
                         // リンクの先が、指定の日時より前と分かっている。間隔を空けて確かめ直す (毎回は問い合わせない)。
                     }
-                    else if (_tracker.NoteLinkSeen(entry.Name, scanId, out var ticket))
+                    else if (_tracker.NoteLinkSeen(entry.Name, scanId, out var ticket, walk.SeenSeq))
                     {
                         (links ??= new(StringComparer.Ordinal)).Add(entry.Name, ticket);
                     }

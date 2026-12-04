@@ -416,6 +416,27 @@ public sealed class FileStateTrackerTests : IDisposable
     }
 
     [Fact]
+    public void 先に受けた一覧のリンクの項目は_読み始めた後に変わった追跡を_リンクに置き換えない()
+    {
+        // 呼び出し側で古さを確かめた後、鍵を放した間に追跡が変わっても (転送を終えた、など)、リンクとして当てはめる所で、同じ鍵の中で
+        // 確かめ直す (古い一覧のリンクの項目で、通常のファイルの追跡をリンクに置き換えていた。codex2 f4 B)。
+        var tracker = Create();
+        tracker.Observe(File("b.img", 100), scanId: 1);
+        var began = TrackedFile.ChangeSeqNow;
+        tracker.Observe(File("b.img", 150, 3), scanId: 2);
+        Assert.False(tracker.NoteLinkSeen("b.img", 3, out _, began));
+        Assert.False(tracker.IsLink("b.img"));
+
+        // 名前が見えたことは使う: 走査 3 を最後まで終えても、消えたとはみなさない。
+        Assert.Equal(0, tracker.CompleteScan(3));
+        Assert.Equal(1, tracker.GetCounts().Stabilizing);
+
+        // 先に受けた一覧でなければ、これまでどおり、リンクに置き換わったとみなす (完成待ちなので、すぐに先を問い合わせる)。
+        Assert.True(tracker.NoteLinkSeen("b.img", 4, out _));
+        Assert.True(tracker.IsLink("b.img"));
+    }
+
+    [Fact]
     public void 危ない名前と保存先の衝突は要確認にして転送しない()
     {
         System.IO.File.WriteAllBytes(_dir.File("exists.img"), new byte[5]);
