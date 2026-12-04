@@ -184,6 +184,89 @@ public sealed class UnknownKindTests : IDisposable
     }
 
     [Fact]
+    public async Task 中へ入るフォルダの数の上限に達した後も_列に残った項目の種別を確かめ_ファイルは入らなかったフォルダに数えない()
+    {
+        // 一覧に種別を含めない機器で、中へ入るフォルダの数の上限を 1 にする。名前順に Run のフォルダ 0001・0002 と、ファイル 0003.dat。
+        // 上限に達した後、列に残った項目を確かめずに「入らなかったフォルダ」に数えると、ファイルまで数えていた。種別を確かめてから数える。
+        var remote = new FakeRemote { Root = "/data/run1" };
+        remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+        remote.Put("0001/data.img", 100);
+        remote.Put("0002/data.img", 100);
+        remote.Put("0003.dat", FakeRemote.ContentFor("0003.dat", 10), T0);
+        var options = Options();
+        var (tracker, monitor) = Create(options);
+        monitor.FolderLimit = 1;
+        var session = remote.Create(options.Connection);
+        await session.ConnectAsync(default);
+        await monitor.ScanOnceAsync(session, default);
+        Assert.True(tracker.IsTracked("0001/data.img"));
+        Assert.Contains("0003.dat", remote.SelfLookupNames);
+        Assert.Equal((1, "0002"), (monitor.UnreadableFolders, monitor.UnreadableFolderExample));
+    }
+
+    [Fact]
+    public async Task 中へ入るフォルダの数の上限に当たる走査でも_後に回した項目を確かめ_名前順で前のRunを次の走査で読む()
+    {
+        // 種別を返さない機器で、中へ入るフォルダの数の上限を 1 にし、Run のフォルダを 3 個置く。名前順で先頭の Run だけ、最初の LSTAT が
+        // 権限で失敗し、その後は答える。確かめ直しを後に回したまま、上限で走査を打ち切ると、先頭の Run を確かめ直せず、名前順で前なのに、
+        // いつまでも読まなかった (codex2 m9 B)。上限に達した後も、後に回した項目は確かめ、フォルダと分かれば、次の走査で名前の順に入る。
+        var remote = new FakeRemote { Root = "/data/run1", FolderKind = RemoteEntryKind.Unknown };
+        remote.Put("0001/data.img", 100);
+        remote.Put("0002/data.img", 100);
+        remote.Put("0003/data.img", 100);
+        remote.SetAttributesUnreadable("0001", true);
+        var options = Options();
+        var (tracker, monitor) = Create(options);
+        monitor.FolderLimit = 1;
+        var session = remote.Create(options.Connection);
+        await session.ConnectAsync(default);
+        await monitor.ScanOnceAsync(session, default);
+        Assert.False(tracker.IsTracked("0001/data.img"));
+        Assert.True(tracker.IsTracked("0002/data.img"));
+
+        // 答えるようになる。確かめ直す時刻 (1 分後) の走査で確かめ直し、次の走査で、名前順で先頭の 0001 を読む。
+        remote.SetAttributesUnreadable("0001", false);
+        for (var scan = 0; scan < 3 && !tracker.IsTracked("0001/data.img"); scan++)
+        {
+            _time.Advance(TimeSpan.FromMinutes(1));
+            await monitor.ScanOnceAsync(session, default);
+        }
+
+        Assert.True(tracker.IsTracked("0001/data.img"), "名前順で先頭の Run を読む");
+    }
+
+    [Fact]
+    public async Task LSTATでも種別を答えない機器で_数の上限に当たる走査でも_ファイルからフォルダに変わった名前順で前の項目を開いて読む()
+    {
+        // 一覧でも LSTAT でも種別を返さない機器で、中へ入るフォルダの数の上限を 1 にする。名前順で先頭の 0001 は、初めはファイル
+        // (開けないのでファイルとみなし、しばらく確かめ直さない)。後で同じ名前の Run のフォルダに変わる。確かめ直しを後に回すと、上限のある走査では
+        // 毎回、開いて確かめる前に上限に当たり、名前順で前なのに、いつまでも読まなかった (codex2 m9 B)。次の走査では、後に回さずに開いて確かめる。
+        var remote = new FakeRemote { Root = "/data/run1", FolderKind = RemoteEntryKind.Unknown, FolderAttributesUnknown = true };
+        remote.Put("0001", FakeRemote.ContentFor("0001", 10), T0, RemoteEntryKind.Unknown);
+        remote.Put("0002/data.img", 100);
+        remote.Put("0003/data.img", 100);
+        var options = Options();
+        var (tracker, monitor) = Create(options);
+        monitor.FolderLimit = 1;
+        var session = remote.Create(options.Connection);
+        await session.ConnectAsync(default);
+        await monitor.ScanOnceAsync(session, default);
+        Assert.True(tracker.IsTracked("0002/data.img"));
+
+        // 0001 が Run のフォルダに変わる。確かめ直す時期の後の走査と、その次の走査で、0001 を開いて読む。
+        remote.Remove("0001");
+        remote.Put("0001/data.img", 100);
+        _time.Advance(RemoteMonitor.NotFolderRetry);
+        for (var scan = 0; scan < 2 && !tracker.IsTracked("0001/data.img"); scan++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(10));
+            await monitor.ScanOnceAsync(session, default);
+        }
+
+        Assert.True(tracker.IsTracked("0001/data.img"), "名前順で先頭の Run を開いて読む");
+    }
+
+    [Fact]
     public async Task 前に確かめられなかった項目は_確かめる順番を待つ間も_読めないフォルダに数え続ける()
     {
         // 種別を返さない機器で、LSTAT が権限で失敗する項目が、1 回の走査で確かめる上限 (256 個) より多い (300 個)。

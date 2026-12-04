@@ -482,12 +482,12 @@ public sealed class FolderLinkCheckTests : IDisposable
     [Fact]
     public async Task 種別を省くサーバーで_確かめ直しは_時期の古いものから回す()
     {
-        // リンクの先の下に、種別の答えの無い項目が 3,000 個ある。新しい Run を確かめた最初の LSTAT だけ、種別を答えなかった。
-        // 確かめ直しを時期の新しいものから回すと、毎回、時期の新しい項目で確かめ直しの数を使い、最初に答えなかった Run の確かめ直しに、
-        // いつまでも順番が回らない。時期の古いものから回す (codex2 m7 B)。
+        // リンクの先の下に、種別の答えの無い項目が 1,000 個と、新しい Run がある。Run を確かめた最初の LSTAT だけ、種別を答えなかった。
+        // 間が空いて、全部の確かめ直しの時期が同時に来た後、確かめ直しを時期の新しいものから回すと、走査ごとに、少し前に確かめ直した項目の
+        // 時期がまた来て先に回り、時期の古い Run の確かめ直しに、いつまでも順番が回らない。時期の古いものから回す (codex2 m7 B)。
         _remote.FolderKind = RemoteEntryKind.Unknown;
         _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
-        for (var i = 0; i < 3000; i++)
+        for (var i = 0; i < 1000; i++)
         {
             var name = $"{Elsewhere}/run7/x{i:D4}.dat";
             _remote.Put(name, FakeRemote.ContentFor(name, 10), _time.GetUtcNow().UtcDateTime, RemoteEntryKind.Unknown);
@@ -501,22 +501,71 @@ public sealed class FolderLinkCheckTests : IDisposable
         await Scan(rig);
         Assert.Contains("latest/new", _remote.SelfLookupNames);
 
-        // 10 秒おきに 2 回走査して、まだ確かめていない項目を確かめる (確かめ直す時期は、走査ごとに 10 秒ずつ後になる)。
+        // 10 秒おきに 3 回走査して、残りの項目を確かめる (確かめ直す時期は、走査ごとに 10 秒ずつ後になる)。
         _remote.FolderAttributesUnknown = false;
-        for (var i = 0; i < 2; i++)
+        for (var i = 0; i < 3; i++)
         {
             _time.Advance(TimeSpan.FromSeconds(5));
             await Scan(rig);
         }
 
-        // 間が空き、3 回分の確かめ直しの時期が同時に来る。時期の古い Run から確かめ直す。
-        _time.Advance(TimeSpan.FromSeconds(80));
+        // 間が空き、全部の確かめ直しの時期が同時に来る。その後は 30 秒おき (確かめ直した項目の時期が、2 回後の走査でまた来る)。
+        // 時期の古い Run から確かめ直す。
+        _time.Advance(TimeSpan.FromMinutes(2));
         var scans = 0;
         while (!rig.Tracker.IsTracked("latest/new/a.img"))
         {
             Assert.True(++scans <= 2, "確かめ直す時期の古い Run に、順番が回る");
             await Scan(rig);
-            _time.Advance(TimeSpan.FromSeconds(5));
+            _time.Advance(TimeSpan.FromSeconds(25));
+        }
+    }
+
+    [Fact]
+    public async Task 種別を省くサーバーで_新しい項目が毎回上限の近くまで入れ替わっても_一覧で後ろの古いRunに順番が回る()
+    {
+        // リンクの先の下に、1 分ごとに確かめ直す種別の答えの無い項目が 16 個 (確かめ直しに残す数と同じ)。走査は 70 秒おきで、そのたびに、
+        // 一覧で Run より前に来る新しい項目 (名前が対象に合わない) が 240 個ずつ、新しい名前に入れ替わる。初めて見た項目を一覧の順に確かめると、
+        // 確かめる数を毎回それと確かめ直しで使い切り、一覧で後ろの (古い) Run に、いつまでも順番が回らなかった。順番待ちの間は数えないので、
+        // 緑のまま取得しなかった (codex2 m9 B)。順番を待った項目は、次の走査から、待ち始めた時刻の古いものから回す。
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+        for (var i = 0; i < RemoteMonitor.ReprobeShare; i++)
+        {
+            var name = $"{Elsewhere}/run7/u{i:D2}.dat";
+            _remote.Put(name, FakeRemote.ContentFor(name, 10), _time.GetUtcNow().UtcDateTime, RemoteEntryKind.Unknown);
+        }
+
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        var rig = await CreateAsync();
+        await Scan(rig);
+
+        // Run が現れる (一覧では、入れ替わる新しい項目より古い)。
+        _remote.Put(Elsewhere + "/run7/new/a.img", 100);
+        var flood = new List<string>();
+        for (var scans = 1; !rig.Tracker.IsTracked("latest/new/a.img"); scans++)
+        {
+            Assert.True(scans <= 2, "順番を待った Run に、次の走査で順番が回る");
+            foreach (var name in flood)
+            {
+                _remote.Remove(name);
+            }
+
+            flood.Clear();
+            _time.Advance(TimeSpan.FromSeconds(65));
+            for (var i = 0; i < RemoteMonitor.MaxFolderProbes - RemoteMonitor.ReprobeShare; i++)
+            {
+                var name = $"{Elsewhere}/run7/s{scans}_{i:D3}.dat";
+                _remote.Put(name, FakeRemote.ContentFor(name, 10), _time.GetUtcNow().UtcDateTime);
+                flood.Add(name);
+            }
+
+            _remote.SelfLookupNames.Clear();
+            await Scan(rig);
+
+            // 1 回の走査で確かめる数は、これまでどおり上限まで。順番を待つ Run は、数えない。
+            Assert.True(_remote.SelfLookupNames.Count(n => n.EndsWith(".dat", StringComparison.Ordinal)) <= RemoteMonitor.MaxFolderProbes);
+            Assert.Equal(0, rig.Monitor.UnreadableFolders);
         }
     }
 

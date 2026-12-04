@@ -864,6 +864,17 @@ internal sealed partial class RemoteMonitor
             }
         }
 
+        if (_probeWaits.Count > 0)
+        {
+            // 確かめる順番を待っている項目のうち、この走査で候補に出てこなかったもの (無くなった・親を読まなかった)。また見えたら、
+            // 初めて見た項目として扱う (一覧の順に確かめ、入らなければ、そこから待つ)。
+            var seen = new HashSet<string>(walk.Seen, StringComparer.Ordinal);
+            foreach (var name in _probeWaits.Keys.Where(name => !seen.Contains(name)).ToList())
+            {
+                _probeWaits.Remove(name);
+            }
+        }
+
         if (walk.Skip is not { } pass)
         {
             if (_folderRecords.Count > 0)
