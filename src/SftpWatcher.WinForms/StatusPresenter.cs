@@ -315,7 +315,7 @@ public static class StatusHelp
     public static readonly StatusHelpEntry FoldersUnreadable = new(
         "待機　読めないフォルダ n 個",
         "サーバー側のフォルダ n 個の中を読めないため、その中のファイルを取得できていません。",
-        "読めるようになれば自動で取得します。続くときは、[詳細・ログ] でフォルダの名前と理由を見てください。");
+        "読めるようになれば自動で取得します。続くときは、[詳細・ログ] でフォルダの名前と理由 (読む権限が無い、フォルダが多すぎる、など) を見てください。");
 
     public static readonly StatusHelpEntry NothingYet = new(
         "待機　対象のファイルがまだありません",
@@ -845,8 +845,8 @@ public static class StatusPresenter
             // 原因が分かっているときは、それと件数を先に言う (名前の合うものはあるのに、リンクなので取得していない)。
             return (StatusKind.Waiting,
                 s.SkippedSymlinks > 0 ? $"待機　リンク {s.SkippedSymlinks:N0} 件は設定で対象外"
-                : s.UnresolvedSymlinks > 0 ? $"待機　{s.UnresolvedSymlinks:N0} 件のリンク先を読めません"
                 : s.UnreadableFolders > 0 ? UnreadableHeadline(s)
+                : s.UnresolvedSymlinks > 0 ? $"待機　{s.UnresolvedSymlinks:N0} 件のリンク先を読めません"
                 : "待機　対象のファイルがまだありません");
         }
 
@@ -917,6 +917,16 @@ public static class StatusPresenter
     /// <summary>中を読めないサブフォルダがあるときの見出し (個数を入れる)。</summary>
     private static string UnreadableHeadline(WatcherStatus s) =>
         StatusHelp.FoldersUnreadable.Shown.Replace("n 個", $"{s.UnreadableFolders:N0} 個", StringComparison.Ordinal);
+
+    /// <summary>中を読めないサブフォルダの知らせ (数・名前の例・すること。<paramref name="more"/> は末尾に足す文)。</summary>
+    private static AppNotice UnreadableNotice(WatcherStatus s, string? more = null)
+    {
+        // 「n 個の中を」の n 個を、数と名前の例にする (括弧の後は空白 1 つ: 「1 個 (100006) の中を」)。
+        var which = s.UnreadableFolderExample is not { } example ? $"{s.UnreadableFolders:N0} 個"
+            : s.UnreadableFolders == 1 ? $"1 個 ({example}) "
+            : $"{s.UnreadableFolders:N0} 個 ({example} など) ";
+        return new AppNotice(StatusHelp.Join(StatusHelp.FoldersUnreadable.What.Replace("n 個", which, StringComparison.Ordinal), StatusHelp.FoldersUnreadable.Action, more), Warning: true);
+    }
 
     /// <summary>転送の順序が「古いものを優先」か (設定が分からなければ、既定の古いもの優先とみなす)。</summary>
     private static bool OldestFirst(StatusContext context) => (context.Options?.TransferOrder ?? TransferOrder.OldestFirst) == TransferOrder.OldestFirst;
@@ -1176,6 +1186,9 @@ public static class StatusPresenter
                 var noOthers = all ? "ほかに、ファイルはありません。" : $"ほかに、対象 [{pattern}] のファイルはありません。";
                 notices.Add(s.SkippedSymlinks > 0
                     ? new AppNotice(StatusHelp.Join($"名前の合うシンボリックリンク {s.SkippedSymlinks:N0} 件は、設定で取得しないことにしているので、対象外です。", "取得するには、[設定] の「取得元と保存先」で「シンボリックリンクも取得する」を有効にしてください。", noOthers), Warning: true)
+                    : s.UnreadableFolders > 0
+                        // 中を読めないフォルダがある。見出しと同じに、それを先に言う (「まだ 1 件もありません」だけを言わない。codex2 m2 B)。
+                        ? UnreadableNotice(s, noOthers)
                     : c.OlderThanSince > 0 && context.Options?.ModifiedSinceUtc is { } since
                         // 名前の合うファイルはあるが、どれも「指定した日時以降だけ取得する」の日時より前。見出しは「まだありません」のまま、理由をここで言う。
                         ? new AppNotice(StatusHelp.Join(StatusHelp.OlderThanSinceWhat(since, c.OlderThanSince), StatusHelp.OlderThanSince.Action), Warning: false)
@@ -1186,7 +1199,20 @@ public static class StatusPresenter
 
             // 監視開始後に現れた画像が、転送待ちで 1 分を超えて待っている。追い付き中か、増え続けているかは、Core の見立てで言い分ける
             // (待ちの長さだけで「追いついていない」と言わない。古いものを優先する順序では、溜まった分を取る間、新しい画像は待つ)。
-            if (BacklogNotice(s, context) is { } backlog)
+            // 見出しと同じ順に並べる: 転送待ちが増え続けている → 中を読めないフォルダ → 溜まった分の取得 (codex2 m2 B)。
+            var backlog = BacklogNotice(s, context);
+            if (backlog is not null && s.Backlog.State == TransferBacklogState.FallingBehind)
+            {
+                notices.Add(backlog);
+                backlog = null;
+            }
+
+            if (s.UnreadableFolders > 0 && !NothingToFetch(s))
+            {
+                notices.Add(UnreadableNotice(s));
+            }
+
+            if (backlog is not null)
             {
                 notices.Add(backlog);
             }
@@ -1200,15 +1226,6 @@ public static class StatusPresenter
         }
 
         notices.AddRange(context.AppNotices);
-
-        if (s.UnreadableFolders > 0)
-        {
-            // 「n 個の中を」の n 個を、数と名前の例にする (括弧の後は空白 1 つ: 「1 個 (100006) の中を」)。
-            var which = s.UnreadableFolderExample is not { } example ? $"{s.UnreadableFolders:N0} 個"
-                : s.UnreadableFolders == 1 ? $"1 個 ({example}) "
-                : $"{s.UnreadableFolders:N0} 個 ({example} など) ";
-            notices.Add(Warn(StatusHelp.Join(StatusHelp.FoldersUnreadable.What.Replace("n 個", which, StringComparison.Ordinal), StatusHelp.FoldersUnreadable.Action)));
-        }
 
         if (s.UnknownEntries > 0)
         {

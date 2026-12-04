@@ -2489,6 +2489,27 @@ public sealed class AutoRefetchTests : IDisposable
     }
 
     [Fact]
+    public void 間を空けているフォルダの下は_取り直しの見本を読まず_読めるようになってから読む()
+    {
+        // 中を読むと続けて接続が切れるフォルダ (走査の側が間を空けている) の下へ見本を読みに行くと、また接続が切れ、
+        // 別の Run の転送まで巻き添えになる (codex2 m2)。安定待ちはそのまま残し、フォルダを読めるようになってから選ぶ。
+        var tracker = CreateTracker();
+        tracker.CompleteScan(++_scan);
+        Complete(tracker, Entry("100001/a.img", 100, 0), Entry("100002/b.img", 100, 0));
+        var changed = ++_scan;
+        tracker.Observe(Entry("100001/a.img", 200, 1), changed);
+        tracker.Observe(Entry("100002/b.img", 200, 1), changed);
+        Assert.Equal(2, tracker.StartDueAutoRefetches().Started.Count);
+
+        tracker.SetHeldFolders(["100001"]);
+        Assert.Equal(["100002/b.img"], tracker.TakeRefetchProbes().Select(t => t.File.Name));
+        Assert.Equal(2, tracker.GetCounts().Stabilizing);
+
+        tracker.SetHeldFolders([]);
+        Assert.Equal(["100001/a.img", "100002/b.img"], tracker.TakeRefetchProbes().Select(t => t.File.Name).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
     public void 大きさと日時が元に戻っても_内容の見本が取得したときと違えば_取り消さずに取り直しを続ける()
     {
         _completeWithSamples = true;

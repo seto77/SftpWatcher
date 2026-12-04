@@ -77,6 +77,9 @@ public sealed class UnknownKindTests : IDisposable
         {
             await monitor.ScanOnceAsync(session, default);
             _time.Advance(options.ScanInterval);
+
+            // 確かめる数の上限のために次の走査へ回した項目は、順番を待っているだけ。読めないフォルダには数えない (codex2 m2)。
+            Assert.Equal(0, monitor.UnreadableFolders);
         }
 
         Assert.True(tracker.IsTracked("z.tmp/data.img"), "除外の名前のフォルダの中の画像を見つける");

@@ -443,6 +443,11 @@ public class SubfolderTests : IDisposable
         await using var controller = Start();
         await Until(() => controller.GetStatus().Counts.Completed == 1, "後ろの Run のフォルダの画像");
         AssertFetched("123456/data_000001.img", 100);
+
+        // フォルダか確かめられなかった項目は、読めないフォルダとして小窓に出し続ける (フォルダなら、その中は取得できていない。codex2 m2 B)。
+        // 理由は、初めの 1 回だけ警告としてログに残す。
+        await Until(() => controller.GetStatus().UnreadableFolders == 300, "確かめられなかった項目を数える");
+        Assert.Equal(1, _log.Entries.Count(e => e.Level == LogLevel.Warning && e.Message.Contains("フォルダか確かめられませんでした", StringComparison.Ordinal)));
     }
 
     [Fact]

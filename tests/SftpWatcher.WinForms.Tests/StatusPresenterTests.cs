@@ -1224,14 +1224,25 @@ public sealed class StatusPresenterTests
         Assert.Equal("待機　読めないフォルダ 1,234 個", many.Headline);
         Assert.Contains(many.Notices, n => n.StartsWith("サーバー側のフォルダ 1,234 個 (2026A/100006 など) の中を", StringComparison.Ordinal));
 
-        // 取得できるファイルが 1 件も無いときも、理由として先に言う。
+        // 取得できるファイルが 1 件も無いときも、理由として先に言う。知らせの行も、「まだ 1 件もありません」ではなく、こちらを先頭に出す (codex2 m2 B)。
         var nothing = Build(Healthy() with { Counts = default(TrackerCounts), UnreadableFolders = 1, UnreadableFolderExample = "100001" });
         Assert.Equal((StatusKind.Waiting, "待機　読めないフォルダ 1 個"), (nothing.Kind, nothing.Headline));
+        Assert.StartsWith("サーバー側のフォルダ 1 個 (100001) の中を読めないため", nothing.Notices[0], StringComparison.Ordinal);
+        Assert.Contains("ほかに、", nothing.Notices[0], StringComparison.Ordinal);
+        Assert.Single(nothing.Notices, n => n.StartsWith("サーバー側のフォルダ", StringComparison.Ordinal));
+        Assert.DoesNotContain(nothing.Notices, n => n.Contains(StatusHelp.NothingYet.What, StringComparison.Ordinal));
+        Assert.StartsWith("サーバー側のフォルダ 1 個 (100001)", nothing.NoticeLine, StringComparison.Ordinal);
 
-        // 人の操作が要るもの (転送待ちが増え続ける) は、こちらより先に出す。
+        // 人の操作が要るもの (転送待ちが増え続ける) は、見出しでも知らせの並びでも、こちらより先に出す。
         var behind = Build(Healthy() with { UnreadableFolders = 1, UnreadableFolderExample = "100006", Backlog = Behind() });
         Assert.Equal(StatusKind.Attention, behind.Kind);
-        Assert.Contains(behind.Notices, n => n.StartsWith("サーバー側のフォルダ 1 個 (100006)", StringComparison.Ordinal));
+        Assert.Equal(1, behind.Notices.ToList().FindIndex(n => n.StartsWith("サーバー側のフォルダ 1 個 (100006)", StringComparison.Ordinal)));
+
+        // 溜まった分を取っている間 (自動で待つもの) より先に言う。知らせの並びも見出しと同じ。
+        var catching = Build(Healthy() with { UnreadableFolders = 1, UnreadableFolderExample = "100006", Backlog = CatchingUp() });
+        Assert.Equal((StatusKind.Waiting, "待機　読めないフォルダ 1 個"), (catching.Kind, catching.Headline));
+        Assert.StartsWith("サーバー側のフォルダ 1 個 (100006)", catching.Notices[0], StringComparison.Ordinal);
+        Assert.True(catching.Notices.Count >= 2, "溜まった分の知らせも続けて出す");
 
         // 読めるようになれば、元の緑に戻る。
         Assert.Equal(StatusKind.Watching, Build(Healthy() with { UnreadableFolders = 0 }).Kind);

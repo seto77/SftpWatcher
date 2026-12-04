@@ -1245,6 +1245,64 @@ public sealed class FolderSkipTests : IDisposable
     }
 
     [Fact]
+    public async Task 順繰りの読み直しで続けて接続が切れる_変わっていないフォルダは_読めるまで読めないフォルダに数える()
+    {
+        // 変わっていないので省いているフォルダが、順繰りの読み直しのたびに接続を切る。読もうとした時刻が新しいので、次の読み直しまで省かれる。
+        // 数えないと、中を読めないまま、小窓が緑に戻る (codex2 m2 A)。1 回切れただけなら、偶然の切断とみて数えない。
+        _remote.Put("100001/only1.img", 100);
+        _remote.Put("100002/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 2);
+        await Settle(rig);
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
+
+        var hang = true;
+        _remote.ListingEntries = entries => hang && entries.Any(e => e.Name == "only1.img") ? throw new SftpConnectionLostException("応答がありません") : entries;
+        Assert.Equal(1, await ScansCountingDrops(rig, rig.Monitor.FolderSkip.SweepPeriod));
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
+
+        // 次の読み直しでも切れる。その後の走査では、省いている間も数える。
+        Assert.Equal(1, await ScansCountingDrops(rig, rig.Monitor.FolderSkip.SweepPeriod));
+        Assert.True(_log.Contains("続けて接続が切れました"));
+        for (var i = 0; i < 2; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(5));
+            _remote.ClearListedPaths();
+            await Scan(rig);
+            Assert.Equal(0, _remote.ListingsOf("100001"));
+            Assert.Equal((1, "100001"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
+        }
+
+        // 読めるようになれば、次の読み直しで読めて、数から外れる。
+        hang = false;
+        _time.Advance(rig.Monitor.FolderSkip.SweepPeriod);
+        _remote.ClearListedPaths();
+        await Scan(rig);
+        Assert.Equal(1, _remote.ListingsOf("100001"));
+        Assert.Equal((0, (string?)null), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
+    }
+
+    /// <summary>時間を進めて、走査を 2 回 (1 回目で接続が切れても続けて) 行い、接続の切れた回数を返す。</summary>
+    private async Task<int> ScansCountingDrops(Rig rig, TimeSpan advance)
+    {
+        _time.Advance(advance);
+        var failed = 0;
+        for (var i = 0; i < 2; i++)
+        {
+            try
+            {
+                await Scan(rig);
+            }
+            catch (SftpConnectionLostException)
+            {
+                failed++;
+            }
+        }
+
+        return failed;
+    }
+
+    [Fact]
     public async Task 指定した日時より前のファイルのあるフォルダを省いても_数は変わらない()
     {
         var since = _time.GetUtcNow().UtcDateTime.AddHours(-1);
@@ -1662,6 +1720,7 @@ public sealed class FolderSkipTests : IDisposable
         Assert.Equal(2, rig.Monitor.SkippedFolders);
         Assert.Equal(1, _remote.ListingsOf("100003"));
         Assert.False(_log.Contains("サブフォルダが多すぎる"));
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
 
         // 名前順で先頭になるフォルダが増え、上限を超える。名前順に 3 個読み、最後の 100003 には入らない。
         _time.Advance(TimeSpan.FromSeconds(5));
@@ -1675,6 +1734,9 @@ public sealed class FolderSkipTests : IDisposable
 
             // 入らなかったフォルダの下の取得待ち (100003/x.img) は、消えたとはみなさない (もう 1 件は、新しく見つけた 100000/a.img)。
             Assert.Equal(2, rig.Tracker.GetCounts().Pending);
+
+            // 入らなかったフォルダは、読めないフォルダとして小窓に出し続ける (ログの警告は 1 回だけ。codex2 m2 B)。
+            Assert.Equal((1, "100003"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
             _time.Advance(TimeSpan.FromSeconds(5));
         }
 
@@ -1693,6 +1755,7 @@ public sealed class FolderSkipTests : IDisposable
         Assert.Equal(1, _remote.ListingsOf("100003"));
         Assert.Equal(2, rig.Monitor.SkippedFolders);
         Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
     }
 
     [Fact]

@@ -2721,6 +2721,9 @@ public sealed partial class FileStateTracker
     public IReadOnlyList<RefetchProbeTicket> TakeRefetchProbes()
     {
         var now = _time.GetTimestamp();
+        // 中を読むと続けて接続が切れるので間を空けているフォルダの下は、見本を読まない (読めるようになってから選ぶ。待ちはそのまま)。
+        // 読みに行けば、また応答が返らずに接続が切れ、別の Run の転送まで巻き添えで打ち切られうる (codex2 m2。内容の読み直しと同じ)。
+        var held = _heldFolders;
         lock (_gate)
         {
             if (_autoRefetchActive.Count == 0)
@@ -2732,7 +2735,8 @@ public sealed partial class FileStateTracker
             foreach (var file in _autoRefetchActive)
             {
                 if (file.State != FileState.Stabilizing || !file.IsRefetch || file.RefetchContentStable
-                    || file.Size <= 0 || (file.Size < file.SizeAtDownload && !file.RefetchAllowSmaller))
+                    || file.Size <= 0 || (file.Size < file.SizeAtDownload && !file.RefetchAllowSmaller)
+                    || IsUnderAny(file.Name, held))
                 {
                     continue;
                 }
@@ -3821,7 +3825,7 @@ public sealed partial class FileStateTracker
     /// <summary>
     /// 中を読むと続けて接続が切れるので、間を空けているサブフォルダを受け取る。この下の名前は、個別の完成の確認
     /// (<see cref="TakeDueConfirmations"/>) にも、取得済みのリンクの確かめ直し (<see cref="TakeLinkRechecks"/>) にも、
-    /// 取得した後の内容の読み直し (<see cref="TakeContentRechecks"/>) にも選ばない
+    /// 取得した後の内容の読み直し (<see cref="TakeContentRechecks"/>) にも、自動の取り直しの見本読み (<see cref="TakeRefetchProbes"/>) にも選ばない
     /// (同じ場所へ問い合わせると、また応答が返らず、接続が切れる)。読めるようになったら、走査の側が外す。
     /// </summary>
     internal void SetHeldFolders(string[] folders) => _heldFolders = folders;
