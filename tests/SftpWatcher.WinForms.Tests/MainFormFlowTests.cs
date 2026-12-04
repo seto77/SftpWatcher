@@ -199,7 +199,7 @@ public sealed class MainFormFlowTests : IDisposable
             // 接続は、監視用 1 本 + 転送用 1 本だけ。
             Assert.Equal(2, _remote.Connects);
             Assert.Equal(StatusKind.Watching, form.View.Kind);
-            Assert.Equal("この Run を再開", form.StartButtonText);
+            Assert.Equal("監視を再開", form.StartButtonText);
 
             // 開始が受理された時点で、この Run が記録されている。秘密は入っていない。
             Until(form, () => File.Exists(RecordFile) && Record().LastRun?.LastScanUtc is not null, "記録への書き込み");
@@ -252,7 +252,7 @@ public sealed class MainFormFlowTests : IDisposable
         Assert.False(view.Stopping);
         Assert.Equal(string.Empty, view.CalmLine);
         Assert.Contains("状態: 保存先に書けないので待機中", StatusPresenter.Handover(status, form.Context, DateTime.UtcNow));
-        Assert.Equal("この Run を再開", form.StartButtonText);
+        Assert.Equal("監視を再開", form.StartButtonText);
     });
 
     [Fact]
@@ -339,7 +339,7 @@ public sealed class MainFormFlowTests : IDisposable
             Assert.NotNull(stopped.EndedUtc);
             Assert.NotNull(stopped.LastScanUtc);
 
-            // 止まった後の [この Run を再開]: 新しい監視が始まり、取得済みの画像は取り直さない。
+            // 止まった後の [監視を再開]: 新しい監視が始まり、取得済みの画像は取り直さない。
             var downloads = _remote.Downloads;
             _remote.Put("c.img", 100);
             Wait(form, form.StartAsync(), "再開");
@@ -391,9 +391,9 @@ public sealed class MainFormFlowTests : IDisposable
             Assert.Equal("/data/run1", form.Context.RemoteDirectory);
             Assert.Equal(Path.Combine(Local, "run1"), form.Context.LocalDirectory);
             Assert.Contains("停止の操作をしないまま終わっています", form.View.NoticeLine);
-            Assert.Equal("この Run を再開", form.StartButtonText);
+            Assert.Equal("監視を再開", form.StartButtonText);
 
-            // [この Run を再開] の 1 操作で再開する。取得済みの画像は取り直さず、止まっていた間に増えた画像を取得する。
+            // [監視を再開] の 1 操作で再開する。取得済みの画像は取り直さず、止まっていた間に増えた画像を取得する。
             _remote.Put("c.img", 100);
             Wait(form, form.StartAsync(), "再開");
             Until(form, () => form.Controller?.GetStatus().Counts.Completed == 3, "続きの取得");
@@ -425,7 +425,7 @@ public sealed class MainFormFlowTests : IDisposable
         form.Tick();
         Assert.Equal("停止中　前回は利用者が停止", form.View.Headline);
         Assert.False(form.View.NoticeWarning);
-        Assert.Contains("[この Run を再開] で、前回の続きから取得します", form.View.NoticeLine);
+        Assert.Contains("[監視を再開] で、前回の続きから取得します", form.View.NoticeLine);
     });
 
     [Fact]

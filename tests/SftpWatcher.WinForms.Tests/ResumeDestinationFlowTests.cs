@@ -197,7 +197,7 @@ public sealed class ResumeDestinationFlowTests : IDisposable
             window.Form.Tick();
             Assert.Equal("要対応　前回の Run の保存先ではありません", window.Form.View.Headline);
             Assert.Equal(
-                "この保存先は、前回の Run を保存した媒体やフォルダではないので、始めていません (保存先 ID の記録がありません)。  元の媒体を戻してから [この Run を再開] を押してください。",
+                "この保存先は、前回の Run を保存した媒体やフォルダではないので、始めていません (保存先 ID の記録がありません)。  元の媒体を戻してから [監視を再開] を押してください。",
                 window.Form.View.NoticeLine);
         }
 

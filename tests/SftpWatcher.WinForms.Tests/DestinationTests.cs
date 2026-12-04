@@ -186,7 +186,7 @@ public sealed class DestinationTests : IDisposable
         Assert.Equal("要対応　この保存先は使えません", view.Headline);
         Assert.StartsWith("この保存先には、別の取得元 (", view.NoticeLine);
         Assert.Contains("/data/runA) の画像が入っているので、始めていません。", view.NoticeLine);
-        Assert.EndsWith("[この Run を再開] を押すと、新しいフォルダで始めるか、保存先を選び直すかを選べます。", view.NoticeLine);
+        Assert.EndsWith("[監視を再開] を押すと、新しいフォルダで始めるか、保存先を選び直すかを選べます。", view.NoticeLine);
 
         // 同じ監視について、2 回は尋ねない (0.5 秒ごとの更新のたびに、確認の画面を出さない)。
         for (var i = 0; i < 5; i++)
@@ -219,7 +219,7 @@ public sealed class DestinationTests : IDisposable
         WriteSettings("/data/runA");
         using var window = new Window(this, "recordA.json");
         window.Form.Tick();
-        Assert.Equal("この Run を再開", window.Form.StartButtonText);
+        Assert.Equal("監視を再開", window.Form.StartButtonText);
         window.Start();
         window.Until(() => window.Rejections.Count == 1, "保存先を使えないことの確認");
 
@@ -237,7 +237,7 @@ public sealed class DestinationTests : IDisposable
         FetchOnce("/data/runA", Data, "recordA.json");
         Directory.Move(Data, Data + ".unplugged");
 
-        // [この Run を再開]: 保存先が無い。既定 (やめる) では、何も作らず、何も始めない。
+        // [監視を再開]: 保存先が無い。既定 (やめる) では、何も作らず、何も始めない。
         using var window = new Window(this, "recordA.json");
         window.Start();
         Assert.Equal([(Data, Data)], window.Missing);

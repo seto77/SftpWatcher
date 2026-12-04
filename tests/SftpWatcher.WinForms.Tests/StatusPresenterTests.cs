@@ -290,7 +290,7 @@ public sealed class StatusPresenterTests
         var view = Build(Healthy() with { State = WatcherState.Error, Detail = @"保存先 D:\SACLA\Data\123456 を使えません: アクセスが拒否されました。" });
         Assert.Equal(StatusKind.Attention, view.Kind);
         Assert.Equal("要対応　監視は止まっています", view.Headline);
-        Assert.Equal(@"監視は止まっています (保存先 D:\SACLA\Data\123456 を使えません: アクセスが拒否されました)。  原因を確認してから [この Run を再開] を押してください。", view.NoticeLine);
+        Assert.Equal(@"監視は止まっています (保存先 D:\SACLA\Data\123456 を使えません: アクセスが拒否されました)。  原因を確認してから [監視を再開] を押してください。", view.NoticeLine);
         Assert.False(view.Running);
 
         // 止まった後は、経過ではなく時刻で見せる。
@@ -610,7 +610,7 @@ public sealed class StatusPresenterTests
 
         // 待つのは、転送中の画像だけ。残るものは、種類ごとに件数で。
         Assert.Equal("転送中の 2 枚を保存してから止まります。未取得 44 枚、取り直し待ち 2 枚、差し替え待ち 3 枚、取得できなかったもの 6 枚が、取得しないまま残ります。", lines[1]);
-        Assert.Equal("[この Run を再開] で、続きから取得できます。それまでにサーバーから消えた画像は、取れません。", lines[2]);
+        Assert.Equal("[監視を再開] で、続きから取得できます。それまでにサーバーから消えた画像は、取れません。", lines[2]);
 
         // 止めるボタンには、何を待ってから止まるのかを書く。
         Assert.Equal("転送中の 2 枚を保存して停止", confirm.StopButton);
@@ -962,7 +962,7 @@ public sealed class StatusPresenterTests
         Assert.Equal("要対応　監視は止まっています", rejected.Headline);
         Assert.StartsWith("ログインできなかったので、監視は止まっています。  パスワードが通りませんでした。考えられる理由は 2 つあります。", rejected.NoticeLine);
         Assert.Contains("(b) このサーバーのログインの方法が変わり", rejected.NoticeLine);
-        Assert.EndsWith("直してから [この Run を再開] を押してください。", rejected.NoticeLine);
+        Assert.EndsWith("直してから [監視を再開] を押してください。", rejected.NoticeLine);
 
         // Core の元の文は、詳細に残る。
         Assert.Contains("状態の補足: " + detail, rejected.Details);
@@ -1548,6 +1548,9 @@ public sealed class StatusPresenterTests
         "タイムアウト", "リトライ", "セッション", "プロトコル", "keyboard-interactive", "Exception", "例外", "スレッド", "ロック",
     ];
 
+    /// <summary>名前を替えた、前のボタンの名前 (2026-12-05 [この Run を再開] → [監視を再開])。同じ文で、残っていないかも確かめる。</summary>
+    private static readonly string[] RetiredButtonNames = ["この Run を再開"];
+
     [Fact]
     public void 小窓と確認の画面と状態の一覧の文に_専門の言葉を出さない()
     {
@@ -1621,7 +1624,7 @@ public sealed class StatusPresenterTests
         }
 
         var found = texts
-            .SelectMany(t => Jargon.Where(word => t.Text.Contains(word, StringComparison.Ordinal)).Select(word => $"{t.Where}: 「{word}」"))
+            .SelectMany(t => Jargon.Concat(RetiredButtonNames).Where(word => t.Text.Contains(word, StringComparison.Ordinal)).Select(word => $"{t.Where}: 「{word}」"))
             .ToList();
         Assert.True(found.Count == 0, string.Join("\n", found));
     }

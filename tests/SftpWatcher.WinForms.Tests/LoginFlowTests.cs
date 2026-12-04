@@ -223,7 +223,7 @@ public sealed class LoginFlowTests : IDisposable
         Assert.Single(window.Questions);
         var connects = _remote.Seen.Count;
 
-        // 入力待ちの間の [この Run を再開] (開始) は、受け付けない (監視は生きている。2 つ目を始めない)。
+        // 入力待ちの間の [監視を再開] (開始) は、受け付けない (監視は生きている。2 つ目を始めない)。
         var ignored = window.Form.StartAsync();
         window.Until(() => ignored.IsCompleted, "開始の処理");
         Assert.Same(controller, window.Form.Controller);

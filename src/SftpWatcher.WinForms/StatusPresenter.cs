@@ -238,27 +238,27 @@ public static class StatusHelp
     public static readonly StatusHelpEntry LoginFailed = new(
         "要対応　監視は止まっています",
         "ログインできなかったので、監視は止まっています。",
-        "直してから [この Run を再開] を押してください。");
+        "直してから [監視を再開] を押してください。");
 
     public static readonly StatusHelpEntry Stopped = new(
         "要対応　監視は止まっています",
         "監視は止まっていますので、理由は知らせの行を見てください。",
-        "原因を確認してから [この Run を再開] を押してください。");
+        "原因を確認してから [監視を再開] を押してください。");
 
     public static readonly StatusHelpEntry DestinationOwned = new(
         "要対応　この保存先は使えません",
         "この保存先には、別の取得元の画像が入っている (または、由来を確かめられない) ので、始めていません。混ざらないようにするためです。",
-        "[この Run を再開] を押すと、新しいフォルダで始めるか、保存先を選び直すかを選べます。");
+        "[監視を再開] を押すと、新しいフォルダで始めるか、保存先を選び直すかを選べます。");
 
     public static readonly StatusHelpEntry DestinationNotSame = new(
         "要対応　前回の Run の保存先ではありません",
         "この保存先は、前回の Run を保存した媒体やフォルダではないので、始めていません。",
-        "元の媒体を戻してから [この Run を再開] を押してください。");
+        "元の媒体を戻してから [監視を再開] を押してください。");
 
     public static readonly StatusHelpEntry DestinationInUse = new(
         "要対応　保存先を、別の SftpWatcher が使っています",
         "別の SftpWatcher が、この保存先を使っています。",
-        "もう 1 つの SftpWatcher の窓を探して、そちらを使うか、そちらを止めてから [この Run を再開] を押してください。");
+        "もう 1 つの SftpWatcher の窓を探して、そちらを使うか、そちらを止めてから [監視を再開] を押してください。");
 
     public static readonly StatusHelpEntry DiskFull = new(
         "要対応　保存先の空きが足りません",
@@ -471,12 +471,12 @@ public static class StatusHelp
         Join(SleptResume, DismissHint));
 
     /// <summary>スリープの後の知らせの 2 つ目 (いつ取得するか、何を見ればよいか)。</summary>
-    public const string SleptResume = "サーバーに残っている対象の画像は、監視の再開後に取得しますので、「サーバー確認」の時刻が新しくなったか見てください。";
+    public const string SleptResume = "サーバーに残っている対象の画像は、この後の確認で自動で取得しますので、「サーバー確認」の時刻が新しくなったか見てください。";
 
     public static readonly StatusHelpEntry Interrupted = new(
         "停止中　前回は中断",
         "前回の Run は、停止の操作をしないまま終わっています (PC の再起動、Windows の更新など)。",
-        "[この Run を再開] で、続きから取得します。");
+        "[監視を再開] で、続きから取得します。");
 
     /// <summary>この保存先を前に使ったときと、サーバーのホスト鍵 (身元の確認) が変わっているときの一言。</summary>
     public const string HostKeyChanged = "この保存先を前に使ったときと、サーバーの身元の確認 (ホスト鍵) が変わっています。施設がサーバーを更新したと聞いていなければ、施設に確認してください (取得は続けています)。";
@@ -1881,8 +1881,8 @@ public static class StatusPresenter
         text.Append(exit ? "終了すると、新しい画像を取得しなくなります。" : "止めると、新しい画像を取得しなくなります。");
         text.Append("\r\n").Append(second);
         text.Append("\r\n").Append(exit
-            ? "次に起動して [この Run を再開] を押すと、続きから取得します。それまでにサーバーから消えた画像は、取れません。"
-            : "[この Run を再開] で、続きから取得できます。それまでにサーバーから消えた画像は、取れません。");
+            ? "次に起動して [監視を再開] を押すと、続きから取得します。それまでにサーバーから消えた画像は、取れません。"
+            : "[監視を再開] で、続きから取得できます。それまでにサーバーから消えた画像は、取れません。");
         if (exit)
         {
             text.Append("\r\n\r\n小窓を片付けたいだけなら、終了せずに [最小化] してください (タスクバーに入り、監視は続きます)。");
@@ -2115,7 +2115,7 @@ public static class StatusPresenter
 
         if (failed.Count > 0)
         {
-            paragraphs.Add("取得できなかったファイルは、原因を取り除いてから、監視をいったん停止して開始し直すと、もう一度取得を試みます。");
+            paragraphs.Add("取得できなかったファイルは、原因を取り除いてから、[停止…] で止めて [監視を再開] を押すと、もう一度取得を試みます。");
         }
 
         if (changed.Count > 0)

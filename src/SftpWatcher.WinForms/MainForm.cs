@@ -77,7 +77,7 @@ public partial class MainForm : Form
 
     private WatcherController? _controller;
 
-    // この起動で実際に開始した Run の、設定の写し (_controller と組)。小窓の表示・監視中の設定の閲覧・[この Run を再開] は、
+    // この起動で実際に開始した Run の、設定の写し (_controller と組)。小窓の表示・監視中の設定の閲覧・[監視を再開] は、
     // 保存してある設定ではなく、これを使う (保存してある設定が、動かした Run と違っていることがあるため)。
     private AppSettings? _activeSource;
     private DateTime? _startedUtc;
@@ -417,7 +417,8 @@ public partial class MainForm : Form
         var shownName = question.FromRecord ? "前回の Run" : "この Run";
         var lines = string.Join("\r\n", RunChoiceLines(question).Select(d => $"{d.Label}\r\n    {shownName}: {d.This}\r\n    保存してある設定: {d.Other}"));
         var lastScan = question.LastScanUtc is { } scan ? scan.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss") + (question.FromRecord ? " (記録時点)" : string.Empty) : "なし";
-        var resumeShown = new TaskDialogButton($"{shownName} ({StatusText.EllipsizeMiddle(StatusText.RunName(question.Shown.RemoteDirectory), 20)}) を再開する");
+        // 続きから取得するボタンは、窓の [監視を再開] と同じ言葉にする (2026-12-05 作者の依頼「「このRUNを再開」ではなく、「監視を再開」に」)。
+        var resumeShown = new TaskDialogButton($"監視を再開する ({StatusText.EllipsizeMiddle(StatusText.RunName(question.Shown.RemoteDirectory), 20)})");
         var useSettings = new TaskDialogButton($"保存してある設定 ({StatusText.EllipsizeMiddle(StatusText.RunName(question.Saved.RemoteDirectory), 20)}) で開始する");
         var cancel = new TaskDialogButton("やめる");
         var choice = UiLog.Ask(this, new TaskDialogPage
@@ -452,7 +453,7 @@ public partial class MainForm : Form
             Heading = "前回の保存先が見つかりません",
             Text = $"{missing}\r\n\r\n"
                    + "ドライブが外れている、共有フォルダにつながっていない、ということはありませんか。\r\n"
-                   + "元のドライブを戻してから、もう一度 [この Run を再開] を押してください (前の続きから取得します)。",
+                   + "元のドライブを戻してから、もう一度 [監視を再開] を押してください (前の続きから取得します)。",
             Footnote = new TaskDialogFootnote(
                 "フォルダを消してしまったなど、戻せないときは [新しい保存先で開始] を選べます。前の続きではありません: "
                 + $"いまの設定の保存先 ({(fresh.Length > 0 ? fresh : "未設定")}) にフォルダを作り、新しい Run として、サーバーに残っている画像を最初から取得します。"),
@@ -519,7 +520,7 @@ public partial class MainForm : Form
             Caption = "SftpWatcher",
             Heading = "この保存先は、前回の Run の保存先ではありません",
             Text = $"保存先: {directory}\r\n違い: {reason}\r\n\r\n"
-                   + "同じ名前の別の媒体か、作り直したフォルダです。元の媒体を戻してから、もう一度 [この Run を再開] を押してください。"
+                   + "同じ名前の別の媒体か、作り直したフォルダです。元の媒体を戻してから、もう一度 [監視を再開] を押してください。"
                    + "この保存先には、何も書いていません。",
             Footnote = new TaskDialogFootnote("戻せないときは [新しい Run として始める] を選べます。前の続きではなく、この保存先に新しい Run として取得します。"),
             Icon = TaskDialogIcon.Warning,
@@ -1087,7 +1088,7 @@ public partial class MainForm : Form
 
     private async void btnStart_Click(object? sender, EventArgs e) => await StartAsync();
 
-    /// <summary>[監視開始] / [この Run を再開] を押したときの処理。</summary>
+    /// <summary>[監視開始] / [監視を再開] を押したときの処理。</summary>
     internal Task StartAsync() => StartAsync(null);
 
     /// <param name="forced">使う設定を、呼び出し側が決めているとき (新しいフォルダで始める)。null なら、ここで決める。</param>
@@ -1614,7 +1615,7 @@ public partial class MainForm : Form
             _log.Info($"Run と設定が違うときの確認 (違い: {string.Join(" / ", RunChoiceLines(question).Select(d => $"{d.Label} {d.This} ↔ {d.Other}"))}) で、"
                 + choice switch
                 {
-                    RunChoice.Shown => $"{(fromRecord ? "前回の Run" : "この Run")}を再開することが選ばれました。",
+                    RunChoice.Shown => $"[監視を再開する] が選ばれました ({(fromRecord ? "前回の Run" : "この Run")} の続き)。",
                     RunChoice.Saved => "保存してある設定で、新しい Run として始めることが選ばれました。",
                     _ => "やめることが選ばれました。",
                 });
@@ -2850,10 +2851,10 @@ public partial class MainForm : Form
     internal StatusView View => _view;
 
     /// <summary>
-    /// 開始のボタンの文言。続きから取得する相手 (この起動で監視していた Run、または前回の Run の記録) があれば「この Run を再開」。
+    /// 開始のボタンの文言。続きから取得する相手 (この起動で監視していた Run、または前回の Run の記録) があれば「監視を再開」。
     /// </summary>
     internal string StartButtonText =>
-        _controller is not null || _demoStatus is not null || _previous is not null ? "この Run を再開" : "監視開始";
+        _controller is not null || _demoStatus is not null || _previous is not null ? "監視を再開" : "監視開始";
 
     internal StatusContext Context => _context;
 
@@ -3160,7 +3161,7 @@ public partial class MainForm : Form
             if (IsFinished(status.State) && _activeSource is { } active && !_demo
                 && !RunTarget.FromSettings(active).SameRunAs(RunTarget.FromSettings(Settings)))
             {
-                notices.Insert(0, new AppNotice(StatusHelp.Join("保存してある設定が、この Run と違っています。", "[この Run を再開] を押すと、どちらで始めるかを選べます。"), Warning: true));
+                notices.Insert(0, new AppNotice(StatusHelp.Join("保存してある設定が、この Run と違っています。", "[監視を再開] を押すと、どちらで始めるかを選べます。"), Warning: true));
             }
 
             // この起動で監視している (していた)。実際に使っている対象を見せる。
@@ -3213,16 +3214,16 @@ public partial class MainForm : Form
             }
             else if (previous.State == RunEndState.Failed)
             {
-                notices.Add(new AppNotice(StatusHelp.Join($"前回の Run は、エラーで止まっています{(string.IsNullOrWhiteSpace(previous.EndDetail) ? string.Empty : $" ({previous.EndDetail!.TrimEnd('。')})")}。", "原因を確認してから [この Run を再開] を押してください。"), Warning: true));
+                notices.Add(new AppNotice(StatusHelp.Join($"前回の Run は、エラーで止まっています{(string.IsNullOrWhiteSpace(previous.EndDetail) ? string.Empty : $" ({previous.EndDetail!.TrimEnd('。')})")}。", "原因を確認してから [監視を再開] を押してください。"), Warning: true));
             }
             else
             {
-                notices.Add(new AppNotice("[この Run を再開] で、前回の続きから取得します (取得済みで、変わっていない画像は取り直しません)。", Warning: false));
+                notices.Add(new AppNotice("[監視を再開] で、前回の続きから取得します (取得済みで、変わっていない画像は取り直しません)。", Warning: false));
             }
 
             if (differs)
             {
-                notices.Insert(0, new AppNotice(StatusHelp.Join("保存してある設定が、前回の Run と違っています。", "[この Run を再開] を押すと、どちらで始めるかを選べます。"), Warning: true));
+                notices.Insert(0, new AppNotice(StatusHelp.Join("保存してある設定が、前回の Run と違っています。", "[監視を再開] を押すと、どちらで始めるかを選べます。"), Warning: true));
             }
 
             return new StatusContext

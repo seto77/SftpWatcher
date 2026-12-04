@@ -11,6 +11,7 @@ namespace SftpWatcher.WinForms;
 /// 行うのは一覧の取得だけで、サーバー側は何も変更しない。
 /// Windows のエクスプローラーに慣れた人が迷わないよう、フォルダと一緒に中のファイルも見せ (取得の対象かどうかも分かる)、
 /// いまいる場所を、階層ごとに押して戻れる形 (パンくず) で出す。フォルダは、中へ入ってから選んでも、一覧で選んでからボタンを押してもよい。
+/// ファイルを右クリックすると、その名前を設定の「取得しないファイルの名前」に足せる (2026-12-05 作者の依頼。足した名前は、設定画面の [保存] で確定する)。
 /// </remarks>
 internal sealed class RemoteFolderDialog : Form
 {
@@ -29,7 +30,30 @@ internal sealed class RemoteFolderDialog : Form
 
     private readonly ISftpSessionFactory _factory;
     private readonly ConnectionSettings _connection;
-    private readonly FileNameFilter _filter;
+
+    // 取得するファイルの名前の条件 (設定の「取得するファイルの名前」)。
+    private readonly string _pattern;
+
+    // 取得の条件だけで、除外を当てない照合。対象外のファイルのうち、取得しないファイルの名前に合って外れたものを言い分ける。
+    private readonly FileNameFilter _patternOnly;
+
+    // 取得しないファイルの名前の条件。右クリックで名前を足すと変わる。
+    private string _exclude;
+
+    // 取得するかどうかの照合 (取得の条件と除外)。除外に名前を足したら作り直す。
+    private FileNameFilter _filter;
+
+    // 右クリックで、取得しないファイルの名前に足した名前 (足した順)。
+    private readonly List<string> _added = [];
+
+    // 一覧に出ているファイルの行のうち、取得の対象のものの名前。右クリックで足せるのは、これだけ。
+    private readonly HashSet<string> _targetRows = new(StringComparer.Ordinal);
+
+    // 一覧に出ているフォルダの、数の行 (状況の 2 行目)。
+    private string _summary = string.Empty;
+
+    // いちばん最近の読み込みが失敗したときの理由。
+    private string? _failure;
 
     // 名前の合うシンボリックリンクを、監視が取得するか (設定の「シンボリックリンクも取得する」)。対象の数え方を、監視の本体とそろえる。
     private readonly bool _followSymlinks;
@@ -44,13 +68,15 @@ internal sealed class RemoteFolderDialog : Form
     private readonly TextBox _path = new();
     private readonly Button _go = new();
     private readonly Button _up = new();
-    private readonly ListView _list = new();
+    private readonly FileList _list = new();
     private readonly Label _status = new();
     private readonly Label _notice = new();
     private readonly Button _ok = new();
     private readonly Button _cancel = new();
     private readonly ToolTip _toolTip = new();
     private readonly ImageList _icons = new();
+    private readonly ContextMenuStrip _fileMenu = new();
+    private readonly ToolStripMenuItem _excludeItem = new();
 
     private ISftpSession? _session;
     private CancellationTokenSource? _loading;
@@ -87,7 +113,10 @@ internal sealed class RemoteFolderDialog : Form
         _factory = factory;
         _connection = connection;
         _initialPath = initialPath;
-        _filter = new FileNameFilter(pattern, exclude);
+        _pattern = pattern;
+        _exclude = exclude ?? string.Empty;
+        _filter = new FileNameFilter(_pattern, _exclude);
+        _patternOnly = new FileNameFilter(_pattern);
 
         Text = $"サーバー側のフォルダを選ぶ — {connection.UserName}@{connection.Host}";
         StartPosition = FormStartPosition.CenterParent;
@@ -160,8 +189,9 @@ internal sealed class RemoteFolderDialog : Form
         _list.MultiSelect = false;
         _list.HideSelection = false;
         _list.SmallImageList = _icons;
-        _list.Columns.Add("名前", 290);
-        _list.Columns.Add("種類", 120);
+        // 種類の列は、いちばん長い「対象外 (リンクは取得しない設定)」が切れない幅にする (名前の列から回す。合わせた幅は変えない)。
+        _list.Columns.Add("名前", 235);
+        _list.Columns.Add("種類", 175);
         _list.Columns.Add("更新日時", 130);
         _list.Columns.Add("大きさ", 84, HorizontalAlignment.Right);
         _list.ItemActivate += (_, _) =>
@@ -182,16 +212,45 @@ internal sealed class RemoteFolderDialog : Form
         };
         _list.SelectedIndexChanged += (_, _) => UpdateButtons();
 
+        // ファイルを右クリックすると、その名前を「取得しないファイルの名前」に足すメニューを出す (キーボードのメニューのキーでも、選んでいる行に出す)。
+        // 右クリックした行を先に選ぶ (メニューは、選んでいる行のものを出す。メニューにも名前を出して、どのファイルかを見せる)。
+        _list.MouseDown += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Right && _list.HitTest(e.Location).Item is { } hit)
+            {
+                hit.Selected = true;
+                hit.Focused = true;
+            }
+        };
+        _excludeItem.Click += async (_, _) =>
+        {
+            if (_list.SelectedItems.Count == 1)
+            {
+                await ExcludeFileAsync(_list.SelectedItems[0].Text);
+            }
+        };
+        _fileMenu.Items.Add(_excludeItem);
+        _fileMenu.ShowItemToolTips = true;
+        _fileMenu.Opening += (_, e) => e.Cancel = !PrepareFileMenu();
+        _list.ContextMenuStrip = _fileMenu;
+
         _status.Location = new Point(12, 420);
         _status.Size = new Size(656, 34);
         _status.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
         _status.AutoEllipsis = true;
+
+        // ファイルやフォルダの名前の & を、キーの印とみなさずに、そのまま出す (状況の行と知らせの両方)。
+        _status.UseMnemonic = false;
 
         // 選ぼうとしているフォルダに取得の対象が 1 つも無いときの知らせ。見落とさないよう、状況の行とは別に、色を変えて出す。
         _notice.Location = new Point(12, 456);
         _notice.Size = new Size(656, 34);
         _notice.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
         _notice.ForeColor = Color.Firebrick;
+        _notice.UseMnemonic = false;
+
+        // 取得しないファイルの名前が長くて収まらないときは、末尾を「…」にする (マウスを乗せると全文が出る)。
+        _notice.AutoEllipsis = true;
 
         _ok.Text = "表示中のフォルダを、監視するフォルダにする";
         _ok.Location = new Point(218, 498);
@@ -211,7 +270,8 @@ internal sealed class RemoteFolderDialog : Form
         _toolTip.SetToolTip(_crumbs, "いま表示しているフォルダの場所です。途中の名前を押すと、そのフォルダへ戻れます。");
         _toolTip.SetToolTip(_path, "フォルダの場所を直接入力して Enter キー (または「移動」) で、そのフォルダを表示します。/ で始まる場所を入力します。");
         _toolTip.SetToolTip(_go, "左に入力した場所のフォルダを表示します。");
-        _toolTip.SetToolTip(_list, $"フォルダをダブルクリックすると、中へ入ります。\r\nファイルは、新しい順に {FileRowLimit} 個までを見せています (取得の対象かどうかは「種類」の列で分かります)。");
+        _toolTip.SetToolTip(_list, $"フォルダをダブルクリックすると、中へ入ります。\r\nファイルは、新しい順に {FileRowLimit} 個までを見せています (取得の対象かどうかは「種類」の列で分かります)。\r\n"
+            + "ファイルを右クリックすると、そのファイルを、取得しないファイルとして登録できます。");
         _toolTip.SetToolTip(_ok, "このフォルダを、取得元として設定画面に入れます。\r\n一覧でフォルダを選んでいればそのフォルダ、選んでいなければ表示中のフォルダが対象です。");
         _toolTip.SetToolTip(_cancel, "フォルダを選ばずに閉じます。");
 
@@ -221,6 +281,12 @@ internal sealed class RemoteFolderDialog : Form
 
     /// <summary>選ばれたフォルダの絶対パス。</summary>
     public string? SelectedPath { get; private set; }
+
+    /// <summary>取得しないファイルの名前の条件 (右クリックで足した名前を含む)。</summary>
+    public string ExcludePattern => _exclude;
+
+    /// <summary>右クリックで、取得しないファイルの名前に足した名前 (足した順。足していなければ空)。</summary>
+    public IReadOnlyList<string> AddedExcludes => _added;
 
     /// <summary>
     /// 開発用 (画面の撮影) と試験用: 接続済みのセッションを先に渡しておく (渡してあれば、表示のときに接続し直さない)。
@@ -519,15 +585,28 @@ internal sealed class RemoteFolderDialog : Form
             {
                 // 前に読めていたフォルダへ戻す。一覧はそのフォルダのまま残してあるので、続けて選び直せる。
                 SetPath(_current);
-                failure += $"\r\n{_current} の表示に戻しました。";
 
-                // 戻ったことを、はっきり示す (下のボタンで選ばれるのは、移ろうとしたフォルダではなく、戻った方)。
+                // 読めなかったフォルダを、確かめずには選ばせない (下のボタンを押すと、1 回確かめる)。
                 _revertedFrom = path;
-                _notice.Text = $"『{LastName(path)}』は開けなかったので、表示は『{LastName(_current)}』に戻っています。\r\n"
-                    + $"いま下のボタンを押すと、選ばれるのは『{LastName(_current)}』です。";
+                if (path == _current)
+                {
+                    // 表示中のフォルダの読み直し (パンくずの右端・取得しないファイルの登録の後など) に失敗した。移ってはいないので、「戻った」とは言わない。
+                    failure += "\r\n一覧は、前に読んだときのままです。";
+                    _notice.Text = $"『{LastName(path)}』を読み直せませんでした。一覧は、前に読んだときのままです。\r\n"
+                        + "いま下のボタンを押すと、このフォルダでよいかを確かめてから選びます。";
+                }
+                else
+                {
+                    failure += $"\r\n{_current} の表示に戻しました。";
+
+                    // 戻ったことを、はっきり示す (下のボタンで選ばれるのは、移ろうとしたフォルダではなく、戻った方)。
+                    _notice.Text = $"『{LastName(path)}』は開けなかったので、表示は『{LastName(_current)}』に戻っています。\r\n"
+                        + $"いま下のボタンを押すと、選ばれるのは『{LastName(_current)}』です。";
+                }
             }
 
             UpdateButtons();
+            _failure = failure;
             SetStatus(failure, error: true);
             return false;
         }
@@ -550,6 +629,7 @@ internal sealed class RemoteFolderDialog : Form
 
         _list.BeginUpdate();
         _list.Items.Clear();
+        _targetRows.Clear();
         foreach (var folder in folders.OrderBy(f => f.Name, StringComparer.Ordinal))
         {
             var link = folder.Kind == RemoteEntryKind.Symlink;
@@ -578,7 +658,13 @@ internal sealed class RemoteFolderDialog : Form
             item.SubItems.Add(entry.Kind == RemoteEntryKind.Unknown ? "取得の対象 (種類は未確認)"
                 : target ? (link ? "取得の対象 (リンク)" : "取得の対象")
                 : link ? "対象外 (リンクは取得しない設定)"
+                : _patternOnly.IsMatch(entry.Name) ? "対象外 (取得しないファイル)"
                 : "対象外のファイル");
+            if (target)
+            {
+                _targetRows.Add(entry.Name);
+            }
+
             item.SubItems.Add(FormatTime(entry.LastWriteTimeUtc));
 
             // リンクの大きさは、リンクそのものの大きさ (先のファイルのものではない) なので出さない。
@@ -607,11 +693,10 @@ internal sealed class RemoteFolderDialog : Form
         // 選ぼうとしているフォルダに、取得の対象になるファイルがどれだけあるかを見せる (選び間違いに気付けるように)。
         var linkNote = (matchingLinks > 0 ? $" + シンボリックリンク {matchingLinks:N0} 個{(_followSymlinks ? string.Empty : " (設定で、リンクは取得しないことにしているので、対象外)")}" : string.Empty)
             + (unknown > 0 ? $" + 種類を確認できないもの {unknown:N0} 個 (監視では、1 件ずつ確かめてから取得します)" : string.Empty);
-        SetStatus(
-            _filter.TakesEverything
-                ? $"{path}\r\nサブフォルダ {folders.Count:N0} 個 / ファイル {files:N0} 個{linkNote}"
-                : $"{path}\r\nサブフォルダ {folders.Count:N0} 個 / ファイル {files:N0} 個 (うち、取得の対象 [{_filter.Description}] は {matching:N0} 個{linkNote})",
-            error: false);
+        _summary = _filter.TakesEverything
+            ? $"サブフォルダ {folders.Count:N0} 個 / ファイル {files:N0} 個{linkNote}"
+            : $"サブフォルダ {folders.Count:N0} 個 / ファイル {files:N0} 個 (うち、取得の対象 [{_filter.Description}] は {matching:N0} 個{linkNote})";
+        SetStatus($"{path}\r\n{_summary}", error: false);
         _notice.Text = IsEmptyForWatching ? EmptyFolderNotice(path) : string.Empty;
         return true;
 
@@ -661,8 +746,11 @@ internal sealed class RemoteFolderDialog : Form
         // 戻ったフォルダでよいかを 1 回確かめる (一覧でほかのフォルダを選び直しているときは、そちらを読んで確かめる)。
         if (_revertedFrom is { } failed && SelectedFolderName is null)
         {
-            if (!confirmEmpty($"『{LastName(failed)}』は開けませんでした。表示は『{LastName(_current)}』に戻っています。\r\n"
-                + $"選ばれるのは『{LastName(_current)}』({_current}) です。このフォルダでよいですか。"))
+            // 表示中のフォルダの読み直しに失敗したときは、移ってはいないので、そう書く (フォルダが消えたかもしれないので、確かめるのは同じ)。
+            var what = failed == _current
+                ? $"『{LastName(failed)}』を読み直せませんでした。一覧は、前に読んだときのままです。\r\n"
+                : $"『{LastName(failed)}』は開けませんでした。表示は『{LastName(_current)}』に戻っています。\r\n";
+            if (!confirmEmpty(what + $"選ばれるのは『{LastName(_current)}』({_current}) です。このフォルダでよいですか。"))
             {
                 return false;
             }
@@ -697,6 +785,152 @@ internal sealed class RemoteFolderDialog : Form
         return true;
     }
 
+    // ---------------------------------------------------------------- 取得しないファイルとして登録 (右クリック)
+
+    /// <summary>
+    /// 右クリックのメニューを、選んでいる行に合わせて用意する。ファイルの行でなければ (フォルダ・件数の行・何も選んでいない)、メニューを出さない (false)。
+    /// 足せないファイル (もう外れている・もともと対象でない・条件の書き方と区別できない名前) には、理由を書いて押せない形で出す。
+    /// </summary>
+    internal bool PrepareFileMenu()
+    {
+        if (_loading is not null || _list.SelectedItems.Count != 1 || _list.SelectedItems[0].Tag is not RowKind.File)
+        {
+            return false;
+        }
+
+        var name = _list.SelectedItems[0].Text;
+
+        // メニューの文字の & は、キーの印 (下線) とみなされるので、重ねて & そのものを出す。
+        var shown = StatusText.EllipsizeMiddle(name, 40).Replace("&", "&&", StringComparison.Ordinal);
+        if (!IsTargetRow(name))
+        {
+            var excluded = _patternOnly.IsMatch(name) && !_filter.IsMatch(name);
+            _excludeItem.Enabled = false;
+            _excludeItem.Text = excluded ? $"『{shown}』は、もう取得しないファイルです" : $"『{shown}』は、もともと取得の対象ではありません";
+            _excludeItem.ToolTipText = excluded
+                ? "設定の「取得しないファイルの名前」に合っているので、取得しません。\r\n取得するように戻すときは、設定画面のその欄から消してください。"
+                : _list.SelectedItems[0].ImageKey == "file-link" && _filter.IsMatch(name)
+                    ? "設定で、シンボリックリンクは取得しないことにしているので、もともと取得しません。"
+                    : "設定の「取得するファイルの名前」に合わないので、もともと取得しません。";
+            return true;
+        }
+
+        if (!CanRegister(name))
+        {
+            _excludeItem.Enabled = false;
+            _excludeItem.Text = $"『{shown}』は、ここからは登録できません";
+            _excludeItem.ToolTipText = "名前に ; * ? か、前後の空白か、タブなどの見えない文字があるので、名前の条件の書き方と区別できません。\r\n"
+                + "外すときは、設定画面の「取得しないファイルの名前」の欄に、合う条件を直接書いてください (? は、どれか 1 文字に合います)。";
+            return true;
+        }
+
+        _excludeItem.Enabled = true;
+        _excludeItem.Text = $"『{shown}』を、取得しないファイルとして登録";
+        _excludeItem.ToolTipText = "このファイルの名前を、設定の「取得しないファイルの名前」に足します。\r\n"
+            + "この名前のファイルは、どのフォルダにあっても取得しません (取得済みのものは、保存先に残ります)。\r\n"
+            + "設定画面の [保存] で確定します。";
+        return true;
+    }
+
+    /// <summary>
+    /// ファイルの名前を、取得しないファイルの名前に足す (右クリックのメニュー)。足したら、表示中のフォルダを読み直して、種類と数を見せ直す。
+    /// 足せるのは、一覧に出ている取得の対象のファイルで、名前の条件の書き方と区別できる名前だけ。足したら true。
+    /// </summary>
+    internal async Task<bool> ExcludeFileAsync(string name)
+    {
+        if (_loading is not null || !IsTargetRow(name) || !CanRegister(name))
+        {
+            return false;
+        }
+
+        _exclude = AppendExclude(_exclude, name);
+        _added.Add(name);
+        _filter = new FileNameFilter(_pattern, _exclude);
+
+        // 足した名前は、どう閉じても設定画面の欄に入る。「キャンセル」のままだと取り消せるように読めるので、「閉じる」にする。
+        _cancel.Text = "閉じる";
+        _toolTip.SetToolTip(_cancel, "フォルダは変えずに閉じます。\r\n登録した名前は、設定画面の「取得しないファイルの名前」の欄に入ります ([保存] で確定します)。");
+
+        // 名前だけで外すので、どのフォルダの同じ名前も外れる (Run ごとに同じ名前のファイルがあると、全部の Run で取得しない)。
+        var note = $"『{StatusText.EllipsizeMiddle(name, 26)}』を登録しました。どのフォルダのこの名前も取得しません。[保存] で確定します。";
+
+        // 移動に失敗して前のフォルダの表示に戻った直後なら、読み直せた後も、そのことを残す
+        // (一覧は、移ろうとしたフォルダのものではないまま。下のボタンで選ぶ前に確かめるのも同じ)。
+        var reverted = _revertedFrom;
+        var revertedNotice = _notice.Text;
+        bool reloaded;
+        try
+        {
+            reloaded = await LoadAsync(_current);
+        }
+        catch (OperationCanceledException)
+        {
+            // 閉じられた、またはほかのフォルダへ移った。足した名前は、そのまま設定画面へ渡す。
+            return true;
+        }
+
+        if (!reloaded)
+        {
+            SetStatus($"{note}\r\n一覧を読み直せませんでした: {FirstLine(_failure)}", error: true);
+            return true;
+        }
+
+        if (reverted is not null && reverted != _current)
+        {
+            _revertedFrom = reverted;
+            _notice.Text = revertedNotice;
+        }
+
+        // 足したファイルを選び直して見せる (ふつうのファイルは、取得しないファイルとして、薄い色で出る)。
+        // リンクと種類の分からない項目は、外すとフォルダかもしれないものとしてフォルダの並びへ移るので、選び直さない
+        // (フォルダの行を選ぶと、下のボタンがそのフォルダを選ぶ形に変わるため)。
+        foreach (ListViewItem item in _list.Items)
+        {
+            if (item.Tag is RowKind.File && item.Text == name)
+            {
+                item.Selected = true;
+                item.Focused = true;
+                item.EnsureVisible();
+                break;
+            }
+        }
+
+        SetStatus($"{note}\r\n{_summary}", error: false);
+        return true;
+    }
+
+    /// <summary>
+    /// 一覧に出ている、取得の対象のファイルか。足した後で一覧を読み直せなかったときも、足した名前を対象とは扱わない (二重に足さない)。
+    /// </summary>
+    private bool IsTargetRow(string name) => _targetRows.Contains(name) && _filter.IsMatch(name);
+
+    /// <summary>
+    /// 名前を、そのまま取得しないファイルの名前の条件にできるか。条件の書き方 (<c>;</c> 区切り・<c>*</c>・<c>?</c>・前後の空白を除く) と
+    /// 区別できない名前は、足すと別のファイルまで外したり、合わなかったりするので足さない。
+    /// </summary>
+    internal static bool CanRegister(string name) =>
+        name.Length > 0 && name.IndexOfAny([';', '*', '?']) < 0 && name.Trim().Length == name.Length && !name.Any(char.IsControl);
+
+    /// <summary>取得しないファイルの名前の条件の末尾に、名前を足す (末尾の区切りと空白はまとめる。前に書いてある条件は、書いたまま残す)。</summary>
+    internal static string AppendExclude(string exclude, string name)
+    {
+        var end = exclude.Length;
+        while (end > 0 && (exclude[end - 1] == ';' || char.IsWhiteSpace(exclude[end - 1])))
+        {
+            end--;
+        }
+
+        var basis = exclude[..end].TrimStart();
+        return basis.Length == 0 ? name : $"{basis};{name}";
+    }
+
+    private static string FirstLine(string? text)
+    {
+        var line = text ?? string.Empty;
+        var index = line.IndexOf('\r');
+        return index < 0 ? line : line[..index];
+    }
+
     private bool ConfirmEmptyFolder(string notice)
     {
         var choose = new TaskDialogButton("このフォルダにする");
@@ -704,8 +938,8 @@ internal sealed class RemoteFolderDialog : Form
         return TaskDialog.ShowDialog(this, new TaskDialogPage
         {
             Caption = "サーバー側のフォルダを選ぶ",
-            Heading = notice.Contains("開けませんでした", StringComparison.Ordinal)
-                ? "移ろうとしたフォルダは開けませんでした"
+            Heading = notice.Contains("読み直せませんでした", StringComparison.Ordinal) ? "表示中のフォルダを読み直せませんでした"
+                : notice.Contains("開けませんでした", StringComparison.Ordinal) ? "移ろうとしたフォルダは開けませんでした"
                 : "このフォルダには、取得するものがまだありません",
             Text = $"{_current}\r\n\r\n{notice}",
             Icon = TaskDialogIcon.Warning,
@@ -812,6 +1046,26 @@ internal sealed class RemoteFolderDialog : Form
 
     private static string Join(string directory, string name) => directory == "/" ? "/" + name : directory + "/" + name;
 
+    /// <summary>
+    /// 一覧。見出し (列の名前の帯) の上で右クリックしても、ファイルのメニューを出さない
+    /// (見出しの右クリックでは行を選び直さないので、前に選んだファイルのメニューが、見出しの上に出てしまう)。
+    /// </summary>
+    private sealed class FileList : ListView
+    {
+        private const int WmContextMenu = 0x007B;
+
+        protected override void WndProc(ref Message m)
+        {
+            // wParam は、右クリックされた窓。見出しの上なら見出しの窓になる (行の上・空いているところ・キーボードのメニューのキーなら、一覧そのもの)。
+            if (m.Msg == WmContextMenu && m.WParam != Handle)
+            {
+                return;
+            }
+
+            base.WndProc(ref m);
+        }
+    }
+
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         base.OnFormClosed(e);
@@ -829,6 +1083,7 @@ internal sealed class RemoteFolderDialog : Form
         {
             _toolTip.Dispose();
             _icons.Dispose();
+            _fileMenu.Dispose();
         }
 
         base.Dispose(disposing);

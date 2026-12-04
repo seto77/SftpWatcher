@@ -226,7 +226,8 @@ public partial class SettingsForm : Form
         toolTip.SetToolTip(btnForgetPrompts, "この接続先について覚えた質問を、すべて消します。次に接続するときは、サーバーの質問を、もう一度尋ねます。\r\n押すと、すぐに消えます ([キャンセル] を押しても戻りません)。");
 
         toolTip.SetToolTip(txtRemote, "取得するサーバー側のフォルダです (通常は実験のフォルダ)。\r\nここを数秒おきに調べて、新しいファイルをこの PC へ取得します。\r\n/ で始まる場所を入力するか、「サーバーを参照」で一覧から選びます。まだ作られていないフォルダも指定できます。現れるまで待ちます。");
-        toolTip.SetToolTip(btnBrowseRemote, "いま入力している接続先でサーバーにつなぎ、フォルダを一覧から選びます。\r\nサーバー側は何も変更しません。設定も保存しません。");
+        toolTip.SetToolTip(btnBrowseRemote, "いま入力している接続先でサーバーにつなぎ、フォルダを一覧から選びます。\r\nサーバー側は何も変更しません。設定も保存しません。\r\n"
+            + "一覧でファイルを右クリックすると、そのファイルを、取得しないファイルとして登録できます (下の「取得しないファイルの名前」の欄に足します)。");
         toolTip.SetToolTip(txtLocal, "この PC で、取得したファイルを保存するフォルダです。空き容量の十分なドライブを選んでください。");
         toolTip.SetToolTip(btnBrowseLocal, "この PC の保存先のフォルダを選びます。");
         toolTip.SetToolTip(chkSubfolder, "保存先の中に、サーバー側のフォルダと同じ名前のフォルダを作って、そこへ保存します。\r\nサーバー側のフォルダを変えたときに保存先を変え忘れて、別の取得元の画像と混ざるのを防ぎます。");
@@ -236,7 +237,8 @@ public partial class SettingsForm : Form
             + "; で区切って複数指定できます (例: *.img;*.tif)。空欄にすると * (すべて) になります。");
         toolTip.SetToolTip(txtExclude, "取得しないファイルの名前の条件です。空欄なら、外すファイルはありません。\r\n"
             + "書き方は上の欄と同じです。* は「どんな文字でも」、? は「どれか 1 文字」を表します。; で区切って複数指定できます (例: *.tmp;*.bak)。\r\n"
-            + "この欄に合うファイルは、上の欄に合っていても取得しません (監視もしません)。フォルダの名前では外しません。取得済みのファイルは、保存先に残ります。");
+            + "この欄に合うファイルは、上の欄に合っていても取得しません (監視もしません)。フォルダの名前では外しません。取得済みのファイルは、保存先に残ります。\r\n"
+            + "[サーバーを参照] の一覧で、ファイルを右クリックして足すこともできます。");
         toolTip.SetToolTip(chkFollowLinks, "サーバー側のフォルダの中身がシンボリックリンク (別の場所にあるファイルへの参照) のときに有効にします。\r\nリンクの先のファイルを、リンクの名前で保存します。\r\nリンクの先の大きさと更新日時は 1 件ずつ問い合わせる必要があるので、まだ取得していないリンクの数だけ問い合わせが増えます。");
         toolTip.SetToolTip(chkFollowFolderLinks, "サーバー側のフォルダの中に、別の場所にあるフォルダへの参照 (シンボリックリンク) があるとき、その中のファイルも取得します。\r\n"
             + "保存先には、リンクと同じ名前のフォルダを作って、その中に保存します。\r\n"
@@ -1224,20 +1226,41 @@ public partial class SettingsForm : Form
             var start = txtRemote.Text.Trim();
             _log.Info($"利用者の操作: [サーバーを参照] ({trusted.Identity}、初めのフォルダ {(start.Length == 0 ? "(空欄)" : start)})");
             using var dialog = new RemoteFolderDialog(_factory, trusted, start, SettingsRules.NormalizePattern(txtPattern.Text), chkFollowLinks.Checked, SettingsRules.NormalizeExclude(txtExclude.Text));
-            if (dialog.ShowDialog(this) == DialogResult.OK && dialog.SelectedPath is { Length: > 0 } selected)
-            {
-                _log.Info($"サーバーの参照で、フォルダを選びました: {selected}");
-                txtRemote.Text = selected;
-                UpdatePathPreview();
-            }
-            else
-            {
-                _log.Info("サーバーの参照を、フォルダを選ばずに閉じました。");
-            }
+            var chosen = dialog.ShowDialog(this) == DialogResult.OK;
+            ApplyBrowseResult(chosen ? dialog.SelectedPath : null, dialog.AddedExcludes, dialog.ExcludePattern);
         }
         finally
         {
             SetBusy(false);
+        }
+    }
+
+    /// <summary>
+    /// サーバーの参照を閉じた後の処理。フォルダが選ばれていれば、取得元に入れる。
+    /// 一覧でファイルを右クリックして、取得しないファイルの名前に足していれば、フォルダを選ばずに閉じても欄に入れる。
+    /// どちらも保存はしない ([保存] で確定し、[キャンセル] で取り消す)。
+    /// </summary>
+    /// <param name="selected">選ばれたフォルダ (選ばずに閉じたなら null)。</param>
+    /// <param name="added">右クリックで足した名前 (足していなければ空)。</param>
+    /// <param name="exclude">足した後の、取得しないファイルの名前の条件。</param>
+    internal void ApplyBrowseResult(string? selected, IReadOnlyList<string> added, string exclude)
+    {
+        if (added.Count > 0)
+        {
+            txtExclude.Text = exclude;
+            lblExcludeNote.Text = "サーバーの参照で足しました。[保存] で確定します。";
+            _log.Info($"サーバーの参照で、取得しないファイルの名前に足しました (まだ保存していません): {string.Join(" / ", added)}");
+        }
+
+        if (selected is { Length: > 0 })
+        {
+            _log.Info($"サーバーの参照で、フォルダを選びました: {selected}");
+            txtRemote.Text = selected;
+            UpdatePathPreview();
+        }
+        else
+        {
+            _log.Info("サーバーの参照を、フォルダを選ばずに閉じました。");
         }
     }
 

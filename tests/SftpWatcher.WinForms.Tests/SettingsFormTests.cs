@@ -62,8 +62,8 @@ public sealed class SettingsFormTests : IDisposable
         return store;
     }
 
-    private SettingsForm Open(SettingsStore store, SessionSecrets secrets, bool watching = false) =>
-        new(store, secrets, _remote, NullLog.Instance, watching);
+    private SettingsForm Open(SettingsStore store, SessionSecrets secrets, bool watching = false, IWatcherLog? log = null) =>
+        new(store, secrets, _remote, log ?? NullLog.Instance, watching);
 
     [Fact]
     public void 全項目が画面との間で往復する() => Sta.Run(() =>
@@ -407,6 +407,46 @@ public sealed class SettingsFormTests : IDisposable
 
         var tip = (ToolTip)typeof(SettingsForm).GetField("toolTip", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(form)!;
         Assert.Contains("フォルダの名前では外しません", tip.GetToolTip(box));
+        Assert.Contains("ファイルを右クリックして足すこともできます", tip.GetToolTip(box));
+        Assert.Contains("取得しないファイルとして登録できます", tip.GetToolTip(form.Find<Button>("btnBrowseRemote")));
+    });
+
+    [Fact]
+    public void サーバーの参照で右クリックして足した名前は_欄に入れ_保存するまで確定しない() => Sta.Run(() =>
+    {
+        var store = StoreWith();
+        var log = new ListLog();
+        using var form = Open(store, new SessionSecrets(), log: log);
+        var box = form.Find<TextBox>("txtExclude");
+        var remote = form.Find<TextBox>("txtRemote");
+        var note = form.Find<Label>("lblExcludeNote");
+        var before = note.Text;
+        var source = remote.Text;
+
+        // 何も足さずに、フォルダも選ばずに閉じたなら、欄も知らせも変えない。
+        form.ApplyBrowseResult(null, [], "*.tmp;x");
+        Assert.Equal("*.tmp", box.Text);
+        Assert.Equal(source, remote.Text);
+        Assert.Equal(before, note.Text);
+        Assert.False(form.IsDirty());
+
+        // フォルダを選ばずに閉じても、足した後の条件を欄に入れ、保存するまでは確定しないことを、欄の横に出す。取得元は変えない。
+        form.ApplyBrowseResult(null, ["run.log"], "*.tmp;run.log");
+        Assert.Equal("*.tmp;run.log", box.Text);
+        Assert.Equal(source, remote.Text);
+        Assert.Equal("サーバーの参照で足しました。[保存] で確定します。", note.Text);
+        Assert.True(form.IsDirty());
+        Assert.Equal("*.tmp", new SettingsStore(SettingsFile).Load().Settings.ExcludePattern);
+        Assert.Contains(log.Entries, e => e.Message.Contains("取得しないファイルの名前に足しました (まだ保存していません): run.log", StringComparison.Ordinal));
+
+        // フォルダを選んで閉じたら、取得元にも入れる。何も足していなければ、取得しないファイルの名前は、欄に書いてあるまま。
+        form.ApplyBrowseResult("/xustrg0/2026A8001", [], "*.tmp");
+        Assert.Equal("/xustrg0/2026A8001", remote.Text);
+        Assert.Equal("*.tmp;run.log", box.Text);
+
+        Assert.True(form.TrySave(out var problems)!.Ok);
+        Assert.Empty(problems);
+        Assert.Equal("*.tmp;run.log", new SettingsStore(SettingsFile).Load().Settings.ExcludePattern);
     });
 
     [Fact]

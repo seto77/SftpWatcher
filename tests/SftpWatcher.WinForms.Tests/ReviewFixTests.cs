@@ -142,9 +142,9 @@ public sealed class ReviewFixTests : IDisposable
         window.Stop();
         window.Form.Tick();
         Assert.Equal("/data/runA", window.Form.Context.RemoteDirectory);
-        Assert.Equal("この Run を再開", window.Form.StartButtonText);
+        Assert.Equal("監視を再開", window.Form.StartButtonText);
 
-        // 設定を触らずに [この Run を再開]。どちらで始めるかを確かめずに、B を始めてはいけない。
+        // 設定を触らずに [監視を再開]。どちらで始めるかを確かめずに、B を始めてはいけない。
         window.NextChoice = MainForm.RunChoice.Cancel;
         window.Start();
         Assert.Null(window.RunningRemote);
@@ -234,7 +234,7 @@ public sealed class ReviewFixTests : IDisposable
         window.Wait(window.Form.OnSettingsSavedAsync(before), "設定の反映");
         window.Form.Tick();
         Assert.Equal("/data/runA", window.Form.Context.RemoteDirectory);
-        Assert.Equal("この Run を再開", window.Form.StartButtonText);
+        Assert.Equal("監視を再開", window.Form.StartButtonText);
 
         // 取得元を変えて保存した (利用者が、いま、別の Run を指定した)。小窓は新しい設定の Run を表示し、[監視開始] で始まる。
         before = RunTarget.FromSettings(window.Store.Current);
