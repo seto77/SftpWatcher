@@ -96,7 +96,7 @@ WinSCP が現場で遅かった本当の原因は、まだ確定していませ�
 
 ```powershell
 dotnet build SftpWatcher.slnx                                        # 全体をビルド
-dotnet test SftpWatcher.slnx                                         # 自動の試験 (Core 1,266 件・画面 430 件。2026-12-04 に全件合格)
+dotnet test SftpWatcher.slnx                                         # 自動の試験 (Core 1,284 件・画面 442 件。2026-12-05 に全件合格)
 dotnet publish src/SftpWatcher.WinForms -p:PublishProfile=win-x64    # 配布用の exe を publish\SftpWatcher.exe に作る
 ```
 
