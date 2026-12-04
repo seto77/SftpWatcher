@@ -1923,6 +1923,32 @@ public sealed class FolderSkipTests : IDisposable
     }
 
     [Fact]
+    public async Task フォルダが多すぎて外すときも_同じ名前が日時の無い項目とフォルダとして2回出たら_フォルダの日時で決める()
+    {
+        // 上限は 2 個で、フォルダは 3 個。いちばん新しい 100003 は、一覧に種別が無かったので、確かめてフォルダと覚えた。その後、一覧が 100003 を
+        // 「種別も日時も無い項目」と「フォルダ」の 2 回返す。日時の無い方を採ると、いちばん古いとみなして外し、新しい画像を取得しなかった (codex2 f5 A)。
+        _remote.Put("100001/a.img", 100);
+        _time.Advance(TimeSpan.FromSeconds(10));
+        _remote.Put("100002/a.img", 100);
+        _time.Advance(TimeSpan.FromSeconds(10));
+        _remote.Put("100003/a.img", 100);
+        var twice = false;
+        _remote.ListingEntries = entries => entries.SelectMany(e => e.Name != "100003" ? [e]
+            : twice ? new[] { e with { Kind = RemoteEntryKind.Unknown, LastWriteTimeUtc = DateTime.UnixEpoch }, e }
+            : [e with { Kind = RemoteEntryKind.Unknown }]).ToList();
+        var rig = await CreateAsync(Options() with { FilePattern = "*.img" });
+        await Scan(rig);
+        Assert.True(rig.Tracker.IsTracked("100003/a.img"));
+
+        twice = true;
+        _remote.Put("100003/b.img", 100);
+        rig.Monitor.FolderLimit = 2;
+        await Scan(rig);
+        Assert.True(rig.Tracker.IsTracked("100003/b.img"));
+        Assert.True(_log.Contains("/100001)"), "外すのは、いちばん古い 100001");
+    }
+
+    [Fact]
     public async Task フォルダが多すぎるか決めるときに_種別をまだ確かめていない項目の枠は空けておかない()
     {
         // 上限は 2 個。取得元の直下に、実験のフォルダ P (中に Run が 1 個) と、一覧では種別の分からない項目 zz.dat (実はファイル)。

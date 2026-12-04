@@ -551,8 +551,8 @@ internal sealed partial class RemoteMonitor
 
     // 中へ入るフォルダの数の上限 (FolderLimit) に当たった走査で、後に回していたために入れなかった項目 (続けて接続が切れたので、ほかのフォルダの
     // 後で読むフォルダ・後に回して確かめ、LSTAT でも種別の答えが無かった、開いて確かめる項目)。次の走査では、後に回さずに、ほかのフォルダと
-    // 同じ読む順 (上限を超える見込みのときは名前の順) で読む・確かめる。後に回したままだと、上限に当たる走査では、名前順で前の Run でも、毎回
-    // 後ろのフォルダが先に上限を使い切り、いつまでも読まれない (上限で入らないのは、名前順で最後のもの。codex2 m10 B)。読む順番が来たら消す。
+    // 同じ読む順で読む・確かめる。後に回したままだと、上限に当たる走査では、読む順で前の Run でも、毎回後ろのフォルダが先に上限を使い切り、
+    // いつまでも読まれない (codex2 m10 B)。読む順番が来たら消す。
     private readonly HashSet<string> _limitDeferred = new(StringComparer.Ordinal);
 
     // 一覧で種別の分からなかった項目のうち、フォルダと分かったもの (LSTAT の答え、またはフォルダとして読めた)。
@@ -1647,9 +1647,11 @@ internal sealed partial class RemoteMonitor
                 if (batchNames.TryGetValue(item.Folder, out var at))
                 {
                     // 同じ名前を一覧で 2 回返す機器がある。1 回だけ読む (2 回読むと、数の上限に 2 つと数え、入らなかったフォルダとして黄色に出しえた。
-                    // codex2 f3 A)。片方だけフォルダと分かっていれば、そちらを採る (種別の無い方を採ると、リンクの先の下では LSTAT でも種別が
-                    // 分からず、中へ一度も入らなかった。codex2 f4 A)。
-                    if (at >= 0 && IsUnsure(batch[at]) && !IsUnsure(item))
+                    // codex2 f3 A)。一覧でフォルダと返した方を採る (種別の無い方を採ると、リンクの先の下では LSTAT でも種別が分からず、中へ一度も
+                    // 入らなかった。日時の無い方を採ると、上限を超えるとき、いちばん古いとみなして外していた。codex2 f4・f5 A)。リンクとフォルダの
+                    // 両方で返したときも、フォルダとして読む (0.3.5 と同じ。リンクとして確かめると、実はフォルダのとき、取得元と重なるとみなして
+                    // 中を読まない)。同じ順位なら、日時の新しい方。
+                    if (at >= 0 && (Rank(item) > Rank(batch[at]) || (Rank(item) == Rank(batch[at]) && item.Modified > batch[at].Modified)))
                     {
                         batch[at] = item;
                     }
@@ -1725,6 +1727,9 @@ internal sealed partial class RemoteMonitor
 
     /// <summary>種別やリンクの先を、まだ確かめていない項目か (数の上限の枠に数えず、上限を超えても、確かめる前には外さない)。</summary>
     private static bool IsUnsure(in FolderItem item) => item.Probe || item.Link;
+
+    /// <summary>一覧に同じ名前が 2 回出たときに採る順位: 2 = 一覧でフォルダと返した、1 = 前にフォルダと分かった (種別の無い項目)、0 = 種別やリンクの先を確かめる。</summary>
+    private static int Rank(in FolderItem item) => IsUnsure(item) ? 0 : item.Plain || item.UnderLink ? 2 : 1;
 
     /// <summary>サブフォルダを読めなかった。</summary>
     /// <param name="notFolder">
