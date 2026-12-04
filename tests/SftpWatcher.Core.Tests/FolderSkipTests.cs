@@ -1414,6 +1414,28 @@ public sealed class FolderSkipTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(false, 0)] // フォルダへのリンクをたどらない (既定): 取得も中へ入りもしないリンクなので、省く判断に入れない
+    [InlineData(true, 1)]  // たどる設定: フォルダを指すリンクかもしれないので、これまでどおり毎回読む
+    public async Task 取得しないファイルの名前に合うリンクだけでは_省くのをやめない(bool folderLinks, int listings)
+    {
+        _remote.Put("100001/a.img", 100);
+        _remote.PutLink("100001/log.tmp", FakeRemote.ContentFor("target", 50));
+        var rig = await CreateAsync(Options() with { ExcludePattern = "*.tmp", FollowFolderSymlinks = folderLinks });
+        await Fetch(rig, 1);
+        await Settle(rig);
+
+        for (var i = 0; i < 3; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(5));
+            Assert.Equal(listings, await ScanCounting(rig, "100001"));
+        }
+
+        Assert.Equal(1, rig.Tracker.GetCounts().Tracked);
+        Assert.Equal(0, rig.Monitor.SkippedSymlinks);
+        Assert.False(File.Exists(Local("100001/log.tmp")));
+    }
+
     [Fact]
     public async Task 取得済みのリンクだけのフォルダは省き_リンクの先が変わったら気付く()
     {

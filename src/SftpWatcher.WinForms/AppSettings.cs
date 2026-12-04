@@ -58,6 +58,12 @@ public sealed class AppSettings
     public string FilePattern { get; set; } = SettingsRules.DefaultPattern;
 
     /// <summary>
+    /// 取得しないファイルの名前の条件 (<see cref="FilePattern"/> と同じ書き方)。空なら外すものは無い (既定)。
+    /// この項目が無い古い設定ファイルは、外すものは無いとして読む (2026-12-04 作者の依頼)。
+    /// </summary>
+    public string ExcludePattern { get; set; } = string.Empty;
+
+    /// <summary>
     /// 「指定した日時以降のファイルだけ取得する」の日時 (協定世界時)。null なら指定なし (全部を取得する。既定)。
     /// 画面では PC の時刻で入力し、ここには協定世界時にして入れる。この項目が無い古い設定ファイルは、指定なしとして読む。
     /// </summary>
@@ -242,6 +248,7 @@ public sealed class AppSettings
         RemotePath ??= string.Empty;
         LocalDirectory ??= string.Empty;
         FilePattern ??= defaults.FilePattern;
+        ExcludePattern ??= string.Empty;
         PrivateKeyPath ??= string.Empty;
         ViewerPath ??= string.Empty;
 

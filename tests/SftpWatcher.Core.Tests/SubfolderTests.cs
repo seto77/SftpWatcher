@@ -61,8 +61,10 @@ public class SubfolderTests : IDisposable
     /// <param name="pattern">取得するファイルの名前の決まり。null なら指定しない (既定のまま)。</param>
     /// <param name="folderLinks">フォルダを指すシンボリックリンクの中も取得する (既定はオフ)。</param>
     /// <param name="fileLinks">ファイルを指すシンボリックリンクも取得する (既定はオン)。</param>
+    /// <param name="exclude">取得しないファイルの名前の決まり (既定は外さない)。</param>
     private protected WatcherController Start(
-        string? pattern = "*.img", int stabilityMs = 150, DateTime? since = null, TimeSpan? emptyGrace = null, bool folderLinks = false, bool fileLinks = true)
+        string? pattern = "*.img", int stabilityMs = 150, DateTime? since = null, TimeSpan? emptyGrace = null, bool folderLinks = false, bool fileLinks = true,
+        string exclude = "")
     {
         var options = new WatchOptions
         {
@@ -76,6 +78,7 @@ public class SubfolderTests : IDisposable
             FolderSkip = FolderSkip,
             FollowFolderSymlinks = folderLinks,
             FollowSymlinks = fileLinks,
+            ExcludePattern = exclude,
         };
         if (pattern is not null)
         {
@@ -605,6 +608,85 @@ public class SubfolderTests : IDisposable
         Assert.Empty(File.ReadAllBytes(Local("empty.dat")));
         Assert.Equal(0, controller.GetStatus().Errors);
         Assert.Equal(0, controller.GetStatus().Counts.NeedsAttention);
+    }
+
+    // ---- 取得しないファイルの名前 (2026-12-04 作者の依頼。ワイルドカード、欄は 1 つ) ----
+
+    [Fact]
+    public async Task 取得しないファイルの名前に合うファイルは_サブフォルダの中でも_後から増えても取得しない()
+    {
+        _remote.Put("123456/data_000001.img", 100);
+        _remote.Put("123456/data_000001.tmp", 10);
+        _remote.Put("123456/Notes.TMP", 11); // 大文字小文字は区別しない
+        _remote.Put("123456/run.bak", 12);
+        _remote.Put("top.tmp", 13);
+        _remote.Put("top.txt", 14);
+        await using var controller = Start(pattern: null, exclude: "*.tmp;*.bak");
+        await Until(() => controller.GetStatus().Counts.Completed == 2, "外さない 2 件");
+        AssertFetched("123456/data_000001.img", 100);
+        AssertFetched("top.txt", 14);
+
+        _remote.Put("123457/data_000001.img", 120);
+        _remote.Put("123457/data_000002.tmp", 15);
+        _remote.Put("123456/data_000003.bak", 16);
+        await Until(() => controller.GetStatus().Counts.Completed == 3, "新しい Run のフォルダの画像");
+        AssertFetched("123457/data_000001.img", 120);
+        await ScansAfter(controller);
+
+        // 外したファイルは、取得しないだけでなく、監視もしない (件数にも、要確認にも入らない)。
+        var status = controller.GetStatus();
+        Assert.Equal(3, status.Counts.Completed);
+        Assert.Equal(3, status.Counts.Tracked);
+        Assert.Equal(0, status.Counts.NeedsAttention);
+        Assert.Equal(0, status.Errors);
+        foreach (var name in new[] { "123456/data_000001.tmp", "123456/Notes.TMP", "123456/run.bak", "top.tmp", "123457/data_000002.tmp", "123456/data_000003.bak" })
+        {
+            Assert.False(File.Exists(Local(name)), "外すファイルを取得した: " + name);
+        }
+
+        Assert.Contains(_log.Entries, e => e.Message.Contains("(対象 すべてのファイル (*.tmp;*.bak を除く)", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(RemoteEntryKind.Directory)]
+    [InlineData(RemoteEntryKind.Unknown)] // 種別を省くサーバー: 名前で外したものは「フォルダかもしれない」として開いて確かめる
+    public async Task 取得しないファイルの名前に合う名前のフォルダでも_中へ入る(RemoteEntryKind folderKind)
+    {
+        _remote.FolderKind = folderKind;
+        _remote.Put("run.tmp/data_000001.img", 100);
+        _remote.Put("run.tmp/x.tmp", 10);
+        _remote.Put("readme.tmp", 11);
+        _remote.Put("notes.tmp", FakeRemote.ContentFor("notes.tmp", 12), null, RemoteEntryKind.Unknown); // 種別の分からないファイル
+        await using var controller = Start(pattern: null, exclude: "*.tmp");
+        await Until(() => controller.GetStatus().Counts.Completed == 1, "外す名前のフォルダの中の画像");
+        AssertFetched("run.tmp/data_000001.img", 100);
+        await ScansAfter(controller);
+        Assert.False(File.Exists(Local("run.tmp/x.tmp")));
+        Assert.False(File.Exists(Local("readme.tmp")));
+        Assert.False(Path.Exists(Local("notes.tmp")));
+        var status = controller.GetStatus();
+        Assert.Equal(1, status.Counts.Tracked);
+        Assert.Equal(0, status.Counts.NeedsAttention);
+        Assert.Equal(0, status.Errors);
+    }
+
+    [Fact]
+    public async Task 取得しないファイルの名前に合うファイルのリンクは取得せず_フォルダのリンクは中へ入る()
+    {
+        _remote.PutLink("keep.img", FakeRemote.ContentFor("keep.img", 30));
+        _remote.PutLink("skip.tmp", FakeRemote.ContentFor("skip.tmp", 31));
+        _remote.Put(Elsewhere + "/run7/b.img", 110);
+        _remote.PutFolderLink("latest.tmp", Elsewhere + "/run7");
+        await using var controller = Start(pattern: null, exclude: "*.tmp", folderLinks: true);
+        await Until(() => controller.GetStatus().Counts.Completed == 2, "ファイルのリンク 1 件と、フォルダのリンクの先の 1 件");
+        Assert.True(File.Exists(Local("keep.img")));
+        AssertFetchedFrom("latest.tmp/b.img", Elsewhere + "/run7/b.img", 110);
+        await ScansAfter(controller);
+        Assert.False(File.Exists(Local("skip.tmp")));
+        var status = controller.GetStatus();
+        Assert.Equal(2, status.Counts.Tracked);
+        Assert.Equal(0, status.UnresolvedSymlinks);
+        Assert.Equal(0, status.Counts.NeedsAttention);
     }
 
     [Fact]

@@ -51,7 +51,7 @@ public sealed class SettingsFormTests : IDisposable
             Host = "host-a", Port = 22, UserName = "user", RemotePath = "/data/run1", LocalDirectory = @"D:\Data",
             ScanIntervalSeconds = 7, StabilitySeconds = 3.5, ExpectedFileSize = 29495296, TreatEmptyAsIncomplete = false,
             UniformFileSize = false, TransferConcurrency = 4, TransferConnections = 2, TransferOrder = TransferOrder.OldestFirst,
-            FastListing = false, FollowSymlinks = false, FollowFolderLinks = true, LocalSubfolder = false, FilePattern = "*.tif", AlwaysOnTop = true,
+            FastListing = false, FollowSymlinks = false, FollowFolderLinks = true, LocalSubfolder = false, FilePattern = "*.tif", ExcludePattern = "*.tmp", AlwaysOnTop = true,
             AutoRefetchChanged = false,
         };
         settings.TrustedHostKeys["host-a:22"] = ["SHA256:aaa"];
@@ -236,7 +236,7 @@ public sealed class SettingsFormTests : IDisposable
         var notes = new[]
         {
             "lblHostNote", "lblPortNote", "lblUserNote", "lblPasswordNote", "lblKeyNote", "lblPassphraseNote", "lblHostKeysNote", "lblSharingNote",
-            "lblRemoteNote", "lblLocalNote", "lblSubfolderNote", "lblPatternNote", "lblFollowLinksNote", "lblFollowFolderLinksNote", "lblSinceNote", "lblTestNote",
+            "lblRemoteNote", "lblLocalNote", "lblSubfolderNote", "lblPatternNote", "lblExcludeNote", "lblFollowLinksNote", "lblFollowFolderLinksNote", "lblSinceNote", "lblTestNote",
             "lblIntervalNote", "lblStabilityNote", "lblExpectedNote", "lblEmptyNote", "lblUniformNote", "lblAutoRefetchNote", "lblOrderNote",
             "lblConnectionsNote", "lblWatchRareNote", "lblViewerNote", "lblAlwaysOnTopNote", "lblPreventSleepNote",
         };
@@ -378,6 +378,38 @@ public sealed class SettingsFormTests : IDisposable
     });
 
     [Fact]
+    public void 取得しないファイルの名前は_取得元のタブの1つの欄で書き_誤りがあれば保存しない() => Sta.Run(() =>
+    {
+        var store = StoreWith();
+        using var form = Open(store, new SessionSecrets());
+        var box = form.Find<TextBox>("txtExclude");
+        Assert.Equal("*.tmp", box.Text);
+        Assert.Same(form.Find<TabPage>("tabFolders"), box.Parent);
+        Assert.Equal("取得しないファイルの名前:", form.Find<Label>("lblExclude").Text);
+
+        // * だけの条件は、どのファイルも取得しなくなるので、保存しない。入力は残す。
+        var bytes = File.ReadAllBytes(SettingsFile);
+        box.Text = "*.bak;*";
+        Assert.Null(form.TrySave(out var problems));
+        Assert.Equal(SettingsField.ExcludePattern, Assert.Single(problems).Field);
+        Assert.Equal(bytes, File.ReadAllBytes(SettingsFile));
+        Assert.Equal("*.bak;*", box.Text);
+
+        // 直して保存すると確定する (前後の空白は除く)。空欄にすれば外すものは無い。
+        box.Text = " *.bak;*_dark.img ";
+        Assert.True(form.IsDirty());
+        Assert.True(form.TrySave(out problems)!.Ok);
+        Assert.Empty(problems);
+        Assert.Equal("*.bak;*_dark.img", new SettingsStore(SettingsFile).Load().Settings.ExcludePattern);
+        box.Text = string.Empty;
+        Assert.True(form.TrySave(out _)!.Ok);
+        Assert.Equal(string.Empty, store.Current.ExcludePattern);
+
+        var tip = (ToolTip)typeof(SettingsForm).GetField("toolTip", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(form)!;
+        Assert.Contains("フォルダの名前では外しません", tip.GetToolTip(box));
+    });
+
+    [Fact]
     public void 保存に失敗したら入力を残し_確定済みの設定は変えない() => Sta.Run(() =>
     {
         var store = StoreWith();
@@ -480,6 +512,7 @@ public sealed class SettingsFormTests : IDisposable
         Assert.True(form.Find<TextBox>("txtHost").ReadOnly);
         Assert.True(form.Find<TextBox>("txtRemote").ReadOnly);
         Assert.True(form.Find<TextBox>("txtLocal").ReadOnly);
+        Assert.True(form.Find<TextBox>("txtExclude").ReadOnly);
         Assert.False(form.Find<NumericUpDown>("numInterval").Enabled);
         Assert.False(form.Find<NumericUpDown>("numConcurrency").Enabled);
         Assert.False(form.Find<Button>("btnBrowseRemote").Enabled);

@@ -45,6 +45,18 @@ public sealed partial class LocalFileStore
         get { lock (_gate) { return _unresolvedChanges.Count; } }
     }
 
+    /// <summary>
+    /// 取得した後で変わったと分かり、まだ解決していないもののうち、監視の対象の名前 (<paramref name="isTarget"/> が true) の件数。
+    /// 取得しないことにしたファイルの記録は、数えない (履歴には残す。2026-12-04 作者の依頼)。
+    /// </summary>
+    public int CountUnresolvedChanges(Func<string, bool> isTarget)
+    {
+        lock (_gate)
+        {
+            return _unresolvedChanges.Keys.Count(isTarget);
+        }
+    }
+
     /// <summary>ある名前に、解決していない変化の記録があるか。</summary>
     public bool TryGetUnresolvedChange(string name, out UnresolvedChange change)
     {

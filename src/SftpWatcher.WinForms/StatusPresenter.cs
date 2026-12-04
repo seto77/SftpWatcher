@@ -1149,8 +1149,9 @@ public static class StatusPresenter
             if (NothingToFetch(s))
             {
                 // 取得先やファイル名の条件を間違えていないかを、対象が現れるまで出し続ける。
-                var pattern = context.Options?.FilePattern ?? SettingsRules.DefaultPattern;
-                var all = new FileNameFilter(pattern).MatchesAll;
+                var filter = new FileNameFilter(context.Options?.FilePattern ?? SettingsRules.DefaultPattern, context.Options?.ExcludePattern);
+                var pattern = filter.Description;
+                var all = filter.TakesEverything;
                 var noOthers = all ? "ほかに、ファイルはありません。" : $"ほかに、対象 [{pattern}] のファイルはありません。";
                 notices.Add(s.SkippedSymlinks > 0
                     ? new AppNotice(StatusHelp.Join($"名前の合うシンボリックリンク {s.SkippedSymlinks:N0} 件は、設定で取得しないことにしているので、対象外です。", "取得するには、[設定] の「取得元と保存先」で「シンボリックリンクも取得する」を有効にしてください。", noOthers), Warning: true)
@@ -1410,7 +1411,7 @@ public static class StatusPresenter
         text.AppendLine($"{previous}保存先: {(context.LocalDirectory.Length == 0 ? "(未設定)" : context.LocalDirectory)}");
         if (context.Options is { } options)
         {
-            text.AppendLine($"取得するファイル: {FileNameFilter.Describe(options.FilePattern)}"
+            text.AppendLine($"取得するファイル: {FileNameFilter.Describe(options)}"
                 + (options.ModifiedSinceUtc is { } since ? $" (更新日時が {ModifiedSince.Text(since)} 以降のものだけ)" : string.Empty)
                 + $" / 監視間隔 {options.ScanInterval.TotalSeconds:F0} 秒 / シンボリックリンク: {(options.FollowSymlinks ? "取得する" : "取得しない")}{(options.FollowFolderSymlinks ? " (フォルダへのリンクの中も取得する)" : string.Empty)}");
         }

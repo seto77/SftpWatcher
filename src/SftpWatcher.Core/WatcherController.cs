@@ -466,6 +466,9 @@ public sealed class WatcherController : IAsyncDisposable
 
     // すべてのファイルを取得するか (名前の決まりが「*」)。そのときは「新着保存」の時刻を、画像の拡張子のファイルでだけ進める。
     private readonly bool _allFiles;
+
+    /// <summary>監視の対象の名前の条件 (取得するファイルの名前・取得しないファイルの名前)。保存先の記録から出す知らせを、対象の名前に絞る。</summary>
+    private readonly FileNameFilter _nameFilter;
     private readonly ISftpSessionFactory _factory;
     private readonly IWatcherLog _log;
     private readonly TimeProvider _time;
@@ -521,7 +524,8 @@ public sealed class WatcherController : IAsyncDisposable
     public WatcherController(WatchOptions options, ISftpSessionFactory factory, IWatcherLog? log = null, TimeProvider? time = null)
     {
         _options = options;
-        _allFiles = new FileNameFilter(options.FilePattern).MatchesAll;
+        _nameFilter = FileNameFilter.For(options);
+        _allFiles = _nameFilter.MatchesAll;
 
         // 利用者が質問画面で答えたパスワードの質問を、この監視の間だけ覚える (無人の再接続のため)。
         _ownsAuthenticationMemory = options.Connection.AuthenticationMemory is null;
@@ -1441,7 +1445,7 @@ public sealed class WatcherController : IAsyncDisposable
             Watch = _watch,
         };
 
-        _log.Info($"監視を開始します: {_options.Connection.Identity}:{_options.RemoteDirectory} → {_store.Directory} (対象 {FileNameFilter.Describe(_options.FilePattern)}"
+        _log.Info($"監視を開始します: {_options.Connection.Identity}:{_options.RemoteDirectory} → {_store.Directory} (対象 {FileNameFilter.Describe(_options)}"
             + (_tracker.ModifiedSinceUtc is { } since ? $"、更新日時が {ModifiedSince.Text(since)} 以降のものだけ" : string.Empty)
             + $"、間隔 {_options.ScanInterval.TotalSeconds:F0} 秒)");
         if (_store.CompletedCount > 0 || _store.HistoryEntriesWithoutLocalFile > 0)
@@ -2335,10 +2339,10 @@ public sealed class WatcherController : IAsyncDisposable
 
             ReplacedCount = store?.ReplacedCount ?? 0,
             ReplacedBytes = store?.ReplacedBytes ?? 0,
-            UnresolvedChanges = store?.UnresolvedChangeCount ?? 0,
+            UnresolvedChanges = store?.CountUnresolvedChanges(_nameFilter.IsMatch) ?? 0,
             CorrectionsUnwritten = store?.UnwrittenCorrectionCount ?? 0,
-            RefetchAttention = tracker is not null && store is not null ? RefetchAttentionOf(tracker, store) : [],
-            RefetchStoreOnlyAttention = tracker is not null && store is not null ? StoreOnlyAttentionOf(tracker, store) : 0,
+            RefetchAttention = tracker is not null && store is not null ? RefetchAttentionOf(tracker, store, _nameFilter) : [],
+            RefetchStoreOnlyAttention = tracker is not null && store is not null ? StoreOnlyAttentionOf(tracker, store, _nameFilter) : 0,
             RefetchTrackedAttention = tracker?.GetRefetchAttention(int.MaxValue).Count ?? 0,
         };
     }
@@ -2440,19 +2444,23 @@ public sealed class WatcherController : IAsyncDisposable
     /// 自動では置き換えなかったもの (追跡の側の理由) と、入れ替えについて確かめてほしいもの (保存先の側: 確認待ち・退避した版・読めない跡)。
     /// 名前と文が同じものは 1 回だけ (同じ名前でも、文が違えば両方を出す。保存先の側の理由を落とさない)。
     /// </summary>
-    private static IReadOnlyList<string> RefetchAttentionOf(FileStateTracker tracker, LocalFileStore store)
+    /// <remarks>
+    /// 保存先の側の確認待ちは、監視の対象の名前のものだけ (取得しないことにしたファイルの確認待ちは、前の監視で残っていても出さない。
+    /// 追跡の側には、対象の名前しか入らない)。
+    /// </remarks>
+    private static IReadOnlyList<string> RefetchAttentionOf(FileStateTracker tracker, LocalFileStore store, FileNameFilter filter)
     {
         var tracked = tracker.GetRefetchAttention().Select(item => $"{item.Name}: {item.Note}").ToList();
         var seen = new HashSet<string>(tracked, StringComparer.Ordinal);
-        return [.. tracked.Concat(store.GetReplaceAttention().Select(item => $"{item.Name}: {item.Note}").Where(line => !seen.Contains(line)))];
+        return [.. tracked.Concat(store.GetReplaceAttention(isTarget: filter.IsMatch).Select(item => $"{item.Name}: {item.Note}").Where(line => !seen.Contains(line)))];
     }
 
     /// <summary><see cref="RefetchAttentionOf"/> のうち、保存先の側だけにあるもの (追跡の側に理由の無い名前) の件数。</summary>
     /// <remarks>表示の上限 (20 件) で切る前の、保存先の側の全部から数える。</remarks>
-    private static int StoreOnlyAttentionOf(FileStateTracker tracker, LocalFileStore store)
+    private static int StoreOnlyAttentionOf(FileStateTracker tracker, LocalFileStore store, FileNameFilter filter)
     {
         var seen = new HashSet<string>(tracker.GetRefetchAttention(int.MaxValue).Select(item => $"{item.Name}: {item.Note}"), StringComparer.Ordinal);
-        return store.GetReplaceAttention(int.MaxValue).Count(item => !seen.Contains($"{item.Name}: {item.Note}"));
+        return store.GetReplaceAttention(int.MaxValue, filter.IsMatch).Count(item => !seen.Contains($"{item.Name}: {item.Note}"));
     }
 
     /// <summary>自動の取り直しについての 1 行の文 (知らせることが無ければ null)。</summary>

@@ -46,6 +46,13 @@ public sealed class RunTarget
     public string FilePattern { get; set; } = SettingsRules.DefaultPattern;
 
     /// <summary>
+    /// 取得しないファイルの名前の条件 (空は外すものが無い。この Run で使ったもの)。この項目が無い古い記録は、外すものは無いとして読む。
+    /// 変えても別の Run とはみなさない (<see cref="Differences"/> に入れない)。再開のときも、この値ではなく、いまの設定の値を使う
+    /// (<see cref="ApplyTo"/>)。取得しないことにしたファイルを、同じ Run のまま「要確認」から外せるように (2026-12-04 作者の依頼)。
+    /// </summary>
+    public string ExcludePattern { get; set; } = string.Empty;
+
+    /// <summary>
     /// 「指定した日時以降のファイルだけ取得する」の日時 (協定世界時。null は指定なし)。この項目が無い古い記録は、指定なしとして読む。
     /// 再開のときは、この Run の値を引き継ぐ。変えても別の Run とはみなさない (<see cref="Differences"/> に入れない。取得済みの画像は、そのまま)。
     /// </summary>
@@ -87,6 +94,7 @@ public sealed class RunTarget
         RemoteDirectory = settings.RemotePath.Trim(),
         LocalDirectory = SettingsRules.ResolveLocalDirectory(settings),
         FilePattern = SettingsRules.NormalizePattern(settings.FilePattern),
+        ExcludePattern = SettingsRules.NormalizeExclude(settings.ExcludePattern),
         ModifiedSinceUtc = ModifiedSince.ToUtc(settings.ModifiedSinceUtc),
         FollowSymlinks = settings.FollowSymlinks,
         FollowFolderLinks = settings.FollowFolderLinks,
@@ -119,6 +127,9 @@ public sealed class RunTarget
         settings.LocalDirectory = LocalDirectory;
         settings.LocalSubfolder = false;
         settings.FilePattern = FilePattern;
+
+        // 取得しないファイルの名前は、いまの設定のものを使う (利用者が外したファイルを、再開で取得し直さない・要確認に戻さない)。
+        settings.ExcludePattern = current.ExcludePattern;
         settings.ModifiedSinceUtc = ModifiedSince.ToUtc(ModifiedSinceUtc);
         settings.FollowSymlinks = FollowSymlinks;
         settings.FollowFolderLinks = FollowFolderLinks;
@@ -139,7 +150,7 @@ public sealed class RunTarget
 
     /// <summary>
     /// 同じ Run か (接続先・取得元・保存先と、取得の結果を変える条件 — ファイル名の条件・期待サイズ・リンクの扱い・
-    /// 自動の取り直し・期待サイズが無いときの 0 バイトのファイルの扱い — が同じ)。監視間隔や同時転送数の違いは、取得する対象も結果も変えないので、別の Run とはみなさない。
+    /// 自動の取り直し・期待サイズが無いときの 0 バイトのファイルの扱い — が同じ)。監視間隔や同時転送数の違いは、取得する対象も結果も変えないので、別の Run とはみなさない。取得しないファイルの名前の違いも、別の Run とはみなさない (取得済みのファイルは、そのまま)。
     /// </summary>
     public bool SameRunAs(RunTarget other) => Differences(other).Count == 0;
 
@@ -795,6 +806,9 @@ public sealed class RunRecordStore
             {
                 throw new JsonException("前回の Run の対象が欠けています。");
             }
+
+            // 取得しないファイルの名前の条件は、無くても (古い記録・手で書き換えた記録) 外すものが無いとして読む。
+            run.Target.ExcludePattern ??= string.Empty;
         }
 
         return record;

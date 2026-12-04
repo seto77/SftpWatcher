@@ -553,6 +553,43 @@ public sealed class FastDiscoveryTests : IDisposable
     }
 
     [Fact]
+    public async Task 名前だけの一覧でも_取得しないファイルの名前は問い合わせず_追跡に足さない()
+    {
+        var options = Options() with { ExcludePattern = "*.tmp" };
+        var (tracker, monitor, session) = await Start(options);
+        _remote.NameListing = (_, _, _) => AllNames(0.3);
+        _listingSeconds = 30;
+        await Scans(monitor, session, 2);
+        await Steps(monitor, session);
+        Assert.Equal(FastDiscoveryMode.NameListing, monitor.FastDiscoveryStatus.Mode);
+
+        _remote.Put("flat.img", 100);
+        _remote.Put("flat.tmp", 100);
+        _time.Advance(TimeSpan.FromSeconds(3));
+        await Steps(monitor, session);
+        Assert.True(tracker.IsTracked("flat.img"));
+        Assert.False(tracker.IsTracked("flat.tmp"));
+        Assert.DoesNotContain("flat.tmp", _remote.SelfLookupNames);
+    }
+
+    [Fact]
+    public async Task 名前の予測でも_取得しないファイルの名前は問い合わせない()
+    {
+        // 規則 det_######.img の次の番号でも、取得しない名前に合えば問い合わせない (その次の番号は問い合わせる)。
+        var options = Options(names: false) with { ExcludePattern = "det_000011.img" };
+        var (tracker, monitor, session) = await Start(options);
+        _listingSeconds = 30;
+        await Scans(monitor, session, 2);
+        Assert.True(monitor.Fast.Active);
+        _remote.Put("det_000011.img", 100);
+        _remote.Put("det_000012.img", 100);
+        await Steps(monitor, session);
+        Assert.True(tracker.IsTracked("det_000012.img"));
+        Assert.False(tracker.IsTracked("det_000011.img"));
+        Assert.DoesNotContain("det_000011.img", _remote.SelfLookupNames);
+    }
+
+    [Fact]
     public async Task 名前だけの一覧が全体の一覧の半分より遅ければ_名前の予測だけを使う()
     {
         var options = Options();

@@ -414,6 +414,58 @@ public sealed class ReviewRegressionControllerTests : IDisposable
     }
 
     [Fact]
+    public async Task 取得しないファイルの名前に足すと_前の監視で残った要確認も_未反映の数も_出さない()
+    {
+        // 2026-12-04 作者の依頼 (「監視除外にしたら、要確認からも外れるようにして」)。取得した後でサーバー側が変わったファイルを、
+        // 解析ソフトが開いていて、入れ替えから手を引いた (「自動では置き換えていません」で要確認 1 件)。止めて、その名前を除外に足して始め直すと、出なくなる。
+        var options = Options() with { AutoRefetchStability = TimeSpan.FromMilliseconds(300) };
+        var t = new DateTime(2026, 11, 28, 1, 0, 0, DateTimeKind.Utc);
+        var old = FakeRemote.ContentFor("old", 1000);
+        _remote.Put("run.log", old, t);
+        _remote.Put("a.img", FakeRemote.ContentFor("a.img", 2000), t);
+        await using (var first = new WatcherController(options, _remote, _log))
+        {
+            first.Start();
+            await Until(() => first.GetStatus().Counts.Completed == 2, "2 件の取得");
+            using (new FileStream(_dir.File("run.log"), FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                _remote.Put("run.log", FakeRemote.ContentFor("new", 1500), t.AddSeconds(5));
+                await Until(() => first.GetStatus().RefetchAttention.Count > 0, "手を引いた知らせ");
+            }
+
+            await first.StopAsync();
+        }
+
+        // 除外しないまま始め直すと、保存先の記録から、確認待ちがまた出る。
+        await using (var second = new WatcherController(options, _remote, _log))
+        {
+            second.Start();
+            await Until(() => second.GetStatus().RefetchAttention.Count > 0 && second.GetStatus().UnresolvedChanges > 0, "保存先の記録からの確認待ち");
+            Assert.Contains(second.GetStatus().RefetchAttention, line => line.StartsWith("run.log: ", StringComparison.Ordinal));
+            Assert.True(second.GetStatus().RefetchStoreOnlyAttention + second.GetStatus().RefetchTrackedAttention > 0);
+            await second.StopAsync();
+        }
+
+        // 除外に足して始め直すと、追跡せず、保存先の記録の確認待ちも、未反映の数も出さない。ほかのファイルは、これまでどおり。
+        await using var third = new WatcherController(options with { ExcludePattern = "*.log" }, _remote, _log);
+        third.Start();
+        await Until(() => third.GetStatus().Counts.Completed == 1, "取得済みの a.img");
+        var scans = third.Metrics.ScanCount;
+        await Until(() => third.Metrics.ScanCount >= scans + 3, "その後の走査");
+        var status = third.GetStatus();
+        Assert.Empty(status.RefetchAttention);
+        Assert.Equal(0, status.RefetchStoreOnlyAttention);
+        Assert.Equal(0, status.RefetchTrackedAttention);
+        Assert.Equal(0, status.UnresolvedChanges);
+        Assert.Equal(0, status.Counts.NeedsAttention);
+        Assert.Equal(0, status.Counts.ChangedAfterCompletion);
+        Assert.Equal(1, status.Counts.Tracked);
+        Assert.Empty(third.GetChangedAfterCompletion());
+        Assert.Empty(third.GetAttentionList());
+        Assert.Equal(old, File.ReadAllBytes(_dir.File("run.log"))); // 保存先のファイルは、そのまま (消さない・入れ替えない)
+    }
+
+    [Fact]
     public async Task 保存先の側だけの要確認の件数は_表示の上限20件で切る前の件数()
     {
         _remote.Put("image_0001.img", FakeRemote.ContentFor("1", 1000), new DateTime(2026, 11, 28, 1, 0, 0, DateTimeKind.Utc));

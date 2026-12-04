@@ -56,6 +56,34 @@ public sealed class UnknownKindTests : IDisposable
     private int LogCount(string text) => _log.Entries.Count(e => e.Message.Contains(text, StringComparison.Ordinal));
 
     [Fact]
+    public async Task 監視の間隔が長くても_フォルダか確かめる順番は_後ろの項目まで回る()
+    {
+        // 種別を返さない機器で、名前の条件に合わない項目 (ここでは、取得しないファイルの名前に合うファイル) が、1 回の走査で確かめる上限 (256 個) より多い。
+        // ファイルと分かった項目を確かめ直すまでの間が、監視の間隔より短いと、毎回、名前順で前の 256 個を確かめ直すだけになり、
+        // 後ろのフォルダ (z.tmp) の番が来ない (codex2 k12)。
+        var remote = new FakeRemote { Root = "/data/run1", FolderKind = RemoteEntryKind.Unknown };
+        for (var i = 0; i < 300; i++)
+        {
+            remote.Put($"a{i:D3}.tmp", FakeRemote.ContentFor($"a{i:D3}.tmp", 10), T0, RemoteEntryKind.Unknown);
+        }
+
+        remote.Put("z.tmp/data.img", 100);
+        remote.SetFolderModified("z.tmp", T0.AddDays(-1)); // 確かめる順は、一覧で新しいものから。フォルダが最後に来る
+        var options = Options() with { FilePattern = "*", ExcludePattern = "*.tmp", ScanInterval = TimeSpan.FromMinutes(15) };
+        var (tracker, monitor) = Create(options);
+        var session = remote.Create(options.Connection);
+        await session.ConnectAsync(default);
+        for (var scan = 0; scan < 4 && !tracker.IsTracked("z.tmp/data.img"); scan++)
+        {
+            await monitor.ScanOnceAsync(session, default);
+            _time.Advance(options.ScanInterval);
+        }
+
+        Assert.True(tracker.IsTracked("z.tmp/data.img"), "除外の名前のフォルダの中の画像を見つける");
+        Assert.Equal(1, tracker.GetCounts().Tracked);
+    }
+
+    [Fact]
     public async Task 一覧が種別を省いても_LSTATで通常ファイルと分かれば取得する()
     {
         HideKindsInListing();

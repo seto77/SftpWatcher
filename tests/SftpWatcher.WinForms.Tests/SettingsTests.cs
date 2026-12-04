@@ -61,6 +61,7 @@ public sealed class SettingsTests : IDisposable
         Assert.False(s.LocalSubfolder);
         Assert.Equal(@"D:\SACLA\Data", s.LocalDirectory);
         Assert.Equal("*.img;*.tif", s.FilePattern);
+        Assert.Equal(string.Empty, s.ExcludePattern); // 項目が無い古い設定ファイル: 外すものは無い
         Assert.Equal(7, s.ScanIntervalSeconds);
         Assert.Equal(@"C:\keys\id_ed25519", s.PrivateKeyPath);
         Assert.Equal(3.5, s.StabilitySeconds);
@@ -147,11 +148,12 @@ public sealed class SettingsTests : IDisposable
     [Fact]
     public void 文字列の項目が_null_でも落ちない()
     {
-        File.WriteAllText(SettingsFile, "{ \"Host\": null, \"UserName\": null, \"FilePattern\": null, \"TrustedHostKeys\": null }");
+        File.WriteAllText(SettingsFile, "{ \"Host\": null, \"UserName\": null, \"FilePattern\": null, \"ExcludePattern\": null, \"TrustedHostKeys\": null }");
         var result = new SettingsStore(SettingsFile).Load();
         Assert.Equal(SettingsLoadKind.Loaded, result.Kind);
         Assert.Equal(string.Empty, result.Settings.UserName);
         Assert.Equal("*", result.Settings.FilePattern);
+        Assert.Equal(string.Empty, result.Settings.ExcludePattern);
         Assert.Empty(result.Settings.TrustedFingerprintsForCurrentHost());
         Assert.Equal("@" + result.Settings.HostKeyId.ToLowerInvariant(), result.Settings.CurrentTarget);
     }
@@ -370,6 +372,9 @@ public sealed class SettingsTests : IDisposable
         Field(SettingsField.RemotePath, s => s.RemotePath = "data/run1");
         Field(SettingsField.LocalDirectory, s => s.LocalDirectory = "relative\\folder");
         Field(SettingsField.FilePattern, s => s.FilePattern = " ; ; ");
+        Field(SettingsField.ExcludePattern, s => s.ExcludePattern = " ; ");
+        Field(SettingsField.ExcludePattern, s => s.ExcludePattern = "*.tmp;*");  // すべてに合うので、何も取得しなくなる
+        Field(SettingsField.ExcludePattern, s => s.ExcludePattern = "**");
         Field(SettingsField.ExpectedSize, s => s.ExpectedFileSize = 0);
         Field(SettingsField.Viewer, s => s.ViewerPath = _dir.File("no-such-viewer.exe"));
 
@@ -380,6 +385,30 @@ public sealed class SettingsTests : IDisposable
             var problem = Assert.Single(SettingsRules.ValidateForSave(settings));
             Assert.Equal(field, problem.Field);
         }
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("*.tmp")]
+    [InlineData(" *.tmp ; *.bak ")]
+    [InlineData("*_dark.img;run_????.log")]
+    [InlineData("*.tmp;")]
+    public void 取得しないファイルの名前は_ふつうの書き方なら保存できる(string exclude) =>
+        Assert.Empty(SettingsRules.ValidateForSave(new AppSettings { ExcludePattern = exclude }));
+
+    [Fact]
+    public void 取得しないファイルの名前は_前後の空白を除いて監視の指定へ渡し_保存して読み戻せる()
+    {
+        var settings = new AppSettings { Host = "host", UserName = "user", RemotePath = "/data/run1", LocalDirectory = @"D:\Data", ExcludePattern = " *.tmp;*.bak " };
+        var options = SettingsRules.BuildOptions(settings, SettingsRules.BuildConnection(settings, "pw", string.Empty, null));
+        Assert.Equal("*.tmp;*.bak", options.ExcludePattern);
+        Assert.Equal("*", options.FilePattern);
+
+        Assert.Equal(" *.tmp;*.bak ", settings.Clone().ExcludePattern);
+        Assert.Contains("\"ExcludePattern\": \" *.tmp;*.bak \"", settings.ToJson());
+
+        // 既定は外さない。
+        Assert.Equal(string.Empty, SettingsRules.BuildOptions(new AppSettings(), SettingsRules.BuildConnection(new AppSettings(), string.Empty, string.Empty, null)).ExcludePattern);
     }
 
     [Fact]

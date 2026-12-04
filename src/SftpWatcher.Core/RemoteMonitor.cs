@@ -79,7 +79,7 @@ internal sealed partial class RemoteMonitor
         _options = options;
         _store = store;
         _tracker = tracker;
-        _filter = new FileNameFilter(options.FilePattern);
+        _filter = FileNameFilter.For(options);
         _metrics = metrics;
         _log = log;
         _time = time;
@@ -1239,7 +1239,13 @@ internal sealed partial class RemoteMonitor
 
                     if (entry.Kind == RemoteEntryKind.Symlink)
                     {
-                        (linkNames ??= []).Add(relative);
+                        // 名前が対象でないリンク (取得しないファイルの名前に合うものを含む) は、フォルダを指すリンクの中へ入らない設定なら、
+                        // 取得も、中へ入ることも、数えることもしない。変わっていないフォルダを省くかの判断に入れない (入れると、そういうリンクが
+                        // 1 本あるだけで、そのフォルダを毎回読む。codex2 k12)。
+                        if (_options.FollowFolderSymlinks || _filter.IsMatch(entry.Name))
+                        {
+                            (linkNames ??= []).Add(relative);
+                        }
                     }
                     else if (entry.Kind != RemoteEntryKind.File)
                     {
@@ -1394,9 +1400,15 @@ internal sealed partial class RemoteMonitor
     }
 
     /// <summary>種別の分からない項目が、フォルダではなかった (ファイルとみなす)。しばらくは確かめ直さない。</summary>
+    /// <remarks>
+    /// 確かめ直すまでの間は、10 分と、監視の間隔の 20 回分の長い方。1 回の走査で確かめるのは <see cref="MaxFolderProbes"/> 個までなので、
+    /// 間隔が 10 分より長いと、確かめる順で前の項目の確かめ直しが毎回先に来て、後ろの項目 (取得しないファイルの名前に合うフォルダなど) の
+    /// 番が来なかった (codex2 k12)。既定の間隔 (5 秒) では、10 分のまま。
+    /// </remarks>
     private void NotFolder(string folder, string why)
     {
-        _notFolders[folder] = _time.GetTimestamp() + (long)(NotFolderRetry.TotalSeconds * _time.TimestampFrequency);
+        var retry = _options.ScanInterval * 20 > NotFolderRetry ? _options.ScanInterval * 20 : NotFolderRetry;
+        _notFolders[folder] = _time.GetTimestamp() + (long)(retry.TotalSeconds * _time.TimestampFrequency);
         _log.Debug($"種別の分からない項目 {PathOf(folder)} は、フォルダではありません ({why})。");
     }
 

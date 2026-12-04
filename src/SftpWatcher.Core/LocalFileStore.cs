@@ -2354,11 +2354,17 @@ public sealed partial class LocalFileStore : IDisposable
     }
 
     /// <summary>入れ替えについて、利用者の確認が要るもの (確認待ちの名前と、確かめてほしいこと)。画面の知らせ用に、名前と文を返す。</summary>
-    public IReadOnlyList<(string Name, string Note)> GetReplaceAttention(int max = 20)
+    /// <param name="max">返す数の上限。</param>
+    /// <param name="isTarget">
+    /// 監視の対象の名前か (取得するファイルの名前・取得しないファイルの名前の条件)。対象でない名前の確認待ちは返さない
+    /// (取得しないことにしたファイルを「要確認」に残さない。2026-12-04 作者の依頼)。記録そのものを読めないといった、名前に結び付かない知らせは、いつも返す。
+    /// null なら絞らない。
+    /// </param>
+    public IReadOnlyList<(string Name, string Note)> GetReplaceAttention(int max = 20, Func<string, bool>? isTarget = null)
     {
         lock (_gate)
         {
-            return [.. _held.Select(pair => (pair.Key, pair.Value.Note))
+            return [.. _held.Where(pair => isTarget is null || isTarget(pair.Key)).Select(pair => (pair.Key, pair.Value.Note))
                 .Concat(_notices.Where(pair => !_held.ContainsKey(pair.Key)).Select(pair => (pair.Key, pair.Value)))
                 .OrderBy(item => item.Key, StringComparer.Ordinal)
                 .Take(max)];

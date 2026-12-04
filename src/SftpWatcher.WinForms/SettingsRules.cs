@@ -16,6 +16,7 @@ public enum SettingsField
     RemotePath,
     LocalDirectory,
     FilePattern,
+    ExcludePattern,
     ExpectedSize,
     Transfer,
     Viewer,
@@ -125,6 +126,9 @@ public static class SettingsRules
     public static string NormalizePattern(string pattern) =>
         string.IsNullOrWhiteSpace(pattern) ? DefaultPattern : pattern.Trim();
 
+    /// <summary>取得しないファイルの名前の条件。空欄なら空 (外すものは無い)。</summary>
+    public static string NormalizeExclude(string? pattern) => pattern?.Trim() ?? string.Empty;
+
     /// <summary>
     /// [保存] のときの検証。空欄は許す (最初の設定を途中まで入れて保存できるように)。
     /// 入っている値の形がおかしいものだけを誤りにする。
@@ -165,6 +169,17 @@ public static class SettingsRules
             && s.FilePattern.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Length == 0)
         {
             problems.Add(new(SettingsField.FilePattern, "取得するファイル名の条件が、区切りの ; だけになっています (例: *.img)。"));
+        }
+
+        var exclude = (s.ExcludePattern ?? string.Empty).Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if ((s.ExcludePattern ?? string.Empty).Trim().Length > 0 && exclude.Length == 0)
+        {
+            problems.Add(new(SettingsField.ExcludePattern, "取得しないファイル名の条件が、区切りの ; だけになっています (例: *.tmp)。外さないときは空欄にします。"));
+        }
+        else if (exclude.Any(static part => part.Trim('*').Length == 0))
+        {
+            // * だけの条件は、すべての名前に合う。保存すると、何も取得しなくなる。
+            problems.Add(new(SettingsField.ExcludePattern, "取得しないファイル名の条件に * だけのものがあるので、どのファイルも取得しません。外すファイルだけを *.tmp のように書いてください。"));
         }
 
         if (s.ExpectedFileSize is <= 0)
@@ -276,6 +291,7 @@ public static class SettingsRules
             RemoteDirectory = settings.RemotePath.Trim(),
             LocalDirectory = ResolveLocalDirectory(settings),
             FilePattern = NormalizePattern(settings.FilePattern),
+            ExcludePattern = NormalizeExclude(settings.ExcludePattern),
             ModifiedSinceUtc = ModifiedSince.ToUtc(settings.ModifiedSinceUtc),
             ScanInterval = TimeSpan.FromSeconds(Math.Clamp(settings.ScanIntervalSeconds, 1, 3600)),
             StabilityInterval = TimeSpan.FromSeconds(Math.Clamp(settings.StabilitySeconds, 0, 600)),

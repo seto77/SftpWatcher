@@ -754,7 +754,7 @@ public sealed partial class FileStateTracker
         // 以前は、再開した後にサーバーの一覧で見つけた順に覚えていたので、一覧の順が取得の順と違うと、大きさを変えた後の判定
         // (2 秒で取るか 10 秒待つか) が停止前と入れ替わった (2026-11-27、codex2 r6 B)。対象の名前の決まりに合うものだけを使う
         // (一覧で見つけて受け入れる名前と、同じ範囲)。
-        var filter = _nameFilter = new FileNameFilter(options.FilePattern);
+        var filter = _nameFilter = FileNameFilter.For(options);
         _allFiles = filter.MatchesAll;
         foreach (var (name, size) in store.GetCompletedInHistoryOrder())
         {

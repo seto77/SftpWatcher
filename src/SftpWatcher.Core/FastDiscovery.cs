@@ -208,7 +208,7 @@ internal sealed partial class FastDiscovery
     {
         _options = options;
         _tracker = tracker;
-        _filter = new FileNameFilter(options.FilePattern);
+        _filter = FileNameFilter.For(options);
         _log = log;
         _time = time;
         _directory = directory;

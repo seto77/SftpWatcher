@@ -64,6 +64,9 @@ internal sealed class RemoteFolderDialog : Form
     // 一覧に出ているフォルダにある、サブフォルダの数。
     private int _currentFolders;
 
+    // 一覧に出ているフォルダにある、通常のファイルの数 (取得の対象でないものも)。
+    private int _currentFiles;
+
     // パス欄をこちらで書き換えている間は、利用者の入力として扱わない。
     private bool _settingPath;
 
@@ -77,13 +80,14 @@ internal sealed class RemoteFolderDialog : Form
     /// <param name="initialPath">最初に開くフォルダ。</param>
     /// <param name="pattern">取得するファイルの名前の条件。</param>
     /// <param name="followSymlinks">名前の合うシンボリックリンクも取得する設定か。</param>
-    public RemoteFolderDialog(ISftpSessionFactory factory, ConnectionSettings connection, string initialPath, string pattern, bool followSymlinks)
+    /// <param name="exclude">取得しないファイルの名前の条件 (空なら外すものは無い)。</param>
+    public RemoteFolderDialog(ISftpSessionFactory factory, ConnectionSettings connection, string initialPath, string pattern, bool followSymlinks, string? exclude = null)
     {
         _followSymlinks = followSymlinks;
         _factory = factory;
         _connection = connection;
         _initialPath = initialPath;
-        _filter = new FileNameFilter(pattern);
+        _filter = new FileNameFilter(pattern, exclude);
 
         Text = $"サーバー側のフォルダを選ぶ — {connection.UserName}@{connection.Host}";
         StartPosition = FormStartPosition.CenterParent;
@@ -532,6 +536,7 @@ internal sealed class RemoteFolderDialog : Form
         _revertedFrom = null;
         _currentTargets = matching + (_followSymlinks ? matchingLinks : 0) + unknown;
         _currentFolders = subfolders;
+        _currentFiles = files;
         SetPath(path);
 
         // 新しい順に並べ直す (優先度付きの列は、古いものから出てくる)。
@@ -603,9 +608,9 @@ internal sealed class RemoteFolderDialog : Form
         var linkNote = (matchingLinks > 0 ? $" + シンボリックリンク {matchingLinks:N0} 個{(_followSymlinks ? string.Empty : " (設定で、リンクは取得しないことにしているので、対象外)")}" : string.Empty)
             + (unknown > 0 ? $" + 種類を確認できないもの {unknown:N0} 個 (監視では、1 件ずつ確かめてから取得します)" : string.Empty);
         SetStatus(
-            _filter.MatchesAll
+            _filter.TakesEverything
                 ? $"{path}\r\nサブフォルダ {folders.Count:N0} 個 / ファイル {files:N0} 個{linkNote}"
-                : $"{path}\r\nサブフォルダ {folders.Count:N0} 個 / ファイル {files:N0} 個 (うち、取得の対象 [{_filter.Pattern}] は {matching:N0} 個{linkNote})",
+                : $"{path}\r\nサブフォルダ {folders.Count:N0} 個 / ファイル {files:N0} 個 (うち、取得の対象 [{_filter.Description}] は {matching:N0} 個{linkNote})",
             error: false);
         _notice.Text = IsEmptyForWatching ? EmptyFolderNotice(path) : string.Empty;
         return true;
@@ -624,11 +629,13 @@ internal sealed class RemoteFolderDialog : Form
     /// 取得するファイルを絞っていて (名前の決まりが「*」でない)、表示中のフォルダに、取得するものがまだ何も無いか
     /// (決まりに合うファイルも、中のフォルダも無い)。中にフォルダがあれば知らせない (サブフォルダの中も取得する)。
     /// すべてのファイルを取得するときは知らせない (実験の前の、空の実験のフォルダを選ぶのは、ふつうの使い方。空のフォルダも写す)。
+    /// ただし、取得しないファイルの名前があり、ファイルはあるのに、どれも外れて取得するものが無いときは知らせる (codex2 k12)。
     /// </summary>
-    private bool IsEmptyForWatching => !_filter.MatchesAll && _currentTargets == 0 && _currentFolders == 0;
+    private bool IsEmptyForWatching =>
+        _currentTargets == 0 && _currentFolders == 0 && (!_filter.MatchesAll || (_filter.Excludes && _currentFiles > 0));
 
     private string EmptyFolderNotice(string path) =>
-        $"『{LastName(path)}』には、取得の対象 [{_filter.Pattern}] のファイルも、中のフォルダも、まだありません。\r\n"
+        $"『{LastName(path)}』には、取得の対象 [{_filter.Description}] のファイルも、中のフォルダも、まだありません。\r\n"
         + "これからできるなら、このまま選べます。";
 
     /// <summary>

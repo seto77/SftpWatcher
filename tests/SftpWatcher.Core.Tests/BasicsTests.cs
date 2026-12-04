@@ -51,6 +51,56 @@ public class FileNameFilterTests
     {
         Assert.Equal(expected, new FileNameFilter(pattern).IsMatch(name));
     }
+
+    // ---- 取得しないファイルの名前 (2026-12-04 作者の依頼。ワイルドカード、欄は 1 つ) ----
+
+    private static readonly WatchOptions Options = new()
+    {
+        Connection = new ConnectionSettings { Host = "fake", UserName = "u", Password = "p" },
+        RemoteDirectory = "/data",
+        LocalDirectory = "dest",
+    };
+
+    [Theory]
+    [InlineData("*", "*.tmp", "a.tmp", false)]
+    [InlineData("*", "*.tmp", "a.img", true)]
+    [InlineData("*", "*.TMP", "a.tmp", false)]          // 大文字小文字は区別しない
+    [InlineData("*", " *.tmp ; *.bak ", "a.bak", false)] // 前後の空白は無視し、; で複数
+    [InlineData("*", "*.tmp;;", "a.img", true)]
+    [InlineData("*.img", "*_dark.img", "x_dark.img", false)] // 取得の条件に合っても、外す方が勝つ
+    [InlineData("*.img", "*_dark.img", "x_000001.img", true)]
+    [InlineData("*.img", "*.tmp", "a.tmp", false)]
+    [InlineData("*", "run_????.img", "run_0001.img", false)]
+    [InlineData("*", "run_????.img", "run_00001.img", true)]
+    [InlineData("*", "*.tmp", "sub.tmp/a.img", true)]  // フォルダの名前では外さない
+    [InlineData("*", "*.tmp", "sub/a.tmp", false)]     // サブフォルダの中のファイルも外す
+    [InlineData("*", "", "a.tmp", true)]
+    [InlineData("*", null, "a.tmp", true)]
+    [InlineData("*", ";", "a.tmp", true)]
+    public void 取得しないファイルの名前に合うものは_取得の条件に合っても選ばない(string pattern, string? exclude, string name, bool expected) =>
+        Assert.Equal(expected, new FileNameFilter(pattern, exclude).IsMatch(name));
+
+    [Fact]
+    public void 外すものがあれば_言い方に添え_すべてを取るとはみなさない()
+    {
+        var all = new FileNameFilter("*");
+        Assert.True(all.MatchesAll);
+        Assert.True(all.TakesEverything);
+        Assert.False(all.Excludes);
+        Assert.Equal("すべてのファイル", all.Description);
+
+        var skip = new FileNameFilter("*", " *.tmp ;*.bak");
+        Assert.True(skip.MatchesAll); // 付属のファイルも取る、という意味は変わらない
+        Assert.False(skip.TakesEverything);
+        Assert.True(skip.Excludes);
+        Assert.Equal("*.tmp;*.bak", skip.ExcludePattern);
+        Assert.Equal("すべてのファイル (*.tmp;*.bak を除く)", skip.Description);
+
+        Assert.Equal("*.img (*_dark.img を除く)", FileNameFilter.Describe("*.img", "*_dark.img"));
+        Assert.Equal("*.img", FileNameFilter.Describe("*.img", " ; "));
+        Assert.Equal("*.img (*.tmp を除く)", FileNameFilter.Describe(Options with { FilePattern = "*.img", ExcludePattern = "*.tmp" }));
+        Assert.Equal("*.tmp", FileNameFilter.For(Options with { ExcludePattern = "*.tmp" }).ExcludePattern);
+    }
 }
 
 public class LocalFileStoreTests

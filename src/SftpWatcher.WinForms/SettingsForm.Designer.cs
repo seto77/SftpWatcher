@@ -74,6 +74,9 @@ partial class SettingsForm
         lblPattern = new Label();
         txtPattern = new TextBox();
         lblPatternNote = new Label();
+        lblExclude = new Label();
+        txtExclude = new TextBox();
+        lblExcludeNote = new Label();
         chkFollowLinks = new CheckBox();
         chkFollowFolderLinks = new CheckBox();
         btnTest = new Button();
@@ -173,7 +176,7 @@ partial class SettingsForm
         tabControl.Name = "tabControl";
         tabControl.SelectedIndex = 0;
         tabControl.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
-        tabControl.Size = new Size(696, 526);
+        tabControl.Size = new Size(696, 557);
         tabControl.TabIndex = 1;
         //
         // tabConnection
@@ -493,6 +496,9 @@ partial class SettingsForm
         tabFolders.Controls.Add(lblPattern);
         tabFolders.Controls.Add(txtPattern);
         tabFolders.Controls.Add(lblPatternNote);
+        tabFolders.Controls.Add(lblExclude);
+        tabFolders.Controls.Add(txtExclude);
+        tabFolders.Controls.Add(lblExcludeNote);
         tabFolders.Controls.Add(chkFollowLinks);
         tabFolders.Controls.Add(chkFollowFolderLinks);
         tabFolders.Controls.Add(chkSince);
@@ -636,35 +642,61 @@ partial class SettingsForm
         lblPatternNote.TabIndex = 12;
         lblPatternNote.Text = "通常は * (すべて)。絞るときは *.img のように書きます。";
         //
+        // lblExclude
+        //
+        lblExclude.AutoSize = true;
+        lblExclude.Location = new Point(16, 298);
+        lblExclude.Name = "lblExclude";
+        lblExclude.Size = new Size(138, 15);
+        lblExclude.TabIndex = 13;
+        lblExclude.Text = "取得しないファイルの名前:";
+        //
+        // txtExclude
+        //
+        txtExclude.Location = new Point(160, 295);
+        txtExclude.Name = "txtExclude";
+        txtExclude.Size = new Size(160, 23);
+        txtExclude.TabIndex = 14;
+        //
+        // lblExcludeNote
+        //
+        lblExcludeNote.AutoSize = true;
+        lblExcludeNote.ForeColor = SystemColors.GrayText;
+        lblExcludeNote.Location = new Point(328, 298);
+        lblExcludeNote.Name = "lblExcludeNote";
+        lblExcludeNote.Size = new Size(300, 15);
+        lblExcludeNote.TabIndex = 15;
+        lblExcludeNote.Text = "通常は空欄。外すときは *.tmp のように書きます。";
+        //
         // chkFollowLinks
         //
         chkFollowLinks.AutoSize = true;
         chkFollowLinks.Checked = true;
         chkFollowLinks.CheckState = CheckState.Checked;
-        chkFollowLinks.Location = new Point(16, 295);
+        chkFollowLinks.Location = new Point(16, 326);
         chkFollowLinks.Name = "chkFollowLinks";
         chkFollowLinks.Size = new Size(420, 19);
-        chkFollowLinks.TabIndex = 13;
+        chkFollowLinks.TabIndex = 16;
         chkFollowLinks.Text = "シンボリックリンク (別の場所にあるファイルへの参照) も取得する";
         chkFollowLinks.UseVisualStyleBackColor = true;
         //
         // chkFollowFolderLinks
         //
         chkFollowFolderLinks.AutoSize = true;
-        chkFollowFolderLinks.Location = new Point(16, 346);
+        chkFollowFolderLinks.Location = new Point(16, 377);
         chkFollowFolderLinks.Name = "chkFollowFolderLinks";
         chkFollowFolderLinks.Size = new Size(420, 19);
-        chkFollowFolderLinks.TabIndex = 14;
+        chkFollowFolderLinks.TabIndex = 17;
         chkFollowFolderLinks.Text = "フォルダへのシンボリックリンク (別の場所にあるフォルダへの参照) の中も取得する";
         chkFollowFolderLinks.UseVisualStyleBackColor = true;
         //
         // chkSince
         //
         chkSince.AutoSize = true;
-        chkSince.Location = new Point(16, 397);
+        chkSince.Location = new Point(16, 428);
         chkSince.Name = "chkSince";
         chkSince.Size = new Size(260, 19);
-        chkSince.TabIndex = 15;
+        chkSince.TabIndex = 18;
         chkSince.Text = "指定した日時以降のファイルだけ取得する";
         chkSince.UseVisualStyleBackColor = true;
         chkSince.CheckedChanged += chkSince_CheckedChanged;
@@ -674,17 +706,17 @@ partial class SettingsForm
         dtpSince.CustomFormat = "yyyy/MM/dd HH:mm";
         dtpSince.Enabled = false;
         dtpSince.Format = DateTimePickerFormat.Custom;
-        dtpSince.Location = new Point(300, 394);
+        dtpSince.Location = new Point(300, 425);
         dtpSince.Name = "dtpSince";
         dtpSince.Size = new Size(150, 23);
-        dtpSince.TabIndex = 16;
+        dtpSince.TabIndex = 19;
         dtpSince.ValueChanged += dtpSince_ValueChanged;
         //
         // lblSinceNote
         //
         lblSinceNote.AutoSize = true;
         lblSinceNote.ForeColor = SystemColors.GrayText;
-        lblSinceNote.Location = new Point(34, 420);
+        lblSinceNote.Location = new Point(34, 451);
         lblSinceNote.MaximumSize = new Size(638, 0);
         lblSinceNote.Name = "lblSinceNote";
         lblSinceNote.Size = new Size(638, 15);
@@ -694,10 +726,10 @@ partial class SettingsForm
         //
         // btnTest
         //
-        btnTest.Location = new Point(16, 461);
+        btnTest.Location = new Point(16, 492);
         btnTest.Name = "btnTest";
         btnTest.Size = new Size(170, 30);
-        btnTest.TabIndex = 17;
+        btnTest.TabIndex = 20;
         btnTest.Text = "接続と保存先をテスト";
         btnTest.UseVisualStyleBackColor = true;
         btnTest.Click += btnTest_Click;
@@ -705,10 +737,10 @@ partial class SettingsForm
         // lblTestNote
         //
         lblTestNote.ForeColor = SystemColors.GrayText;
-        lblTestNote.Location = new Point(196, 460);
+        lblTestNote.Location = new Point(196, 491);
         lblTestNote.Name = "lblTestNote";
         lblTestNote.Size = new Size(476, 34);
-        lblTestNote.TabIndex = 18;
+        lblTestNote.TabIndex = 21;
         lblTestNote.Text = "いまの入力で、サーバーにつながるか、保存先に書けるかを確かめます (設定は保存しません)。";
         //
         // tabWatch
@@ -1213,7 +1245,7 @@ partial class SettingsForm
         //
         lblFollowLinksNote.AutoSize = true;
         lblFollowLinksNote.ForeColor = SystemColors.GrayText;
-        lblFollowLinksNote.Location = new Point(34, 316);
+        lblFollowLinksNote.Location = new Point(34, 347);
         lblFollowLinksNote.MaximumSize = new Size(638, 0);
         lblFollowLinksNote.Name = "lblFollowLinksNote";
         lblFollowLinksNote.Size = new Size(638, 15);
@@ -1225,7 +1257,7 @@ partial class SettingsForm
         //
         lblFollowFolderLinksNote.AutoSize = true;
         lblFollowFolderLinksNote.ForeColor = SystemColors.GrayText;
-        lblFollowFolderLinksNote.Location = new Point(34, 367);
+        lblFollowFolderLinksNote.Location = new Point(34, 398);
         lblFollowFolderLinksNote.MaximumSize = new Size(638, 0);
         lblFollowFolderLinksNote.Name = "lblFollowFolderLinksNote";
         lblFollowFolderLinksNote.Size = new Size(638, 15);
@@ -1306,7 +1338,7 @@ partial class SettingsForm
         // btnSave
         //
         btnSave.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
-        btnSave.Location = new Point(510, 586);
+        btnSave.Location = new Point(510, 617);
         btnSave.Name = "btnSave";
         btnSave.Size = new Size(96, 28);
         btnSave.TabIndex = 2;
@@ -1318,7 +1350,7 @@ partial class SettingsForm
         //
         btnCancel.DialogResult = DialogResult.Cancel;
         btnCancel.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
-        btnCancel.Location = new Point(612, 586);
+        btnCancel.Location = new Point(612, 617);
         btnCancel.Name = "btnCancel";
         btnCancel.Size = new Size(96, 28);
         btnCancel.TabIndex = 3;
@@ -1328,7 +1360,7 @@ partial class SettingsForm
         // btnManual
         //
         btnManual.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
-        btnManual.Location = new Point(12, 586);
+        btnManual.Location = new Point(12, 617);
         btnManual.Name = "btnManual";
         btnManual.Size = new Size(110, 28);
         btnManual.TabIndex = 4;
@@ -1347,7 +1379,7 @@ partial class SettingsForm
         AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
         CancelButton = btnCancel;
-        ClientSize = new Size(720, 626);
+        ClientSize = new Size(720, 657);
         Controls.Add(lblBanner);
         Controls.Add(tabControl);
         Controls.Add(btnSave);
@@ -1433,6 +1465,9 @@ partial class SettingsForm
     private Label lblPattern;
     private TextBox txtPattern;
     private Label lblPatternNote;
+    private Label lblExclude;
+    private TextBox txtExclude;
+    private Label lblExcludeNote;
     private CheckBox chkFollowLinks;
     private CheckBox chkFollowFolderLinks;
     private Button btnTest;

@@ -298,6 +298,23 @@ public sealed class ModifiedSinceSettingsTests : IDisposable
     }
 
     [Fact]
+    public void 取得しないファイルの名前があれば_まだありませんの知らせと詳細に_いまの条件として出す()
+    {
+        // 外すものがあると「すべてのファイル」ではないので、知らせの行に、いまの条件を添える (条件の間違いに気付けるように)。
+        var context = Context(null);
+        context = context with { Options = context.Options! with { ExcludePattern = "*.tmp;*.bak" } };
+        var view = StatusPresenter.Build(Watching(default(TrackerCounts) with { RemoteCountAtLastScan = 0 }), context, Now);
+        Assert.Equal(StatusHelp.NothingYet.Shown, view.Headline);
+        Assert.Contains("(いまの条件: [すべてのファイル (*.tmp;*.bak を除く)])", view.NoticeLine);
+        Assert.Contains("取得するファイル: すべてのファイル (*.tmp;*.bak を除く) / 監視間隔", view.Details);
+
+        // 外すものが無ければ、これまでどおり (条件は添えない)。
+        var plain = StatusPresenter.Build(Watching(default(TrackerCounts) with { RemoteCountAtLastScan = 0 }), Context(null), Now);
+        Assert.DoesNotContain("いまの条件", plain.NoticeLine);
+        Assert.Contains("取得するファイル: すべてのファイル / 監視間隔", plain.Details);
+    }
+
+    [Fact]
     public void 取得するものがあれば_日時の知らせは出さず_詳細にだけ件数を出す()
     {
         var since = new DateTime(2026, 11, 27, 0, 30, 0, DateTimeKind.Utc);

@@ -17,10 +17,10 @@ public sealed class RemoteFolderBrowsingTests
         private const BindingFlags Fields = BindingFlags.Instance | BindingFlags.NonPublic;
         private readonly ISftpSession _session;
 
-        public Screen(string pattern = "*.img", bool followSymlinks = true)
+        public Screen(string pattern = "*.img", bool followSymlinks = true, string? exclude = null)
         {
             var options = new ConnectionSettings { Host = "fake", UserName = "u" };
-            Dialog = new RemoteFolderDialog(Remote, options, "/first", pattern, followSymlinks);
+            Dialog = new RemoteFolderDialog(Remote, options, "/first", pattern, followSymlinks, exclude);
             _session = Remote.Create(options);
             _session.ConnectAsync(default).GetAwaiter().GetResult();
             Dialog.UseSession(_session);
@@ -76,9 +76,9 @@ public sealed class RemoteFolderBrowsingTests
         }
     }
 
-    private static void OnScreen(Action<Screen> body, string pattern = "*.img", bool followSymlinks = true) => Sta.Run(() =>
+    private static void OnScreen(Action<Screen> body, string pattern = "*.img", bool followSymlinks = true, string? exclude = null) => Sta.Run(() =>
     {
-        using var screen = new Screen(pattern, followSymlinks);
+        using var screen = new Screen(pattern, followSymlinks, exclude);
         body(screen);
     });
 
@@ -362,6 +362,44 @@ public sealed class RemoteFolderBrowsingTests
         Assert.DoesNotContain("取得の対象 [", screen.Status);
         Assert.Equal(string.Empty, screen.Notice);
     }, pattern: "*");
+
+    [Fact]
+    public void 取得しないファイルの名前があれば_合うファイルを対象外と見せ_数え方に添える() => OnScreen(screen =>
+    {
+        screen.Remote.Put("run.tmp", [1]);
+        screen.Remote.Put("data_000001.img", [1, 2]);
+        screen.Remote.Put("scratch.tmp", [], kind: RemoteEntryKind.Directory); // フォルダは外さない
+        screen.Go("/xustrg0/2026A8001");
+        var rows = screen.List.Items.Cast<ListViewItem>().ToDictionary(i => i.Text);
+        Assert.Equal("対象外のファイル", rows["run.tmp"].SubItems[1].Text);
+        Assert.Equal("取得の対象", rows["data_000001.img"].SubItems[1].Text);
+        Assert.Equal("フォルダ", rows["scratch.tmp"].SubItems[1].Text);
+        Assert.Contains("サブフォルダ 1 個 / ファイル 2 個 (うち、取得の対象 [すべてのファイル (*.tmp を除く)] は 1 個", screen.Status);
+        Assert.Equal(string.Empty, screen.Notice); // すべてのファイルを取るときと同じく、空のフォルダの知らせはしない
+    }, pattern: "*", exclude: "*.tmp");
+
+    [Fact]
+    public void 取得しないファイルの名前で_どのファイルも外れるフォルダは_知らせ_確かめてから選ぶ() => OnScreen(screen =>
+    {
+        screen.Remote.Put("a.tmp", [1]);
+        screen.Remote.Put("b.TMP", [2]);
+        screen.Go("/xustrg0/2026A8001");
+        Assert.Contains("取得の対象 [すべてのファイル (*.tmp を除く)] のファイルも、中のフォルダも、まだありません", screen.Notice);
+        var asked = 0;
+        Assert.False(screen.Choose(_ => { asked++; return false; }));
+        Assert.Equal(1, asked);
+    }, pattern: "*", exclude: "*.tmp");
+
+    [Fact]
+    public void 取得しないファイルの名前があっても_空のフォルダは知らせずに選べる() => OnScreen(screen =>
+    {
+        // 実験の前の、まだ空の実験のフォルダを選ぶのは、ふつうの使い方 (除外が無いときと同じ)。
+        screen.Go("/xustrg0/2026A8001");
+        Assert.Equal(string.Empty, screen.Notice);
+        var asked = 0;
+        Assert.True(screen.Choose(_ => { asked++; return false; }));
+        Assert.Equal(0, asked);
+    }, pattern: "*", exclude: "*.tmp");
 
     [Fact]
     public void 中がリンクだけのフォルダは_取得するものが無いと知らせ_確かめてから選ぶ() => OnScreen(screen =>

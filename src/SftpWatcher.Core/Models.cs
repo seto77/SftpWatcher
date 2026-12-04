@@ -285,6 +285,12 @@ public sealed record WatchOptions
     public string FilePattern { get; init; } = FileNameFilter.AllFiles;
 
     /// <summary>
+    /// 取得しないファイルのワイルドカード (<see cref="FilePattern"/> と同じ書き方。<c>;</c> 区切りで複数)。空なら外すものは無い (既定)。
+    /// ファイルの名前だけを照合し、フォルダは外さない。外したファイルは、監視もしない (一覧に無いものとして扱う)。2026-12-04 作者の依頼。
+    /// </summary>
+    public string ExcludePattern { get; init; } = string.Empty;
+
+    /// <summary>
     /// 指定すると、サーバー側の更新日時がこの日時 (協定世界時) と同じか後のファイルだけを取得する。null なら全部を取得する (既定)。
     /// 2026-11-27 の作者の依頼 (「指定した日付時刻以降のファイルのみをコピーする」)。
     /// </summary>

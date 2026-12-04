@@ -234,6 +234,9 @@ public partial class SettingsForm : Form
         toolTip.SetToolTip(txtPattern, "取得するファイルの名前の条件です。* だけなら、すべてのファイルを取得します。\r\n"
             + "一部だけを取得するときは、*.img (名前が .img で終わるファイル) のように書きます。* は「どんな文字でも」を表します。\r\n"
             + "; で区切って複数指定できます (例: *.img;*.tif)。空欄にすると * (すべて) になります。");
+        toolTip.SetToolTip(txtExclude, "取得しないファイルの名前の条件です。空欄なら、外すファイルはありません。\r\n"
+            + "書き方は上の欄と同じです。* は「どんな文字でも」、? は「どれか 1 文字」を表します。; で区切って複数指定できます (例: *.tmp;*.bak)。\r\n"
+            + "この欄に合うファイルは、上の欄に合っていても取得しません (監視もしません)。フォルダの名前では外しません。取得済みのファイルは、保存先に残ります。");
         toolTip.SetToolTip(chkFollowLinks, "サーバー側のフォルダの中身がシンボリックリンク (別の場所にあるファイルへの参照) のときに有効にします。\r\nリンクの先のファイルを、リンクの名前で保存します。\r\nリンクの先の大きさと更新日時は 1 件ずつ問い合わせる必要があるので、まだ取得していないリンクの数だけ問い合わせが増えます。");
         toolTip.SetToolTip(chkFollowFolderLinks, "サーバー側のフォルダの中に、別の場所にあるフォルダへの参照 (シンボリックリンク) があるとき、その中のファイルも取得します。\r\n"
             + "保存先には、リンクと同じ名前のフォルダを作って、その中に保存します。\r\n"
@@ -304,6 +307,7 @@ public partial class SettingsForm : Form
         txtLocal.Text = s.LocalDirectory;
         chkSubfolder.Checked = s.LocalSubfolder;
         txtPattern.Text = s.FilePattern;
+        txtExclude.Text = s.ExcludePattern;
         chkFollowLinks.Checked = s.FollowSymlinks;
         chkFollowFolderLinks.Checked = s.FollowFolderLinks;
         chkSince.Checked = s.ModifiedSinceUtc is not null;
@@ -415,6 +419,7 @@ public partial class SettingsForm : Form
         s.LocalDirectory = txtLocal.Text.Trim();
         s.LocalSubfolder = chkSubfolder.Checked;
         s.FilePattern = txtPattern.Text.Trim();
+        s.ExcludePattern = txtExclude.Text.Trim();
         s.FollowSymlinks = chkFollowLinks.Checked;
         s.FollowFolderLinks = chkFollowFolderLinks.Checked;
         s.ModifiedSinceUtc = SinceToSave();
@@ -1021,6 +1026,7 @@ public partial class SettingsForm : Form
             SettingsField.RemotePath => (tabFolders, txtRemote),
             SettingsField.LocalDirectory => (tabFolders, txtLocal),
             SettingsField.FilePattern => (tabFolders, txtPattern),
+            SettingsField.ExcludePattern => (tabFolders, txtExclude),
             SettingsField.ExpectedSize => (tabWatch, cmbExpected),
             SettingsField.Transfer => (tabWatch, numConcurrency),
             SettingsField.Viewer => (tabDisplay, txtViewer),
@@ -1217,7 +1223,7 @@ public partial class SettingsForm : Form
             // 対象の数え方を監視の本体とそろえるため、ファイル名の条件と、リンクを取得するかどうかも渡す。
             var start = txtRemote.Text.Trim();
             _log.Info($"利用者の操作: [サーバーを参照] ({trusted.Identity}、初めのフォルダ {(start.Length == 0 ? "(空欄)" : start)})");
-            using var dialog = new RemoteFolderDialog(_factory, trusted, start, SettingsRules.NormalizePattern(txtPattern.Text), chkFollowLinks.Checked);
+            using var dialog = new RemoteFolderDialog(_factory, trusted, start, SettingsRules.NormalizePattern(txtPattern.Text), chkFollowLinks.Checked, SettingsRules.NormalizeExclude(txtExclude.Text));
             if (dialog.ShowDialog(this) == DialogResult.OK && dialog.SelectedPath is { Length: > 0 } selected)
             {
                 _log.Info($"サーバーの参照で、フォルダを選びました: {selected}");

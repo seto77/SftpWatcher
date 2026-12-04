@@ -60,8 +60,9 @@ static int Help()
           sync --dir <リモートディレクトリ> --local <保存先> [--concurrency 1] [--connections 1] [--depth 64]
                [--pattern *.img] [--interval 5] [--stability 2] [--scans 5] [--verbose] [--newest-first]
                [--sharing auto|separate|single] [--resume-after <秒>] [--answer-timeout <秒>] [--connect-timeout <秒>]
-               [--prompts-file <覚えた質問文の一覧を保存するファイル>] [--min-free <バイト>] [--read-ahead 8]
+               [--prompts-file <覚えた質問文の一覧を保存するファイル>] [--min-free <バイト>] [--read-ahead 32] [--exclude *.tmp]
               --read-ahead: サブフォルダの中を同時に読む数 (既定 32。1 で 1 つずつ読む)。live でも使える。
+              --exclude: 取得しないファイルの名前 (--pattern と同じ書き方。既定は外さない)。live でも使える。
               --min-free: 保存先に残す空き (既定 0 = 歯止めなし。アプリ本体の既定は 512 MiB)。live でも使える。
               認証の質問 (ワンタイムコードなど) には、環境変数 SFTPW_ANSWERS の答えで応じる
               (「質問文の一部=>答え」を ;; 区切りで。=1> は 1 回だけ、=wait>秒 は答えずに待つ)。
@@ -434,6 +435,8 @@ static WatchOptions BuildOptions(Args a, ConnectionSettings connection) => new()
     Source = new DestinationSource(a.Require("user"), a.Require("host"), a.Int("port", 22), a.Require("dir").TrimEnd('/')),
     LocalDirectory = Path.GetFullPath(a.Require("local")),
     FilePattern = a.Get("pattern") ?? "*.img",
+    // 取得しないファイルの名前 (アプリの「取得しないファイルの名前」と同じ書き方。既定は外さない)。
+    ExcludePattern = a.Get("exclude") ?? string.Empty,
     ScanInterval = TimeSpan.FromSeconds(a.Double("interval", 5)),
     StabilityInterval = TimeSpan.FromSeconds(a.Double("stability", 2)),
     ExpectedFileSize = a.Get("expected-size") is { } size ? long.Parse(size, CultureInfo.InvariantCulture) : null,

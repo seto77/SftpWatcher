@@ -188,6 +188,53 @@ public sealed class RunRecordTests : IDisposable
         var target = Reload().LastRun!.Target;
         Assert.True(target.AutoRefetchChanged);
         Assert.True(target.ApplyTo(new AppSettings { AutoRefetchChanged = false }).AutoRefetchChanged);
+
+        // 取得しないファイルの名前の項目も無い (0.3.3 まで)。外すものは無いとして読み、いまの既定の設定と同じ Run とみなす。
+        Assert.Equal(string.Empty, target.ExcludePattern);
+        Assert.DoesNotContain(target.Differences(RunTarget.FromSettings(target.ApplyTo(new AppSettings()))), d => d.Label == "取得しないファイルの名前");
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("\"\"")]
+    public void 取得しないファイルの名前が空や_null_の記録は_外すものが無いとして読む(string value)
+    {
+        File.WriteAllText(RecordFile, $$"""
+            { "FormatVersion": 1, "Generation": 3, "LastRun": { "RunId": "old", "State": "Running",
+              "Target": { "UserName": "u", "Host": "h", "Port": 22, "RemoteDirectory": "/data/run1", "LocalDirectory": "D:\\Data\\run1", "FilePattern": "*", "ExcludePattern": {{value}} } } }
+            """);
+        var target = Reload().LastRun!.Target;
+        Assert.Equal(string.Empty, target.ExcludePattern);
+        Assert.Equal("*.tmp", target.ApplyTo(new AppSettings { ExcludePattern = "*.tmp" }).ExcludePattern); // 再開では、いまの設定の値
+    }
+
+    [Fact]
+    public void 取得しないファイルの名前は記録するが_変えても同じ_Run_で_再開ではいまの設定の値を使う()
+    {
+        // 「要確認」に出ているファイルを、止めて除外に足し、同じ Run のまま再開できるように (2026-12-04 作者の依頼)。
+        var settings = Settings();
+        settings.ExcludePattern = " *.tmp;*.bak ";
+        var target = RunTarget.FromSettings(settings);
+        Assert.Equal("*.tmp;*.bak", target.ExcludePattern);
+
+        var store = new RunRecordStore(RecordFile);
+        store.Load();
+        store.BeginRun(target, T0);
+        Assert.True(store.Flush(Wait));
+        var reloaded = Reload().LastRun!.Target;
+        Assert.Equal("*.tmp;*.bak", reloaded.ExcludePattern);
+
+        // 除外を変えても、別の Run とはみなさない (再開の確かめを出さない)。
+        Assert.Empty(reloaded.Differences(Target()));
+        Assert.True(reloaded.SameRunAs(Target()));
+
+        // 再開のときは、記録の値ではなく、いまの設定の値を使う (外すものを足したのに、再開で戻らない)。
+        var current = Settings();
+        current.ExcludePattern = "*.log";
+        var resumed = reloaded.ApplyTo(current);
+        Assert.Equal("*.log", resumed.ExcludePattern);
+        Assert.Equal("*.log", SettingsRules.BuildOptions(resumed, SettingsRules.BuildConnection(resumed, "pw", string.Empty, null)).ExcludePattern);
+        Assert.Equal(string.Empty, reloaded.ApplyTo(Settings()).ExcludePattern);
     }
 
     [Fact]
