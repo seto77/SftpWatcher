@@ -1282,6 +1282,38 @@ public sealed class FolderSkipTests : IDisposable
         Assert.Equal((0, (string?)null), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
     }
 
+    [Fact]
+    public async Task 親のフォルダが読めなくなっても_続けて接続が切れた子のフォルダは_間を空けたまま数え続ける()
+    {
+        // 実験のフォルダ A の下の Run のフォルダ A/100001 が、順繰りの読み直しのたびに接続を切る (2 回で間を空ける)。その後、A が読めなくなる。
+        // A/100001 が見えないからといって切れた記録を捨てると、間を空けるのが外れ、その下へ個別の問い合わせが出て、また切れる (codex2 m3 B)。
+        _remote.Put("A/100001/only1.img", 100);
+        _remote.Put("A/100002/a.img", 100);
+        var rig = await CreateAsync();
+        await Fetch(rig, 2);
+        await Settle(rig);
+
+        var hang = true;
+        _remote.ListingEntries = entries => hang && entries.Any(e => e.Name == "only1.img") ? throw new SftpConnectionLostException("応答がありません") : entries;
+        Assert.Equal(1, await ScansCountingDrops(rig, rig.Monitor.FolderSkip.SweepPeriod));
+        Assert.Equal(1, await ScansCountingDrops(rig, rig.Monitor.FolderSkip.SweepPeriod));
+        Assert.Equal(["A/100001"], rig.Tracker.HeldFolders);
+
+        _remote.SetFolderUnreadable("A", true);
+        _time.Advance(TimeSpan.FromSeconds(5));
+        await Scan(rig);
+        Assert.Equal(["A/100001"], rig.Tracker.HeldFolders);
+        Assert.Equal(2, rig.Monitor.UnreadableFolders); // A と、間を空けている A/100001
+
+        // A を読めるようになり、A/100001 も読めるようになれば、外れる。
+        _remote.SetFolderUnreadable("A", false);
+        hang = false;
+        _time.Advance(rig.Monitor.FolderSkip.SweepPeriod);
+        await Scan(rig);
+        Assert.Empty(rig.Tracker.HeldFolders);
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
+    }
+
     /// <summary>時間を進めて、走査を 2 回 (1 回目で接続が切れても続けて) 行い、接続の切れた回数を返す。</summary>
     private async Task<int> ScansCountingDrops(Rig rig, TimeSpan advance)
     {

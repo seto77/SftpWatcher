@@ -157,6 +157,9 @@ public sealed class FolderLinkCheckTests : IDisposable
         Assert.Equal(1, TargetLookupsOf("bad000"));
         Assert.Equal(0, TargetLookupsOf("bad256"));
 
+        // 確かめられなかったリンクは、読めないフォルダに数える。まだ確かめていないもの (順番待ち) は数えない。
+        Assert.Equal(256, rig.Monitor.UnreadableFolders);
+
         // 15 分後 (どのリンクも、確かめ直しの時刻が来ている)。まだ確かめていないリンクが先。
         _time.Advance(TimeSpan.FromMinutes(15));
         await Scan(rig);
@@ -164,11 +167,15 @@ public sealed class FolderLinkCheckTests : IDisposable
         Assert.Equal(1, TargetLookupsOf("bad256"));
         Assert.Equal(0, _remote.ListingsOf("zzz"));
 
+        // 前に確かめられなかった 256 個は、順番を待つ間も数え続ける (順番が回らない間に、警告が消えないように。codex2 m3 B)。
+        Assert.Equal(512, rig.Monitor.UnreadableFolders);
+
         // その次の走査で、残り (88 個と zzz) に順番が回る。
         _time.Advance(TimeSpan.FromMinutes(15));
         await Scan(rig);
         Assert.Equal(1, TargetLookupsOf("bad599"));
         Assert.Equal(1, _remote.ListingsOf("zzz"));
+        Assert.Equal(600, rig.Monitor.UnreadableFolders); // 中へ入った zzz は数えない
         await Fetch(rig, 1);
         AssertFetchedFrom("zzz/b.img", Elsewhere + "/run7/b.img", 110);
     }
@@ -190,6 +197,7 @@ public sealed class FolderLinkCheckTests : IDisposable
             await Scan(rig);
             Assert.Equal(0, _remote.ListingsOf("latest"));
             Assert.Equal(1, rig.Tracker.GetCounts().Pending); // 中の取得待ちは、消えたとはみなさない
+            Assert.Equal((1, "latest"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample)); // 小窓に出し続ける (codex2 m2 B)
         }
 
         Assert.Equal(1, Logged("リンクの先の種別を、サーバーが答えませんでした"));
@@ -199,6 +207,7 @@ public sealed class FolderLinkCheckTests : IDisposable
         _time.Advance(TimeSpan.FromMinutes(1));
         await Scan(rig);
         Assert.Equal(1, _remote.ListingsOf("latest"));
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
         await Fetch(rig, 1);
         AssertFetchedFrom("latest/b.img", Elsewhere + "/run7/b.img", 110);
     }
@@ -268,6 +277,36 @@ public sealed class FolderLinkCheckTests : IDisposable
 
         Assert.Equal(0, rig.Tracker.GetCounts().Pending);
         Assert.False(File.Exists(Local("latest/sub/e.img")));
+    }
+
+    [Fact]
+    public async Task 種別を省くサーバーで_リンクの先の下の_前にフォルダと確かめた項目を確かめられない間は_読めないフォルダに数える()
+    {
+        // リンクの先の下のフォルダ sub は、LSTAT でフォルダと確かめて中を読んだ。その後、LSTAT でも種別が分からなくなる。
+        // リンクの先の下では、開いて確かめないので、中に画像が増えても取得できない。数えないと、緑のまま気付かない (codex2 m3 B)。
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+        _remote.Put(Elsewhere + "/run7/sub/d.img", 100);
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        var rig = await CreateAsync();
+        await Fetch(rig, 1);
+        AssertFetchedFrom("latest/sub/d.img", Elsewhere + "/run7/sub/d.img", 100);
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
+
+        _remote.FolderAttributesUnknown = true;
+        _remote.Put(Elsewhere + "/run7/sub/e.img", 90);
+        for (var i = 0; i < 2; i++)
+        {
+            await Scan(rig);
+            Assert.Equal(0, _remote.ListingsOf("latest/sub"));
+            Assert.Equal((1, "latest/sub"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
+        }
+
+        // 確かめられるようになれば、中へ入って取得し、数から外れる。
+        _remote.FolderAttributesUnknown = false;
+        await Fetch(rig, 2);
+        AssertFetchedFrom("latest/sub/e.img", Elsewhere + "/run7/sub/e.img", 90);
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
     }
 
     [Fact]

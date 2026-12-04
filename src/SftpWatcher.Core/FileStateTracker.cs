@@ -3830,6 +3830,9 @@ public sealed partial class FileStateTracker
     /// </summary>
     internal void SetHeldFolders(string[] folders) => _heldFolders = folders;
 
+    /// <summary>いま間を空けているサブフォルダ (試験で確かめる)。</summary>
+    internal IReadOnlyList<string> HeldFolders => _heldFolders;
+
     /// <summary>安定待ちのうち、間を空けているフォルダの下の名前の件数 (先を読めないリンクは、別に数えているので除く)。</summary>
     private int CountHeldStabilizing(string[] held)
     {
@@ -3850,7 +3853,8 @@ public sealed partial class FileStateTracker
         return count;
     }
 
-    private static bool IsUnderAny(string name, string[] folders)
+    /// <summary>名前が、どれかのフォルダの下にあるか (フォルダそのものは含まない)。</summary>
+    internal static bool IsUnderAny(string name, string[] folders)
     {
         foreach (var folder in folders)
         {

@@ -411,7 +411,8 @@ internal sealed partial class RemoteMonitor
         /// <summary>
         /// <see cref="Unsure"/> のうち、確かめられなかったのではないもの: 1 回の走査で確かめる数の上限のための順番待ち (次の走査で確かめる) と、
         /// リンクの先の下で、サーバーが LSTAT でも種別を答えない項目 (ファイルのことが多い)。画面の「読めないフォルダ」
-        /// (<see cref="UnreadableFolders"/>) に数えない (codex2 m2)。
+        /// (<see cref="UnreadableFolders"/>) に数えない (codex2 m2)。前に確かめられなかったもの・前にフォルダと確かめたものは、ここに入れない
+        /// (確かめ直せるまで数え続ける。m3)。
         /// </summary>
         public List<string> Uncounted { get; } = [];
 
@@ -726,9 +727,13 @@ internal sealed partial class RemoteMonitor
             }
             else
             {
-                // 順番待ち (残りは次の走査で)。読めないフォルダには数えない。
+                // 順番待ち (残りは次の走査で)。読めないフォルダには数えない。ただし、前に確かめられなかったリンクは、確かめ直せるまで数え続ける
+                // (順番が回らない間に、警告が消えないように。codex2 m3 B)。
                 walk.Unsure.Add(item.Folder);
-                walk.Uncounted.Add(item.Folder);
+                if (!_linkChecks.TryGetValue(item.Folder, out var check) || check.Verdict != LinkVerdict.Unverified)
+                {
+                    walk.Uncounted.Add(item.Folder);
+                }
             }
         }
     }
@@ -1130,9 +1135,13 @@ internal sealed partial class RemoteMonitor
                 {
                     if (walk.Probes >= MaxFolderProbes)
                     {
-                        // 順番待ち。読めないフォルダには数えない。
+                        // 順番待ち。読めないフォルダには数えない。ただし、前に確かめられなかった項目は、確かめ直せるまで数え続ける (codex2 m3 B)。
                         walk.Unsure.Add(item.Folder);
-                        walk.Uncounted.Add(item.Folder);
+                        if (!_unsureFolders.ContainsKey(item.Folder))
+                        {
+                            walk.Uncounted.Add(item.Folder);
+                        }
+
                         continue;
                     }
 
@@ -1169,8 +1178,13 @@ internal sealed partial class RemoteMonitor
                 {
                     // LSTAT でも種別が分からない。リンクの先の下では、フォルダとして開いて確かめない (リンクなら、その先へ入ってしまう)。
                     // サーバーが答えないだけで、ファイルのことが多い。読めないフォルダには数えない (数えると、黄色が消えなくなる)。
+                    // ただし、前にフォルダと確かめた項目は数える (中へ入れないまま、緑に戻らないように。codex2 m3 B)。
                     walk.Unsure.Add(item.Folder);
-                    walk.Uncounted.Add(item.Folder);
+                    if (!_knownFolders.Contains(item.Folder))
+                    {
+                        walk.Uncounted.Add(item.Folder);
+                    }
+
                     continue;
                 }
 

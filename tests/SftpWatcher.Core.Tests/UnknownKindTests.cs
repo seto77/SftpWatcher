@@ -87,6 +87,40 @@ public sealed class UnknownKindTests : IDisposable
     }
 
     [Fact]
+    public async Task 前に確かめられなかった項目は_確かめる順番を待つ間も_読めないフォルダに数え続ける()
+    {
+        // 種別を返さない機器で、LSTAT が権限で失敗する項目が、1 回の走査で確かめる上限 (256 個) より多い (300 個)。
+        // 確かめ直しの時刻が来た後、上限のために順番を待つ間も、前に失敗した項目は数え続ける (警告が消えたり出たりしないように。codex2 m3 B)。
+        var remote = new FakeRemote { Root = "/data/run1", FolderKind = RemoteEntryKind.Unknown };
+        for (var i = 0; i < 300; i++)
+        {
+            var name = $"0000_{i:D3}";
+            remote.Put(name, FakeRemote.ContentFor(name, 10), T0, RemoteEntryKind.Unknown);
+            remote.SetAttributesUnreadable(name, true);
+        }
+
+        var options = Options();
+        var (_, monitor) = Create(options);
+        var session = remote.Create(options.Connection);
+        await session.ConnectAsync(default);
+
+        // 1 回目: 256 個を確かめて失敗。残りの 44 個は、まだ確かめていない (順番待ち) ので数えない。
+        await monitor.ScanOnceAsync(session, default);
+        Assert.Equal(256, monitor.UnreadableFolders);
+
+        // 2 回目 (10 秒後): 失敗した 256 個は確かめ直すまで数え続け、残りの 44 個を確かめて失敗する。
+        _time.Advance(TimeSpan.FromSeconds(10));
+        await monitor.ScanOnceAsync(session, default);
+        Assert.Equal(300, monitor.UnreadableFolders);
+
+        // 3 回目 (2 分後。全部の確かめ直しの時刻が来ている): 256 個を確かめ直し、44 個は順番を待つ。前に失敗したので、数え続ける。
+        _time.Advance(TimeSpan.FromMinutes(2));
+        await monitor.ScanOnceAsync(session, default);
+        Assert.Equal(300, monitor.UnreadableFolders);
+        Assert.Equal(1, _log.Entries.Count(e => e.Level == LogLevel.Warning && e.Message.Contains("フォルダか確かめられませんでした", StringComparison.Ordinal)));
+    }
+
+    [Fact]
     public async Task 一覧が種別を省いても_LSTATで通常ファイルと分かれば取得する()
     {
         HideKindsInListing();

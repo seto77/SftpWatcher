@@ -820,11 +820,18 @@ internal sealed partial class RemoteMonitor
         SkippedFolders = walk.Skipped.Count;
         if (_folderDrops.Count > 0)
         {
-            // 続けて接続が切れたフォルダのうち、もう無いもの。
+            // 続けて接続が切れたフォルダのうち、もう無いもの。親を読めなかった (読めない・上限で入らない・確かめられない) ために
+            // 見えなかったものは残す: 間を空けているのを外すと、その下へ個別の問い合わせ (取り直しの見本読みなど) が出て、
+            // また接続が切れる (codex2 m3 B)。親を読めて、見えなくなったと分かったものだけ捨てる。
             var seen = new HashSet<string>(walk.Seen, StringComparer.Ordinal);
+            string[]? unread = null;
             foreach (var folder in _folderDrops.Keys.Where(folder => !seen.Contains(folder)).ToList())
             {
-                _folderDrops.Remove(folder);
+                unread ??= [.. walk.Unreadable, .. walk.NotEntered, .. walk.Unsure, .. walk.TooDeep];
+                if (!FileStateTracker.IsUnderAny(folder, unread))
+                {
+                    _folderDrops.Remove(folder);
+                }
             }
 
             PublishHeldFolders();

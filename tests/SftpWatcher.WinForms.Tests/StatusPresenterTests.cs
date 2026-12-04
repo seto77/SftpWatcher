@@ -1233,6 +1233,13 @@ public sealed class StatusPresenterTests
         Assert.DoesNotContain(nothing.Notices, n => n.Contains(StatusHelp.NothingYet.What, StringComparison.Ordinal));
         Assert.StartsWith("サーバー側のフォルダ 1 個 (100001)", nothing.NoticeLine, StringComparison.Ordinal);
 
+        // 設定で対象外にしたリンクがあっても、読めないフォルダを先に言う。その中にファイルがあるかもしれないので、「ほかに、」とは言わない (codex2 m3 B)。
+        var links = Build(Healthy() with { Counts = default(TrackerCounts), UnreadableFolders = 1, UnreadableFolderExample = "100001", SkippedSymlinks = 3 });
+        Assert.Equal((StatusKind.Waiting, "待機　読めないフォルダ 1 個"), (links.Kind, links.Headline));
+        Assert.StartsWith("サーバー側のフォルダ 1 個 (100001)", links.Notices[0], StringComparison.Ordinal);
+        Assert.StartsWith("名前の合うシンボリックリンク 3 件は", links.Notices[1], StringComparison.Ordinal);
+        Assert.DoesNotContain(links.Notices, n => n.Contains("ほかに、", StringComparison.Ordinal));
+
         // 人の操作が要るもの (転送待ちが増え続ける) は、見出しでも知らせの並びでも、こちらより先に出す。
         var behind = Build(Healthy() with { UnreadableFolders = 1, UnreadableFolderExample = "100006", Backlog = Behind() });
         Assert.Equal(StatusKind.Attention, behind.Kind);

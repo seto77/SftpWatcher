@@ -844,8 +844,8 @@ public static class StatusPresenter
             // Run が始まる前のフォルダを先に指定しておく使い方があるので「要対応」にはしないが、緑の「監視中」のままにもしない。
             // 原因が分かっているときは、それと件数を先に言う (名前の合うものはあるのに、リンクなので取得していない)。
             return (StatusKind.Waiting,
-                s.SkippedSymlinks > 0 ? $"待機　リンク {s.SkippedSymlinks:N0} 件は設定で対象外"
-                : s.UnreadableFolders > 0 ? UnreadableHeadline(s)
+                s.UnreadableFolders > 0 ? UnreadableHeadline(s)
+                : s.SkippedSymlinks > 0 ? $"待機　リンク {s.SkippedSymlinks:N0} 件は設定で対象外"
                 : s.UnresolvedSymlinks > 0 ? $"待機　{s.UnresolvedSymlinks:N0} 件のリンク先を読めません"
                 : "待機　対象のファイルがまだありません");
         }
@@ -1184,17 +1184,32 @@ public static class StatusPresenter
                 var pattern = filter.Description;
                 var all = filter.TakesEverything;
                 var noOthers = all ? "ほかに、ファイルはありません。" : $"ほかに、対象 [{pattern}] のファイルはありません。";
-                notices.Add(s.SkippedSymlinks > 0
-                    ? new AppNotice(StatusHelp.Join($"名前の合うシンボリックリンク {s.SkippedSymlinks:N0} 件は、設定で取得しないことにしているので、対象外です。", "取得するには、[設定] の「取得元と保存先」で「シンボリックリンクも取得する」を有効にしてください。", noOthers), Warning: true)
-                    : s.UnreadableFolders > 0
-                        // 中を読めないフォルダがある。見出しと同じに、それを先に言う (「まだ 1 件もありません」だけを言わない。codex2 m2 B)。
-                        ? UnreadableNotice(s, noOthers)
+
+                // 中を読めないフォルダがあれば、見出しと同じに、それを先頭に言う (「まだ 1 件もありません」・リンクの知らせより先に。codex2 m2・m3 B)。
+                // その中にファイルがあるかもしれないので、ほかの知らせでは「ほかに、ファイルはありません」と言わない。
+                var unreadable = s.UnreadableFolders > 0;
+                var others = unreadable ? null : noOthers;
+                var reason = s.SkippedSymlinks > 0
+                    ? new AppNotice(StatusHelp.Join($"名前の合うシンボリックリンク {s.SkippedSymlinks:N0} 件は、設定で取得しないことにしているので、対象外です。", "取得するには、[設定] の「取得元と保存先」で「シンボリックリンクも取得する」を有効にしてください。", others), Warning: true)
                     : c.OlderThanSince > 0 && context.Options?.ModifiedSinceUtc is { } since
                         // 名前の合うファイルはあるが、どれも「指定した日時以降だけ取得する」の日時より前。見出しは「まだありません」のまま、理由をここで言う。
                         ? new AppNotice(StatusHelp.Join(StatusHelp.OlderThanSinceWhat(since, c.OlderThanSince), StatusHelp.OlderThanSince.Action), Warning: false)
                     : s.UnresolvedSymlinks > 0
-                        ? new AppNotice(StatusHelp.Join($"名前の合うシンボリックリンク {s.UnresolvedSymlinks:N0} 件は、リンクの先を読めないので取得できません (リンク切れなど)。", noOthers), Warning: true)
-                        : new AppNotice(StatusHelp.Join(StatusHelp.NothingYet.What, all ? StatusHelp.NothingYet.Action : $"{StatusHelp.NothingYet.Action} (いまの条件: [{pattern}])"), Warning: false));
+                        ? new AppNotice(StatusHelp.Join($"名前の合うシンボリックリンク {s.UnresolvedSymlinks:N0} 件は、リンクの先を読めないので取得できません (リンク切れなど)。", others), Warning: true)
+                        : null;
+                if (unreadable)
+                {
+                    notices.Add(UnreadableNotice(s, reason is null ? noOthers : null));
+                }
+
+                if (reason is not null)
+                {
+                    notices.Add(reason);
+                }
+                else if (!unreadable)
+                {
+                    notices.Add(new AppNotice(StatusHelp.Join(StatusHelp.NothingYet.What, all ? StatusHelp.NothingYet.Action : $"{StatusHelp.NothingYet.Action} (いまの条件: [{pattern}])"), Warning: false));
+                }
             }
 
             // 監視開始後に現れた画像が、転送待ちで 1 分を超えて待っている。追い付き中か、増え続けているかは、Core の見立てで言い分ける
