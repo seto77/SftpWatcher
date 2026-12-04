@@ -131,6 +131,9 @@ public sealed record WatcherStatus
     /// <summary><see cref="UnreadableFolders"/> のうち 1 つ (取得元からの相対パス)。無ければ null。</summary>
     public string? UnreadableFolderExample { get; init; }
 
+    /// <summary><see cref="UnreadableFolders"/> のうち、名前順で最後の数個の、名前と理由 (「100006: 読む権限がありません …」)。</summary>
+    public IReadOnlyList<string> UnreadableFolderReasons { get; init; } = [];
+
     /// <summary>直近の走査で、対象の名前に合ったシンボリックリンクの件数 (取得の対象にしたもの)。</summary>
     public int Symlinks { get; init; }
 
@@ -1992,6 +1995,7 @@ public sealed class WatcherController : IAsyncDisposable
             UnknownEntries = view.UnknownEntries,
             UnreadableFolders = view.UnreadableFolders,
             UnreadableFolderExample = view.UnreadableFolderExample,
+            UnreadableFolderReasons = view.UnreadableFolderReasons,
             Symlinks = view.Symlinks,
             UnresolvedSymlinks = view.UnresolvedSymlinks,
             UnverifiedCompletedLinks = view.UnverifiedCompletedLinks,
@@ -2262,6 +2266,8 @@ public sealed class WatcherController : IAsyncDisposable
 
         public string? UnreadableFolderExample { get; init; }
 
+        public IReadOnlyList<string> UnreadableFolderReasons { get; init; } = [];
+
         public int Symlinks { get; init; }
 
         public int UnresolvedSymlinks { get; init; }
@@ -2334,6 +2340,7 @@ public sealed class WatcherController : IAsyncDisposable
             UnknownEntries = monitor?.UnknownEntries ?? 0,
             UnreadableFolders = monitor?.UnreadableFolders ?? 0,
             UnreadableFolderExample = monitor?.UnreadableFolderExample,
+            UnreadableFolderReasons = monitor?.UnreadableFolderReasons ?? [],
             Symlinks = monitor?.Symlinks ?? 0,
             UnresolvedSymlinks = monitor?.UnresolvedSymlinks ?? 0,
             UnverifiedCompletedLinks = tracker?.UnverifiedCompletedLinks ?? 0,

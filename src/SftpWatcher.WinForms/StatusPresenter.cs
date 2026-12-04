@@ -919,14 +919,17 @@ public static class StatusPresenter
         StatusHelp.FoldersUnreadable.Shown.Replace("n 個", $"{s.UnreadableFolders:N0} 個", StringComparison.Ordinal);
 
     /// <summary>中を読めないサブフォルダの知らせ (数・名前の例・すること。<paramref name="more"/> は末尾に足す文)。</summary>
-    private static AppNotice UnreadableNotice(WatcherStatus s, string? more = null)
-    {
-        // 「n 個の中を」の n 個を、数と名前の例にする (括弧の後は空白 1 つ: 「1 個 (100006) の中を」)。
-        var which = s.UnreadableFolderExample is not { } example ? $"{s.UnreadableFolders:N0} 個"
+    private static AppNotice UnreadableNotice(WatcherStatus s, string? more = null) =>
+        new(StatusHelp.Join(StatusHelp.FoldersUnreadable.What.Replace("n 個", UnreadableWhich(s), StringComparison.Ordinal), StatusHelp.FoldersUnreadable.Action, more), Warning: true);
+
+    /// <summary>
+    /// 中を読めないサブフォルダの数と名前の例 (「1 個 (100006) 」「1,234 個 (100006 など) 」「2 個」)。
+    /// 後に「の」が続く形 (括弧の後は空白 1 つ: 「1 個 (100006) の中を」)。
+    /// </summary>
+    private static string UnreadableWhich(WatcherStatus s) =>
+        s.UnreadableFolderExample is not { } example ? $"{s.UnreadableFolders:N0} 個"
             : s.UnreadableFolders == 1 ? $"1 個 ({example}) "
             : $"{s.UnreadableFolders:N0} 個 ({example} など) ";
-        return new AppNotice(StatusHelp.Join(StatusHelp.FoldersUnreadable.What.Replace("n 個", which, StringComparison.Ordinal), StatusHelp.FoldersUnreadable.Action, more), Warning: true);
-    }
 
     /// <summary>転送の順序が「古いものを優先」か (設定が分からなければ、既定の古いもの優先とみなす)。</summary>
     private static bool OldestFirst(StatusContext context) => (context.Options?.TransferOrder ?? TransferOrder.OldestFirst) == TransferOrder.OldestFirst;
@@ -1239,6 +1242,12 @@ public static class StatusPresenter
                     : $"{c.WaitingForSize:N0} 件が空 (0 バイト) のままです。"));
             }
         }
+        else if (s.State is WatcherState.Stopped or WatcherState.Error && s.UnreadableFolders > 0)
+        {
+            // 止めた後も、最後の確認で中を読めなかったフォルダを言う (黄色の見出しが消えても、片付ける前の窓で見えるように)。
+            // 止めている間は取得しないので、「読めるようになれば自動で取得します」とは言わない。
+            notices.Add(Warn($"最後の確認で、サーバー側のフォルダ {UnreadableWhich(s)}の中を読めませんでした。その中のファイルは、取得していません。"));
+        }
 
         notices.AddRange(context.AppNotices);
 
@@ -1532,6 +1541,18 @@ public static class StatusPresenter
                 text.AppendLine($"件数の確かめ: 内訳の合計 ({images.Total:N0} 件) が、追跡している総数 ({c.Tracked:N0} 件) と合いません。件数の表示に誤りがあるかもしれません");
             }
 
+            if (s.UnreadableFolders > 0)
+            {
+                // 知らせの「[詳細・ログ] でフォルダの名前と理由を見てください」の行き先。ログの警告は 1 回だけで、取得の行に押されて欄から消えうるので、
+                // ここに、最後の走査の時点の名前と理由を出す (名前順で最後のものから)。
+                var shown = s.UnreadableFolderReasons.Count;
+                text.AppendLine($"中を読めないサーバー側のフォルダ: {s.UnreadableFolders:N0} 個{(shown > 0 && shown < s.UnreadableFolders ? $" (名前順で最後の {shown} 個の理由)" : string.Empty)}");
+                foreach (var reason in s.UnreadableFolderReasons)
+                {
+                    text.AppendLine("  ・" + reason);
+                }
+            }
+
             text.AppendLine($"転送速度: {s.BytesPerSecond / (1024 * 1024):F1} MB/s / この監視で転送した数: {s.FilesDownloaded:N0} (うち新着 {s.NewArrivalsSaved:N0})");
             text.AppendLine($"安定待ち: {s.StabilityInterval.TotalSeconds:F1} 秒");
 
@@ -1739,6 +1760,12 @@ public static class StatusPresenter
             var n = CountsOf(s, context);
             text.AppendLine($"取得済 {n.Completed:N0} 件 / まだ取得していない {n.NotFetched:N0} 件 / 照合待ち {n.Verifying:N0} 件"
                 + $" / 差し替え待ち {n.Unpublished:N0} 件 / 要確認 {n.Failed:N0} 件 (合計 {n.Total:N0} 件) / うち、サーバー側で更新されて未反映 {s.UnresolvedChanges:N0} 件");
+            if (s.UnreadableFolders > 0)
+            {
+                // 中を読めないフォルダの中の画像は、一覧に載らないので、上の件数のどれにも入らない。
+                text.AppendLine($"中を読めないサーバー側のフォルダ: {UnreadableWhich(s).TrimEnd()} (最後の確認の時点。その中の画像は、上の件数に入っていません。サーバー側のフォルダと、保存先を見比べてください)");
+            }
+
             AppendNotFetched(text, context.NotFetched);
         }
 
@@ -1839,11 +1866,16 @@ public static class StatusPresenter
         }
 
         // 最初の一覧を読み終えていない間は、サーバー側に何枚あるかを、まだ知らない。「残りは無い」とは言わない。
+        // 中を読めないサブフォルダの中の画像も、一覧に載らないので、上の件数に入らない。そのときも「残りは無い」とは言わず、フォルダを言う
+        // (片付ける前の手順で [停止…] を押したときに、小窓の黄色の見出しと食い違わないように)。
         var listingUnknown = status is not null && status.LastSuccessfulScanUtc is null;
+        var unreadable = status is { UnreadableFolders: > 0 } u
+            ? $"中を読めないフォルダ {UnreadableWhich(u)}の画像{(left.Count > 0 ? "も" : "は")}、取得できていません (枚数は分かりません)。"
+            : null;
         var second = (c.Downloading > 0 ? $"転送中の {c.Downloading:N0} 枚を保存してから止まります。" : "転送中の画像はありません (すぐに止まります)。")
-            + (left.Count > 0 ? $"{string.Join("、", left)}が、取得しないまま残ります。"
+            + (left.Count > 0 ? $"{string.Join("、", left)}が、取得しないまま残ります。{unreadable}"
                 : listingUnknown ? "サーバー側の一覧をまだ読み終えていないので、残る画像の数は分かりません。"
-                : "取得しないまま残る画像は、ありません。");
+                : unreadable ?? "取得しないまま残る画像は、ありません。");
 
         var text = new StringBuilder();
         text.Append(exit ? "終了すると、新しい画像を取得しなくなります。" : "止めると、新しい画像を取得しなくなります。");

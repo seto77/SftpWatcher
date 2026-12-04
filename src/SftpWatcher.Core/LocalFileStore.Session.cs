@@ -282,6 +282,29 @@ public sealed partial class LocalFileStore
         }
     }
 
+    /// <summary>
+    /// 取得済みのファイルが入っていたフォルダ (取得元からの相対パス。途中のフォルダも全部)。前にフォルダだったと分かる名前を、
+    /// 監視を始め直した後でも引けるようにする (種別を答えないサーバーで、リンクの先の下の項目を確かめられないとき。RemoteMonitor.HadFilesUnder)。
+    /// </summary>
+    internal HashSet<string> CompletedFolders()
+    {
+        var folders = new HashSet<string>(StringComparer.Ordinal);
+        lock (_gate)
+        {
+            foreach (var name in _completed.Keys)
+            {
+                // 深い方から足していき、もう入っているフォルダに当たったら止める (その上は、入れたときに全部足してある)。
+                var slash = name.LastIndexOf('/');
+                while (slash > 0 && folders.Add(name[..slash]))
+                {
+                    slash = name.LastIndexOf('/', slash - 1);
+                }
+            }
+        }
+
+        return folders;
+    }
+
     /// <summary>履歴の取得の行を 1 行読んだ (_gate を握って呼ぶ)。その版のアプリが、読み直しの対象を記録していたかを覚える。</summary>
     private void NoteHistoryRowForRecheck(string name)
     {

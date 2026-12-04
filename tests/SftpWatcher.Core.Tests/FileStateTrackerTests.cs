@@ -153,6 +153,51 @@ public sealed class FileStateTrackerTests : IDisposable
     }
 
     [Theory]
+    [InlineData(TransferOrder.OldestFirst)]
+    [InlineData(TransferOrder.NewestFirst)]
+    public void 間を空けているフォルダの下のファイルは_転送に取り出さず_ほかのRunを先に取り_読めるようになってから取る(TransferOrder order)
+    {
+        // 中を読むと続けて接続が切れるフォルダ (走査の側が間を空けている) の下のファイルを転送すると、応答が返らずに時間切れになり、
+        // 接続を張り直すので、ほかの Run の転送まで巻き添えで打ち切られる。次の接続でも同じファイルを先に取り出して、繰り返していた (点検の指摘)。
+        var tracker = Create(o => o with { TransferOrder = order });
+        string[] names = ["100001/a.img", "100001/b.img", "100002/c.img", "100003/d.img"];
+        for (var i = 0; i < names.Length; i++)
+        {
+            tracker.Observe(File(names[i], 100, i), ++_scan);
+        }
+
+        _time.Advance(TimeSpan.FromSeconds(2));
+        for (var i = 0; i < names.Length; i++)
+        {
+            tracker.Observe(File(names[i], 100, i), ++_scan);
+        }
+
+        // 古いもの優先なら 100001 が、新しいもの優先なら 100003 が先頭。どちらの順でも、間を空けているフォルダの下は飛ばす。
+        var held = order == TransferOrder.OldestFirst ? "100001" : "100003";
+        tracker.SetHeldFolders([held]);
+        var taken = new List<string>();
+        while (tracker.TryDequeue(out var file, out _, out _))
+        {
+            taken.Add(file.Name);
+        }
+
+        Assert.DoesNotContain(taken, name => name.StartsWith(held + "/", StringComparison.Ordinal));
+        Assert.Equal(names.Count(name => !name.StartsWith(held + "/", StringComparison.Ordinal)), taken.Count);
+        Assert.True(tracker.GetCounts().Queued > 0, "間を空けているフォルダの下のファイルは、転送待ちのまま残る");
+
+        // 読めるようになれば (間を空けるのをやめれば)、残りも取り出す。
+        tracker.SetHeldFolders([]);
+        var rest = new List<string>();
+        while (tracker.TryDequeue(out var file, out _, out _))
+        {
+            rest.Add(file.Name);
+        }
+
+        Assert.All(rest, name => Assert.StartsWith(held + "/", name, StringComparison.Ordinal));
+        Assert.Equal(names.Length, taken.Count + rest.Count);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void 既定は古いもの順で_明示しても同じ(bool explicitOrder)

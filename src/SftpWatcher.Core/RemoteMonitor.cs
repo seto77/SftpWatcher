@@ -82,6 +82,15 @@ internal sealed partial class RemoteMonitor
     /// <summary><see cref="UnreadableFolders"/> のうち 1 つ (取得元からの相対パス。名前順で最後のもの = ふつうは新しい Run)。無ければ null。</summary>
     public string? UnreadableFolderExample { get; private set; }
 
+    /// <summary>
+    /// <see cref="UnreadableFolders"/> のうち、名前順で最後の <see cref="UnreadableReasonsShown"/> 個までの、名前と理由 (「100006: 読む権限がありません …」)。
+    /// 画面の [詳細・ログ] に出す (理由のログの警告は 1 回だけで、取得の行に押されて欄から消えうる)。
+    /// </summary>
+    public IReadOnlyList<string> UnreadableFolderReasons { get; private set; } = [];
+
+    /// <summary><see cref="UnreadableFolderReasons"/> に出す数。</summary>
+    internal const int UnreadableReasonsShown = 5;
+
     private bool _skippedLinksLogged;
     private bool _unresolvedLinksLogged;
     private int _unresolvedStreak;
@@ -412,9 +421,12 @@ internal sealed partial class RemoteMonitor
         /// <see cref="Unsure"/> のうち、確かめられなかったのではないもの: 1 回の走査で確かめる数の上限のための順番待ち (次の走査で確かめる) と、
         /// リンクの先の下で、サーバーが LSTAT でも種別を答えない項目 (ファイルのことが多い)。画面の「読めないフォルダ」
         /// (<see cref="UnreadableFolders"/>) に数えない (codex2 m2)。前に確かめられなかったもの・前にフォルダと確かめたものは、ここに入れない
-        /// (確かめ直せるまで数え続ける。m3)。
+        /// (確かめ直せるまで数え続ける。m3)。取得の履歴に、その下のファイルがあるもの (前にフォルダだった) も入れない (m4)。
         /// </summary>
         public List<string> Uncounted { get; } = [];
+
+        /// <summary>取得の履歴にあるファイルの入っていたフォルダ (要るときに 1 回の走査で 1 度だけ作る。<see cref="HadFilesUnder"/>)。</summary>
+        public HashSet<string>? HistoryFolders;
 
         /// <summary>種別の分からない項目を、フォルダかどうか確かめた数 (1 回の走査の上限 <see cref="MaxFolderProbes"/>)。</summary>
         public int Probes;
@@ -451,9 +463,15 @@ internal sealed partial class RemoteMonitor
         }
     }
 
-    // 中を読めなかったサブフォルダ (知らせた後、読めるようになったら知らせる)。
-    private readonly HashSet<string> _unreadableFolders = new(StringComparer.Ordinal);
+    // 中を読めなかったサブフォルダと、その理由 (知らせた後、読めるようになったら知らせる。理由は [詳細・ログ] にも出す)。
+    private readonly Dictionary<string, string> _unreadableFolders = new(StringComparer.Ordinal);
+
+    // 読む権限が無くて読めなかったときの理由 (ログと [詳細・ログ] の文)。
+    private const string AccessDeniedReason = "読む権限がありません";
+
+    // 上限のために入らなかったことを、ログで知らせたか (数の上限と階層の上限。別々に 1 回ずつ)。
     private bool _folderLimitLogged;
+    private bool _depthLimitLogged;
 
     // 一覧で種別の分からなかった、対象の名前に合わない項目のうち、フォルダとして読めなかったもの (次にフォルダか試す時刻)。
     // 種別を省くサーバーでも、サブフォルダの中へ入るため。ファイルを毎回フォルダとして開こうとしないよう、間隔を空ける。
@@ -1170,17 +1188,22 @@ internal sealed partial class RemoteMonitor
                 else if (known != RemoteEntryKind.Unknown)
                 {
                     // ファイル、またはリンク (フォルダを指すリンクの中へは、ふつうは入らない)。しばらくは確かめ直さない。
+                    // LSTAT は接続が切れずに答えた (中は読まない)。続けて切れた記録があれば、消す (残すと、離れた 2 回の切断で、
+                    // 間を空けたまま「読めないフォルダ」に数え続ける)。
                     _knownFolders.Remove(item.Folder);
                     NotFolder(item.Folder, known.ToString());
+                    FolderDropCleared(item.Folder);
                     continue;
                 }
                 else if (item.UnderLink)
                 {
                     // LSTAT でも種別が分からない。リンクの先の下では、フォルダとして開いて確かめない (リンクなら、その先へ入ってしまう)。
                     // サーバーが答えないだけで、ファイルのことが多い。読めないフォルダには数えない (数えると、黄色が消えなくなる)。
-                    // ただし、前にフォルダと確かめた項目は数える (中へ入れないまま、緑に戻らないように。codex2 m3 B)。
+                    // ただし、前にフォルダと確かめた項目と、取得の履歴にその下のファイルがある項目は数える (中へ入れないまま、緑に戻らないように。
+                    // 再開すると前の確かめは消えるので、履歴で補う。codex2 m3・m4 B)。LSTAT は接続が切れずに答えたので、続けて切れた記録は消す。
+                    FolderDropCleared(item.Folder);
                     walk.Unsure.Add(item.Folder);
-                    if (!_knownFolders.Contains(item.Folder))
+                    if (!_knownFolders.Contains(item.Folder) && !HadFilesUnder(item.Folder, walk))
                     {
                         walk.Uncounted.Add(item.Folder);
                     }
@@ -1374,8 +1397,24 @@ internal sealed partial class RemoteMonitor
         {
             // 確かめる前に、走査を切り上げた (数の上限・順繰りの読み直しの時間切れ)。その下の取得待ちは、消えたとはみなさない。
             // (確かめるリンクは、順繰りの読み直しより先に確かめるので、残るのは数の上限で切り上げたとき。上限で入らなかったフォルダと
-            // 同じに、読めないフォルダに数える。)
-            walk.Unsure.AddRange(walk.LinkChecks.Select(c => c.Folder));
+            // 同じに、読めないフォルダに数え、理由も同じに言う。) 確かめ直す時刻の前のリンクは、上限が無いときと同じに扱う
+            // (取得元と重なるリンクは、上限が無くても入らないので数えない。確かめられなかったリンクは、その理由で数える)。
+            var now = _time.GetTimestamp();
+            foreach (var item in walk.LinkChecks)
+            {
+                if (_linkChecks.TryGetValue(item.Folder, out var check) && now < check.RetryAt)
+                {
+                    if (check.Verdict != LinkVerdict.Overlapping)
+                    {
+                        walk.Unsure.Add(item.Folder);
+                    }
+
+                    continue;
+                }
+
+                walk.NotEntered.Add(item.Folder);
+            }
+
             walk.LinkChecks.Clear();
         }
 
@@ -1444,10 +1483,15 @@ internal sealed partial class RemoteMonitor
         }
 
         walk.Unreadable.Add(folder);
-        if (_unreadableFolders.Add(folder))
+        var why = ex is RemoteAccessDeniedException ? AccessDeniedReason : DiagnosticText.OneLine(ex.Message);
+        if (_unreadableFolders.TryAdd(folder, why))
         {
-            var why = ex is RemoteAccessDeniedException ? "読む権限がありません" : DiagnosticText.OneLine(ex.Message);
             _log.Warn($"サブフォルダ {PathOf(folder)} を読めませんでした ({why})。そのフォルダの中は、読めるようになるまで取得できません。ほかのフォルダの監視は続けます。");
+        }
+        else
+        {
+            // 理由だけ新しくする ([詳細・ログ] に出す理由。ログは、読めるようになるまで 1 回だけ)。
+            _unreadableFolders[folder] = why;
         }
     }
 
@@ -1638,19 +1682,16 @@ internal sealed partial class RemoteMonitor
     /// <summary>走査の後で、サブフォルダについて知らせる (上限で入らなかったもの)。</summary>
     private void ReportFolderLimits(TreeWalk walk)
     {
-        if (_folderLimitLogged || (walk.NotEntered.Count == 0 && walk.TooDeep.Count == 0))
+        // 数の上限と階層の上限は、別々に 1 回ずつ知らせる (片方を知らせた後で、もう片方が起きても、理由がログに残るように)。
+        if (walk.NotEntered.Count > 0 && !_folderLimitLogged)
         {
-            return;
-        }
-
-        _folderLimitLogged = true;
-        if (walk.NotEntered.Count > 0)
-        {
+            _folderLimitLogged = true;
             _log.Warn($"サブフォルダが多すぎるため ({FolderLimit:N0} 個まで)、{walk.NotEntered.Count:N0} 個のフォルダの中を見ていません (例: {PathOf(walk.NotEntered[0])})。取得元が広すぎないか、確かめてください (通常は、実験のフォルダを指定します)。");
         }
 
-        if (walk.TooDeep.Count > 0)
+        if (walk.TooDeep.Count > 0 && !_depthLimitLogged)
         {
+            _depthLimitLogged = true;
             _log.Warn($"フォルダの階層が深すぎるため ({RemoteFolders.MaxDepth} 階層まで)、{PathOf(walk.TooDeep[0])} より下を見ていません。");
         }
     }
@@ -1694,6 +1735,43 @@ internal sealed partial class RemoteMonitor
 
         return unreadable;
     }
+
+    /// <summary>
+    /// 中を読めていないサブフォルダの理由 ([詳細・ログ] に出す。することがあれば括弧で添える)。<see cref="UnreadableOf"/> の数え方と同じ順に見る。
+    /// </summary>
+    private string UnreadableReason(string folder, TreeWalk walk)
+    {
+        if (_folderDrops.TryGetValue(folder, out var drop) && drop.Count >= FolderDropsBeforeLast)
+        {
+            return "中を読んでいる途中で、続けて接続が切れました (間を空けて読み直します)";
+        }
+
+        if (_unreadableFolders.TryGetValue(folder, out var why))
+        {
+            return why == AccessDeniedReason ? "読む権限がありません (施設に確かめてください)" : $"読めませんでした ({why})";
+        }
+
+        if (walk.NotEntered.Contains(folder))
+        {
+            return $"サブフォルダが多すぎるので ({FolderLimit:N0} 個まで)、中を見ていません (取得元のフォルダを見直してください)";
+        }
+
+        if (walk.TooDeep.Contains(folder))
+        {
+            return $"階層が深すぎるので ({RemoteFolders.MaxDepth} 階層まで)、中を見ていません (取得元のフォルダを見直してください)";
+        }
+
+        return _linkChecks.ContainsKey(folder)
+            ? "フォルダへのリンクの先を、確かめられません (間を空けて確かめ直します)"
+            : "フォルダかどうかを、確かめられません (間を空けて確かめ直します)";
+    }
+
+    /// <summary>
+    /// 取得の履歴に、この名前の下のファイルがあるか (前にフォルダだったと分かる)。前にフォルダと確かめた記録 (<see cref="_knownFolders"/>) は
+    /// 監視を始め直すと消えるので、履歴で補う (codex2 m4 B)。履歴のフォルダの一覧は、要るときに 1 回の走査で 1 度だけ作る。
+    /// </summary>
+    private bool HadFilesUnder(string folder, TreeWalk walk) =>
+        (walk.HistoryFolders ??= _store?.CompletedFolders() ?? new HashSet<string>(StringComparer.Ordinal)).Contains(folder);
 
     /// <summary>新しい接続を試みる前に呼ぶ。前の接続での成功を、次の接続の成功と取り違えないため。</summary>
     public void BeginConnectionAttempt() => HadSuccessfulScan = false;
@@ -2466,6 +2544,8 @@ internal sealed partial class RemoteMonitor
         var unreadable = UnreadableOf(walk);
         UnreadableFolders = unreadable.Count;
         UnreadableFolderExample = unreadable.Count == 0 ? null : unreadable.Max(StringComparer.Ordinal);
+        UnreadableFolderReasons = unreadable.Count == 0 ? []
+            : [.. unreadable.OrderByDescending(static folder => folder, StringComparer.Ordinal).Take(UnreadableReasonsShown).Select(folder => $"{folder}: {UnreadableReason(folder, walk)}")];
         ReportUnknown(unknownUntracked, unknownDeferred);
         var gone = _tracker.CompleteScan(scanId, unknown);
         _lastFinishedScan = scanId;

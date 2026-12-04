@@ -1791,6 +1791,41 @@ public sealed class FolderSkipTests : IDisposable
     }
 
     [Fact]
+    public async Task 階層が深すぎるフォルダは_読めないフォルダに数え_理由は数の上限と別にログに出す()
+    {
+        // 階層の上限 (32 階層) より下のフォルダには入らない。中を読んでいないので、読めないフォルダとして小窓に出し続ける (緑にしない)。
+        // 数の上限の警告を先に出していても、階層の上限の理由は別にログに出す (小窓は、理由をログで見るよう案内するので)。
+        var deep = string.Join("/", Enumerable.Repeat("d", RemoteFolders.MaxDepth + 1)); // 33 階層目のフォルダ (入らない)
+        var shallow = deep[..deep.LastIndexOf('/')]; // 32 階層目のフォルダ (ここまでは入る)
+        _remote.Put("100001/a.img", 100);
+        _remote.Put("100002/a.img", 100);
+        _remote.Put(shallow + "/b.img", 100);
+        _remote.Put(deep + "/c.img", 100);
+        var rig = await CreateAsync();
+
+        // 先に数の上限に当たり、その警告を出しておく。
+        rig.Monitor.FolderLimit = 1;
+        await Scan(rig);
+        Assert.Equal(1, _log.Entries.Count(e => e.Message.Contains("サブフォルダが多すぎる", StringComparison.Ordinal)));
+        Assert.False(_log.Contains("階層が深すぎる"));
+
+        rig.Monitor.FolderLimit = 100;
+        await Fetch(rig, 3);
+        Assert.False(rig.Tracker.IsTracked(deep + "/c.img"));
+        Assert.Equal((1, deep), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
+        Assert.Equal([$"{deep}: 階層が深すぎるので (32 階層まで)、中を見ていません (取得元のフォルダを見直してください)"], rig.Monitor.UnreadableFolderReasons);
+        Assert.Equal(1, _log.Entries.Count(e => e.Level == LogLevel.Warning && e.Message.Contains("階層が深すぎる", StringComparison.Ordinal)));
+
+        // 深いフォルダが無くなれば、数から外れる。
+        _remote.Remove(deep + "/c.img");
+        _time.Advance(TimeSpan.FromSeconds(5));
+        await Scan(rig);
+        Assert.Equal((0, (string?)null), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
+        Assert.Empty(rig.Monitor.UnreadableFolderReasons);
+        Assert.Equal(1, _log.Entries.Count(e => e.Message.Contains("階層が深すぎる", StringComparison.Ordinal)));
+    }
+
+    [Fact]
     public async Task フォルダが多すぎて_読み直し待ちのフォルダに入れなくても_その下の追跡は残る()
     {
         for (var i = 1; i <= 3; i++)

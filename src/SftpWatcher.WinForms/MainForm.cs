@@ -3217,7 +3217,7 @@ public partial class MainForm : Form
             }
             else
             {
-                notices.Add(new AppNotice("[この Run を再開] で、前回の続きから取得します (取得済みの画像は取り直しません)。", Warning: false));
+                notices.Add(new AppNotice("[この Run を再開] で、前回の続きから取得します (取得済みで、変わっていない画像は取り直しません)。", Warning: false));
             }
 
             if (differs)

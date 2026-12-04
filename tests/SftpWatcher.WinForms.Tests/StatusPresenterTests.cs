@@ -1257,6 +1257,66 @@ public sealed class StatusPresenterTests
     }
 
     [Fact]
+    public void 中を読めないフォルダは_状態に合わせて_出すところと言い方を変える()
+    {
+        var unreadable = Healthy() with
+        {
+            UnreadableFolders = 2,
+            UnreadableFolderExample = "100006",
+            UnreadableFolderReasons = ["100006: 読む権限がありません (施設に確かめてください)", "100005: 中を読んでいる途中で、続けて接続が切れました (間を空けて読み直します)"],
+        };
+
+        // 再接続を待つ間も、最後に読み終えた走査の数で出す。接続が切れた知らせの、すぐ後に。
+        var reconnect = Build(unreadable with { State = WatcherState.ReconnectWait, Detail = "応答がありません" });
+        Assert.StartsWith("接続が切れています", reconnect.Notices[0], StringComparison.Ordinal);
+        Assert.StartsWith("サーバー側のフォルダ 2 個 (100006 など) の中を読めないため", reconnect.Notices[1], StringComparison.Ordinal);
+
+        // 接続中・止めている途中・パスワード待ちでは、出さない (前の監視の数を、いまのことのように見せない)。
+        foreach (var state in new[] { WatcherState.Connecting, WatcherState.Stopping, WatcherState.AuthenticationRequired })
+        {
+            Assert.DoesNotContain(Build(unreadable with { State = state }).Notices, n => n.Contains("中を読め", StringComparison.Ordinal));
+        }
+
+        // 止めた後は、最後の確認の時点のこととして言う (止めている間は取得しないので、「自動で取得します」とは言わない)。
+        foreach (var state in new[] { WatcherState.Stopped, WatcherState.Error })
+        {
+            var stopped = Build(unreadable with { State = state });
+            Assert.Contains("最後の確認で、サーバー側のフォルダ 2 個 (100006 など) の中を読めませんでした。その中のファイルは、取得していません。", stopped.Notices);
+            Assert.DoesNotContain(stopped.Notices, n => n.Contains("自動で取得します", StringComparison.Ordinal));
+        }
+
+        // [詳細・ログ] に、フォルダの名前と理由を出す (知らせの「[詳細・ログ] で…見てください」の行き先)。
+        var details = Build(unreadable).Details;
+        Assert.Contains("中を読めないサーバー側のフォルダ: 2 個\r\n  ・100006: 読む権限がありません (施設に確かめてください)\r\n  ・100005: 中を読んでいる途中で、続けて接続が切れました", details);
+
+        // 理由を全部は出せないときは、どれの理由かを添える。
+        Assert.Contains("中を読めないサーバー側のフォルダ: 9 個 (名前順で最後の 2 個の理由)", Build(unreadable with { UnreadableFolders = 9 }).Details);
+
+        // 引き継ぎの文にも書く (その中の画像は、件数のどれにも入っていない)。
+        Assert.Contains("中を読めないサーバー側のフォルダ: 2 個 (100006 など) (最後の確認の時点。その中の画像は、上の件数に入っていません。", StatusPresenter.Handover(unreadable, Context(), Now));
+        Assert.DoesNotContain("中を読めない", StatusPresenter.Handover(Healthy(), Context(), Now));
+
+        // 取得できるものが無く、リンクの先も読めないとき: 見出しも知らせの先頭も、読めないフォルダ。「ほかに、」とは言わない。
+        var links = Build(unreadable with { Counts = default(TrackerCounts), UnresolvedSymlinks = 3 });
+        Assert.Equal((StatusKind.Waiting, "待機　読めないフォルダ 2 個"), (links.Kind, links.Headline));
+        Assert.StartsWith("サーバー側のフォルダ 2 個 (100006 など)", links.Notices[0], StringComparison.Ordinal);
+        Assert.StartsWith("名前の合うシンボリックリンク 3 件は、リンクの先を読めない", links.Notices[1], StringComparison.Ordinal);
+        Assert.DoesNotContain(links.Notices, n => n.Contains("ほかに、", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void 停止の確認は_中を読めないフォルダがあれば_残る画像が無いとは言わない()
+    {
+        // 中を読めないフォルダの中の画像は、一覧に載らないので、件数に入らない。小窓の黄色の見出しと食い違わないよう、フォルダを言う。
+        var clean = Healthy() with { Counts = Healthy().Counts with { Stabilizing = 0, Queued = 0 }, UnreadableFolders = 1, UnreadableFolderExample = "100006" };
+        var lines = StatusPresenter.BuildStopConfirmation(clean, Context(), exit: false).Text.Split("\r\n");
+        Assert.Equal("転送中の画像はありません (すぐに止まります)。中を読めないフォルダ 1 個 (100006) の画像は、取得できていません (枚数は分かりません)。", lines[1]);
+
+        var left = StatusPresenter.BuildStopConfirmation(clean with { Counts = clean.Counts with { Queued = 4 } }, Context(), exit: false).Text.Split("\r\n");
+        Assert.Equal("転送中の画像はありません (すぐに止まります)。未取得 4 枚が、取得しないまま残ります。中を読めないフォルダ 1 個 (100006) の画像も、取得できていません (枚数は分かりません)。", left[1]);
+    }
+
+    [Fact]
     public void 順調なときは_置いておいて大丈夫と分かる一言と_2_つの時刻を出す()
     {
         var healthy = Build(Healthy());

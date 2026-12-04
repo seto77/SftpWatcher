@@ -123,17 +123,24 @@ public sealed class FolderLinkCheckTests : IDisposable
         Assert.Equal(256, _remote.TargetLookups);
         Assert.Equal(0, _remote.ListingsOf("zzz"));
 
+        // 小窓の「読めないフォルダ」には、確かめられなかった 256 個を数える。確かめる順番を待っている 44 個と zzz は、数えない。
+        Assert.Equal((256, "bad255"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
+        Assert.Equal("bad255: フォルダへのリンクの先を、確かめられません (間を空けて確かめ直します)", rig.Monitor.UnreadableFolderReasons[0]);
+        Assert.Equal(RemoteMonitor.UnreadableReasonsShown, rig.Monitor.UnreadableFolderReasons.Count);
+
         // 次の走査では、確かめられなかった 256 個は問い合わせず、残りの 44 個と zzz を確かめる。zzz の中へ入る。
         await Scan(rig);
         Assert.Equal(256 + 44 + 1, _remote.TargetLookups);
         Assert.Equal(1, _remote.ListingsOf("zzz"));
+        Assert.Equal((300, "bad299"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample)); // 中へ入った zzz は数えない
         await Fetch(rig, 1);
         AssertFetchedFrom("zzz/b.img", Elsewhere + "/run7/b.img", 110);
 
-        // 確かめられなかったリンクは、1 分たつまで問い合わせない (入ると決めた zzz だけを、毎回確かめる)。
+        // 確かめられなかったリンクは、1 分たつまで問い合わせない (入ると決めた zzz だけを、毎回確かめる)。その間も数え続ける。
         var before = _remote.TargetLookups;
         await Scan(rig);
         Assert.Equal(before + 1, _remote.TargetLookups);
+        Assert.Equal(300, rig.Monitor.UnreadableFolders);
 
         // 知らせは、初めの 10 個と、まとめの 1 行だけ。
         Assert.Equal(RemoteMonitor.LinkNoticeLimit, Logged("サーバーに確かめられませんでした"));
@@ -221,6 +228,7 @@ public sealed class FolderLinkCheckTests : IDisposable
         for (var i = 0; i < 5; i++)
         {
             await Scan(rig);
+            Assert.Equal(0, rig.Monitor.UnreadableFolders); // 取得元の中を指すリンク (中は、ふつうのフォルダとして読む) は、読めないフォルダに数えない
         }
 
         Assert.Equal(1, TargetLookupsOf("in"));
@@ -306,6 +314,152 @@ public sealed class FolderLinkCheckTests : IDisposable
         _remote.FolderAttributesUnknown = false;
         await Fetch(rig, 2);
         AssertFetchedFrom("latest/sub/e.img", Elsewhere + "/run7/sub/e.img", 90);
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
+    }
+
+    /// <summary>監視を始め直す (記録を作り直す: 前の監視の確かめた記録は残らず、取得の履歴だけが残る。WatcherController.StartAsync と同じ)。</summary>
+    private async Task<Rig> RestartAsync(string pattern = "*.img")
+    {
+        _store?.Dispose();
+        _store = null;
+        return await CreateAsync(pattern);
+    }
+
+    [Fact]
+    public async Task 種別を省くサーバーで_リンクの先の下の項目を確かめられないとき_監視を始め直しても_取得の履歴でフォルダと分かれば数える()
+    {
+        // 前にフォルダと確かめた記録は、監視を始め直すと消える。取得の履歴に、その下のファイルがあれば、前にフォルダだったと分かる。
+        // 履歴を見ないと、再開した後は数えず、緑のまま、中に増えた画像を取得しない (codex2 m4 B)。
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+        _remote.Put(Elsewhere + "/run7/sub/d.img", 100);
+        _remote.PutFolder(Elsewhere + "/run7/empty"); // 取得したファイルの無いフォルダ (履歴からは、フォルダと分からない)
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        var first = await CreateAsync();
+        await Fetch(first, 1);
+        AssertFetchedFrom("latest/sub/d.img", Elsewhere + "/run7/sub/d.img", 100);
+        Assert.Equal(0, first.Monitor.UnreadableFolders);
+
+        // サーバーが LSTAT でも種別を答えなくなり、監視を始め直す。sub の中に画像が増える。
+        _remote.FolderAttributesUnknown = true;
+        _remote.Put(Elsewhere + "/run7/sub/e.img", 90);
+        var rig = await RestartAsync();
+        for (var i = 0; i < 2; i++)
+        {
+            await Scan(rig);
+            Assert.Equal(0, _remote.ListingsOf("latest/sub"));
+            Assert.Equal((1, "latest/sub"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample)); // empty は数えない
+        }
+
+        // 確かめられるようになれば、中へ入って取得し、数から外れる。
+        _remote.FolderAttributesUnknown = false;
+        await Fetch(rig, 2);
+        AssertFetchedFrom("latest/sub/e.img", Elsewhere + "/run7/sub/e.img", 90);
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
+    }
+
+    [Fact]
+    public async Task 種別を省くサーバーで_確かめると続けて接続が切れた項目も_後でファイルと分かれば_読めないフォルダに数え続けない()
+    {
+        // 名前が対象に合わない項目 (ファイルかフォルダか分からない) を LSTAT で確かめる途中で、2 回続けて接続が切れた。間を空けた後で、
+        // 確かめるとファイルと分かった。続けて切れた記録を残すと、「読めないフォルダ 1 個」のまま消えなかった (点検の指摘)。
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+        _remote.Put("123456/a.img", 100);
+        _remote.Put("notes.txt", 10);
+        var rig = await CreateAsync();
+        await Fetch(rig, 1);
+
+        _remote.AttributeFailure = path => path.EndsWith("/notes.txt", StringComparison.Ordinal) ? new SftpConnectionLostException("応答がありません") : null;
+        for (var i = 0; i < 2; i++)
+        {
+            _time.Advance(TimeSpan.FromMinutes(10)); // ファイルと分かった項目は、10 分たつと確かめ直す
+            await Assert.ThrowsAsync<SftpConnectionLostException>(() => rig.Monitor.ScanOnceAsync(rig.Session, default));
+        }
+
+        Assert.True(_log.Contains("続けて接続が切れました"));
+        await Scan(rig);
+        Assert.Equal((1, "notes.txt"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample)); // 間を空けている間は、数える
+
+        // 間を空けた後で確かめると、ファイルと分かる。確かめたその走査で、数から外れる (次の走査の片付けを待たない)。
+        _remote.AttributeFailure = null;
+        _time.Advance(RemoteMonitor.FolderDropRetry);
+        await Scan(rig);
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
+        await Scan(rig);
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
+    }
+
+    [Fact]
+    public async Task 種別を省くサーバーで_リンクの先の下の項目を確かめると続けて接続が切れても_後で種別の答えが無ければ_数え続けない()
+    {
+        // リンクの先の下の、種別の分からない項目 (名前が対象に合わない) を LSTAT で確かめる途中で、2 回続けて接続が切れた。間を空けた後で確かめると、
+        // 種別の答えが無い (サーバーが答えない。ファイルのことが多い)。中は読まないので、続けて切れた記録を消す。残すと、「読めないフォルダ 1 個」の
+        // まま消えなかった (点検の指摘)。
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+        _remote.Put(Elsewhere + "/run7/a.img", 100);
+        _remote.Put(Elsewhere + "/run7/notes.txt", FakeRemote.ContentFor("notes.txt", 10), null, RemoteEntryKind.Unknown); // LSTAT でも種別を答えない
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        var rig = await CreateAsync();
+        await Fetch(rig, 1);
+        AssertFetchedFrom("latest/a.img", Elsewhere + "/run7/a.img", 100);
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
+
+        _remote.AttributeFailure = path => path.EndsWith("/latest/notes.txt", StringComparison.Ordinal) ? new SftpConnectionLostException("応答がありません") : null;
+        for (var i = 0; i < 2; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(5));
+            await Assert.ThrowsAsync<SftpConnectionLostException>(() => rig.Monitor.ScanOnceAsync(rig.Session, default));
+        }
+
+        Assert.True(_log.Contains("続けて接続が切れました"));
+        await Scan(rig);
+        Assert.Equal((1, "latest/notes.txt"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample)); // 間を空けている間は、数える
+
+        // 間を空けた後で確かめると、種別の答えが無い。数から外れる。
+        _remote.AttributeFailure = null;
+        _time.Advance(RemoteMonitor.FolderDropRetry);
+        await Scan(rig);
+        await Scan(rig);
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
+    }
+
+    [Fact]
+    public async Task フォルダの数の上限で確かめ切れなかったリンクは_読めないフォルダに数える()
+    {
+        // 数の上限まで読んだところで走査を切り上げると、確かめていないリンクが残る。その先は読んでいないので、数える (緑にしない)。
+        // 理由は、上限で入らなかったフォルダと同じ。取得元と重なると確かめたリンクは、上限が無くても入らないので、数えない。
+        for (var i = 1; i <= 3; i++)
+        {
+            _remote.Put($"10000{i}/a.img", 100);
+        }
+
+        _remote.PutFolderLink("in", RootPath + "/100001");
+        var rig = await CreateAsync();
+        await Scan(rig);
+        Assert.Equal(1, TargetLookupsOf("in"));
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
+
+        // 新しいリンク zzz ができ、Run のフォルダにも画像が増えた (3 個とも読み直す)。上限で切り上げると、zzz と in は確かめないまま残る。
+        _remote.Put(Elsewhere + "/run7/b.img", 110);
+        _remote.PutFolderLink("zzz", Elsewhere + "/run7");
+        for (var i = 1; i <= 3; i++)
+        {
+            _remote.Put($"10000{i}/c.img", 100);
+        }
+
+        rig.Monitor.FolderLimit = 2;
+        await Scan(rig);
+        Assert.Equal(0, _remote.ListingsOf("zzz"));
+        Assert.Equal(1, TargetLookupsOf("in"));
+        Assert.Equal(2, rig.Monitor.UnreadableFolders); // 入らなかった Run のフォルダ 1 個と、確かめなかった zzz (in は数えない)
+        Assert.Equal("zzz", rig.Monitor.UnreadableFolderExample);
+        Assert.StartsWith("zzz: サブフォルダが多すぎるので (2 個まで)", rig.Monitor.UnreadableFolderReasons[0], StringComparison.Ordinal); // 理由は、リンクの先ではなく上限
+        Assert.Contains(rig.Monitor.UnreadableFolderReasons, reason => reason.StartsWith("100003: サブフォルダが多すぎるので (2 個まで)", StringComparison.Ordinal));
+
+        rig.Monitor.FolderLimit = 100;
+        await Fetch(rig, 7);
         Assert.Equal(0, rig.Monitor.UnreadableFolders);
     }
 
@@ -519,6 +673,7 @@ public sealed class FolderLinkCheckTests : IDisposable
         {
             await Scan(rig);
             Assert.Equal(0, _remote.ListingsOf("latest"));
+            Assert.Equal(0, rig.Monitor.UnreadableFolders); // 先が無いリンクは、消えたフォルダと同じ (読めないフォルダには数えない。ログで知らせる)
         }
 
         Assert.Equal(lookups, TargetLookupsOf("latest")); // 1 分たつまでは、調べ直さない
@@ -532,6 +687,7 @@ public sealed class FolderLinkCheckTests : IDisposable
         await Fetch(rig, 2);
         AssertFetchedFrom("latest/c.img", Elsewhere + "/run7/c.img", 120);
         Assert.Equal(2, Logged("の中も取得します"));
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
     }
 
     [Theory]
@@ -578,12 +734,16 @@ public sealed class FolderLinkCheckTests : IDisposable
         {
             await Scan(rig);
             Assert.Equal(1, rig.Tracker.GetCounts().Pending);
+            Assert.Equal((1, "latest"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
         }
 
         Assert.True(_log.Contains("latest を読めませんでした"));
+        Assert.Equal(["latest: 読む権限がありません (施設に確かめてください)"], rig.Monitor.UnreadableFolderReasons);
         _remote.SetFolderUnreadable(Elsewhere + "/run7", false);
         await Fetch(rig, 1);
         AssertFetchedFrom("latest/b.img", Elsewhere + "/run7/b.img", 110);
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
+        Assert.Empty(rig.Monitor.UnreadableFolderReasons);
     }
 
     [Fact]
@@ -625,15 +785,18 @@ public sealed class FolderLinkCheckTests : IDisposable
         for (var i = 0; i < 3; i++)
         {
             await Scan(rig);
+            Assert.Equal((1, "bad"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample)); // 間を空けている間も、数える
         }
 
         Assert.Equal(lookups, TargetLookupsOf("bad"));
+        Assert.Equal(["bad: 中を読んでいる途中で、続けて接続が切れました (間を空けて読み直します)"], rig.Monitor.UnreadableFolderReasons);
 
         // 30 秒たったら、また確かめる。確かめられれば、中へ入る。
         _remote.TargetAnswer = null;
         _time.Advance(RemoteMonitor.FolderDropRetry);
         await Fetch(rig, 1);
         AssertFetchedFrom("bad/b.img", Elsewhere + "/run7/b.img", 110);
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
     }
 
     [Fact]
@@ -655,10 +818,12 @@ public sealed class FolderLinkCheckTests : IDisposable
         var rig = await CreateAsync();
         await Scan(rig);
         Assert.Equal(0, _remote.ListingsOf("zzz"));
+        Assert.Equal(256, rig.Monitor.UnreadableFolders); // 確かめる順番を待っている 44 個と zzz は、数えない
 
         // 次の走査では、リンクと分かった 256 個を LSTAT し直さない。残りの 44 個と zzz を確かめ、zzz の中を読む。
         await Scan(rig);
         Assert.Equal(1, _remote.ListingsOf("zzz"));
+        Assert.Equal(300, rig.Monitor.UnreadableFolders);
         await Fetch(rig, 1);
         Assert.Equal(FakeRemote.ContentFor("zzz/b.img", 110), File.ReadAllBytes(Local("zzz/b.img")));
     }

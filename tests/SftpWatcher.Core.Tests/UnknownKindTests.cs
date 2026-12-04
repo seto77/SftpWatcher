@@ -121,6 +121,46 @@ public sealed class UnknownKindTests : IDisposable
     }
 
     [Fact]
+    public async Task LSTATに失敗した項目も_答えるようになれば_確かめ直した走査で数から外れる()
+    {
+        // 一覧が種別を返さない機器で、LSTAT が失敗する項目は、読めないフォルダに数える (フォルダかもしれない)。
+        // 答えるようになれば、確かめ直す時刻 (1 分後) の走査で、数から外れて緑に戻る (黄色が残り続けない)。
+        var remote = new FakeRemote { Root = "/data/run1" };
+        remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown, Size = -1, LastWriteTimeUtc = DateTime.MinValue });
+        var names = new[] { "note_a", "note_b", "note_c" };
+        foreach (var name in names)
+        {
+            remote.Put(name, FakeRemote.ContentFor(name, 10), T0);
+            remote.SetAttributesUnreadable(name, true);
+        }
+
+        var options = Options();
+        var (_, monitor) = Create(options);
+        var session = remote.Create(options.Connection);
+        await session.ConnectAsync(default);
+        await monitor.ScanOnceAsync(session, default);
+        Assert.Equal((3, "note_c"), (monitor.UnreadableFolders, monitor.UnreadableFolderExample));
+        Assert.Equal(
+            ["note_c: フォルダかどうかを、確かめられません (間を空けて確かめ直します)", "note_b: フォルダかどうかを、確かめられません (間を空けて確かめ直します)", "note_a: フォルダかどうかを、確かめられません (間を空けて確かめ直します)"],
+            monitor.UnreadableFolderReasons);
+
+        // 答えるようになっても、確かめ直す時刻 (1 分後) までは、数え続ける (警告が出たり消えたりしないように)。
+        foreach (var name in names)
+        {
+            remote.SetAttributesUnreadable(name, false);
+        }
+
+        _time.Advance(TimeSpan.FromSeconds(10));
+        await monitor.ScanOnceAsync(session, default);
+        Assert.Equal(3, monitor.UnreadableFolders);
+
+        _time.Advance(TimeSpan.FromMinutes(1));
+        await monitor.ScanOnceAsync(session, default);
+        Assert.Equal((0, (string?)null), (monitor.UnreadableFolders, monitor.UnreadableFolderExample));
+        Assert.Empty(monitor.UnreadableFolderReasons);
+    }
+
+    [Fact]
     public async Task 一覧が種別を省いても_LSTATで通常ファイルと分かれば取得する()
     {
         HideKindsInListing();

@@ -4110,6 +4110,23 @@ public sealed partial class FileStateTracker
                     : _options.TransferOrder == TransferOrder.OldestFirst ? later.Min! : later.Max!;
             }
 
+            var held = _heldFolders;
+            if (held.Length > 0 && IsUnderAny(file.Name, held))
+            {
+                // 間を空けているフォルダ (読むと続けて接続が切れた) の下のファイルは、転送しない。応答が返らずに時間切れになると、
+                // 接続を張り直すので、ほかの Run の転送まで巻き添えで打ち切られ、次の接続でも同じファイルを先に取り出して、繰り返す
+                // (内容の読み直し・見本読みと同じ。点検の指摘)。ほかの転送待ちから選び、無ければ取り出さない (フォルダを読めるようになってから転送する)。
+                if (NotHeldAlternative(held, refetchReady, lowPriorityOpen) is not { } other)
+                {
+                    file = null!;
+                    queueDwell = default;
+                    sinceObserved = default;
+                    return false;
+                }
+
+                (file, lowPriority) = other;
+            }
+
             if (lowPriority && file.IsRefetch && _refetchSpaceHeld)
             {
                 // 空きが戻ったかを確かめるのは 1 件だけ。ほかの転送が続けて取り出さないよう、次に確かめる時刻を先へ送る。
@@ -4129,6 +4146,41 @@ public sealed partial class FileStateTracker
             sinceObserved = _time.GetElapsedTime(file.LastObservedAt, now);
             return true;
         }
+    }
+
+    /// <summary>
+    /// 間を空けているフォルダの下を除いて、次に転送するもの: ふつうの転送待ち (新しい画像) → 取り直し → 照合のための取得の順に、
+    /// それぞれ転送の順序 (古いもの・新しいものを優先) で最初のもの。急がない転送は、同時に行う数に空きがあるときだけ。無ければ null。
+    /// </summary>
+    private (TrackedFile File, bool LowPriority)? NotHeldAlternative(string[] held, bool refetchReady, bool lowPriorityOpen)
+    {
+        var oldestFirst = _options.TransferOrder == TransferOrder.OldestFirst;
+        if (FirstNotHeld(_queue, oldestFirst, held) is { } normal)
+        {
+            return (normal, false);
+        }
+
+        if (!lowPriorityOpen)
+        {
+            return null;
+        }
+
+        var later = (refetchReady ? FirstNotHeld(_refetchQueue, oldestFirst, held) : null) ?? FirstNotHeld(_verifyQueue, oldestFirst, held);
+        return later is null ? null : (later, true);
+    }
+
+    /// <summary>行列のうち、間を空けているフォルダの下でない最初のもの (<paramref name="ascending"/> なら古い方から)。</summary>
+    private static TrackedFile? FirstNotHeld(SortedSet<TrackedFile> queue, bool ascending, string[] held)
+    {
+        foreach (var file in ascending ? queue : queue.Reverse())
+        {
+            if (!IsUnderAny(file.Name, held))
+            {
+                return file;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>保存先の既存ファイルとの照合のために取得するものか (取り直しは、利用者が指示したものなので含めない)。</summary>
