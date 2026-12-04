@@ -134,6 +134,32 @@ public sealed class ReadAheadTests : IDisposable
     }
 
     [Fact]
+    public async Task アプリの既定の本数まで同時に読み_全部取得する()
+    {
+        // ほかの試験は 8 本で確かめている。既定 (2026-12-04 から 32 本) でも、上限どおりに始め、全部を取得することを確かめる。
+        var limit = new WatchOptions
+        {
+            Connection = new ConnectionSettings { Host = "fake", UserName = "u", Password = "p" },
+            RemoteDirectory = RootPath,
+            LocalDirectory = _dir.Path,
+        }.FolderReadAhead;
+        Assert.True(limit > 8, $"既定の本数が {limit} です");
+        var files = (limit + 10) * 2;
+        PutRuns(limit + 10);
+        var rig = await CreateAsync(Options(readAhead: limit));
+        SlowListings();
+        _remote.ResetListingsAtOnce();
+        await Scan(rig);
+        Assert.Equal(limit, _remote.MostListingsAtOnce);
+        Assert.Equal(files, rig.Tracker.GetCounts().Pending);
+
+        await FetchAndSettle(rig, files);
+        Assert.Equal(files, rig.Tracker.GetCounts().Completed);
+        var last = (100000 + limit + 10).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        Assert.True(File.Exists(Path.Combine(_dir.Path, last, $"{last}.log")));
+    }
+
+    [Fact]
     public async Task 同時に読む数を1にすると_これまでどおり1つずつ読む()
     {
         PutRuns(20);

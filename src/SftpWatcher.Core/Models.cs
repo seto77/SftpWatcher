@@ -439,10 +439,11 @@ public sealed record WatchOptions
     public bool EarlyScanOnChange { get; init; } = true;
 
     /// <summary>
-    /// サブフォルダの中を、同時にいくつまで読むか (RemoteMonitor.ReadAhead.cs)。1 以下なら、これまでどおり 1 つずつ読む。既定 8。
+    /// サブフォルダの中を、同時にいくつまで読むか (RemoteMonitor.ReadAhead.cs)。1 以下なら、これまでどおり 1 つずつ読む。既定 32
+    /// (0.3.2 は 8。本数を倍にするごとに、全部を読む走査の時間がほぼ半分になった。2026-12-04 作者の決定)。
     /// 画面の設定には出していない (設定の「一覧取得を高速化する」を外すと、使わない)。1 は、比較の計測と試験用。
     /// </summary>
-    public int FolderReadAhead { get; init; } = 8;
+    public int FolderReadAhead { get; init; } = 32;
 
     /// <summary>上の仕組みの、時間と数 (試験で差し替える。null なら既定)。</summary>
     internal RemoteMonitor.FolderSkipTuning? FolderSkip { get; init; }

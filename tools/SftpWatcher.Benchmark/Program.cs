@@ -61,7 +61,7 @@ static int Help()
                [--pattern *.img] [--interval 5] [--stability 2] [--scans 5] [--verbose] [--newest-first]
                [--sharing auto|separate|single] [--resume-after <秒>] [--answer-timeout <秒>] [--connect-timeout <秒>]
                [--prompts-file <覚えた質問文の一覧を保存するファイル>] [--min-free <バイト>] [--read-ahead 8]
-              --read-ahead: サブフォルダの中を同時に読む数 (既定 8。1 で 1 つずつ読む)。live でも使える。
+              --read-ahead: サブフォルダの中を同時に読む数 (既定 32。1 で 1 つずつ読む)。live でも使える。
               --min-free: 保存先に残す空き (既定 0 = 歯止めなし。アプリ本体の既定は 512 MiB)。live でも使える。
               認証の質問 (ワンタイムコードなど) には、環境変数 SFTPW_ANSWERS の答えで応じる
               (「質問文の一部=>答え」を ;; 区切りで。=1> は 1 回だけ、=wait>秒 は答えずに待つ)。
@@ -452,8 +452,8 @@ static WatchOptions BuildOptions(Args a, ConnectionSettings connection) => new()
     FollowFolderSymlinks = a.Has("follow-folder-links"),
     // 既定はアプリと同じ「古いものから」。--newest-first で新しいもの優先を測る (Args.TransferOrder。discovery も同じ読み方)。
     TransferOrder = a.TransferOrder(),
-    // サブフォルダの中を同時に読む数 (既定はアプリと同じ 8)。--read-ahead 1 で、1 つずつ読む (0.3.1 の動き) を測れる。
-    FolderReadAhead = a.Int("read-ahead", 8),
+    // サブフォルダの中を同時に読む数 (既定はアプリと同じ 32)。--read-ahead 1 で、1 つずつ読む (0.3.1 の動き) を測れる。
+    FolderReadAhead = a.Int("read-ahead", 32),
 };
 
 static async Task<int> LiveAsync(Args a)
