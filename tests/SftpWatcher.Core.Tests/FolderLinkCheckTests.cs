@@ -563,8 +563,9 @@ public sealed class FolderLinkCheckTests : IDisposable
             _remote.SelfLookupNames.Clear();
             await Scan(rig);
 
-            // 1 回の走査で確かめる数は、これまでどおり上限まで。順番を待つ Run は、数えない。
-            Assert.True(_remote.SelfLookupNames.Count(n => n.EndsWith(".dat", StringComparison.Ordinal)) <= RemoteMonitor.MaxFolderProbes);
+            // 1 回の走査で種別を確かめる数は、これまでどおり上限 (256) ちょうど。候補は .dat 256 個 (新しい 240 個と確かめ直し 16 個) と
+            // Run のフォルダ (latest/new) で、上限より 1 つ多い。Run の中の画像 (a.img) を見た分は、種別の確かめではないので数えない。
+            Assert.Equal(RemoteMonitor.MaxFolderProbes, _remote.SelfLookupNames.Count(n => n.EndsWith(".dat", StringComparison.Ordinal) || n == "latest/new"));
             Assert.Equal(0, rig.Monitor.UnreadableFolders);
         }
     }

@@ -1771,9 +1771,9 @@ internal sealed partial class RemoteMonitor
             Take(due[i].Item, i < again);
         }
 
-        void Take(in FolderItem item, bool now)
+        void Take(in FolderItem item, bool inThisScan)
         {
-            if (now)
+            if (inThisScan)
             {
                 walk.Probes++;
                 pending.Enqueue(item with { Taken = true });
