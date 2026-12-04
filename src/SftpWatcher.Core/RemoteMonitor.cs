@@ -1122,7 +1122,7 @@ internal sealed partial class RemoteMonitor
         // 変わっていないフォルダを省く判断の材料にする、中の名前 (名前ごとの要約。フォルダごとに使い回す)。
         var names = new List<ulong>();
         var batch = new List<FolderItem>();
-        var batchNames = new Dictionary<string, int>(StringComparer.Ordinal);
+        var batchNames = new Dictionary<string, (int At, int Rank)>(StringComparer.Ordinal);
         var rootCount = 0;
         string? newestFolder = null;
         var newestTime = DateTime.MinValue;
@@ -1644,16 +1644,26 @@ internal sealed partial class RemoteMonitor
             batchNames.Clear();
             foreach (var item in found.OrderBy(f => f.Folder, StringComparer.Ordinal))
             {
-                if (batchNames.TryGetValue(item.Folder, out var at))
+                if (batchNames.TryGetValue(item.Folder, out var seen))
                 {
-                    // 同じ名前を一覧で 2 回返す機器がある。1 回だけ読む (2 回読むと、数の上限に 2 つと数え、入らなかったフォルダとして黄色に出しえた。
-                    // codex2 f3 A)。一覧でフォルダと返した方を採る (種別の無い方を採ると、リンクの先の下では LSTAT でも種別が分からず、中へ一度も
-                    // 入らなかった。日時の無い方を採ると、上限を超えるとき、いちばん古いとみなして外していた。codex2 f4・f5 A)。リンクとフォルダの
-                    // 両方で返したときも、フォルダとして読む (0.3.5 と同じ。リンクとして確かめると、実はフォルダのとき、取得元と重なるとみなして
-                    // 中を読まない)。同じ順位なら、日時の新しい方。
-                    if (at >= 0 && (Rank(item) > Rank(batch[at]) || (Rank(item) == Rank(batch[at]) && item.Modified > batch[at].Modified)))
+                    // 同じ名前を一覧で 2 回返す機器がある (一覧の途中でフォルダが変わったとき、など)。2 つの行をまとめて、1 回だけ読む
+                    // (2 回読むと、数の上限に 2 つと数え、入らなかったフォルダとして黄色に出しえた。codex2 f3 A)。片方を選ぶと、どちらを選んでも
+                    // 取りこぼす並びがあった (codex2 f4〜f6)。まとめ方: 種別は確かな方 (Rank)。日時は新しい方 (古い方を使うと、上限を超えるとき、
+                    // いちばん古いとみなして外す)。行の属性が食い違えば、変わっていないフォルダとして省かない (どちらの行の変化も見逃さない)。
+                    // リンクとフォルダの両方で返したときは、フォルダとして読む (0.3.5 と同じ。リンクとして確かめると、実はフォルダのとき、
+                    // 取得元と重なるとみなして中を読まない)。
+                    if (seen.At >= 0)
                     {
-                        batch[at] = item;
+                        var kept = batch[seen.At];
+                        var rank = Rank(item);
+                        var chosen = rank > seen.Rank ? item : kept;
+                        var differs = rank != seen.Rank || item.Modified != kept.Modified || item.Size != kept.Size;
+                        batch[seen.At] = chosen with
+                        {
+                            Modified = item.Modified > kept.Modified ? item.Modified : kept.Modified,
+                            Plain = chosen.Plain && !differs,
+                        };
+                        batchNames[item.Folder] = (seen.At, Math.Max(rank, seen.Rank));
                     }
 
                     continue;
@@ -1661,12 +1671,12 @@ internal sealed partial class RemoteMonitor
 
                 if (RemoteFolders.DepthOf(item.Folder) >= RemoteFolders.MaxDepth)
                 {
-                    batchNames[item.Folder] = -1;
+                    batchNames[item.Folder] = (-1, 0);
                     walk.TooDeep.Add(item.Folder);
                     continue;
                 }
 
-                batchNames[item.Folder] = batch.Count;
+                batchNames[item.Folder] = (batch.Count, Rank(item));
                 batch.Add(item);
             }
 
@@ -1728,8 +1738,11 @@ internal sealed partial class RemoteMonitor
     /// <summary>種別やリンクの先を、まだ確かめていない項目か (数の上限の枠に数えず、上限を超えても、確かめる前には外さない)。</summary>
     private static bool IsUnsure(in FolderItem item) => item.Probe || item.Link;
 
-    /// <summary>一覧に同じ名前が 2 回出たときに採る順位: 2 = 一覧でフォルダと返した、1 = 前にフォルダと分かった (種別の無い項目)、0 = 種別やリンクの先を確かめる。</summary>
-    private static int Rank(in FolderItem item) => IsUnsure(item) ? 0 : item.Plain || item.UnderLink ? 2 : 1;
+    /// <summary>
+    /// 一覧に同じ名前が 2 回出たときに採る種別の順位: 3 = 一覧でフォルダと返した、2 = 前にフォルダと分かった (種別の無い項目)、1 = リンク、
+    /// 0 = 種別を確かめる項目。
+    /// </summary>
+    private static int Rank(in FolderItem item) => item.Link ? 1 : item.Probe ? 0 : item.Plain || item.UnderLink ? 3 : 2;
 
     /// <summary>サブフォルダを読めなかった。</summary>
     /// <param name="notFolder">

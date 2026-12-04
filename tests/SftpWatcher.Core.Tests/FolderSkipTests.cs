@@ -1922,11 +1922,14 @@ public sealed class FolderSkipTests : IDisposable
         Assert.False(_log.Contains("サブフォルダが多すぎる"));
     }
 
-    [Fact]
-    public async Task フォルダが多すぎて外すときも_同じ名前が日時の無い項目とフォルダとして2回出たら_フォルダの日時で決める()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task フォルダが多すぎて外すときも_同じ名前が日時の無い行と日時のある行の2回出たら_新しい日時で決める(bool dateOnFolderRow)
     {
         // 上限は 2 個で、フォルダは 3 個。いちばん新しい 100003 は、一覧に種別が無かったので、確かめてフォルダと覚えた。その後、一覧が 100003 を
-        // 「種別も日時も無い項目」と「フォルダ」の 2 回返す。日時の無い方を採ると、いちばん古いとみなして外し、新しい画像を取得しなかった (codex2 f5 A)。
+        // 「種別の無い行」と「フォルダの行」の 2 回返し、片方には日時が無い。日時の無い方を使うと、いちばん古いとみなして外し、新しい画像を
+        // 取得しなかった (日時がフォルダの行にあるとき codex2 f5 A、種別の無い行にあるとき f6 A)。
         _remote.Put("100001/a.img", 100);
         _time.Advance(TimeSpan.FromSeconds(10));
         _remote.Put("100002/a.img", 100);
@@ -1934,7 +1937,8 @@ public sealed class FolderSkipTests : IDisposable
         _remote.Put("100003/a.img", 100);
         var twice = false;
         _remote.ListingEntries = entries => entries.SelectMany(e => e.Name != "100003" ? [e]
-            : twice ? new[] { e with { Kind = RemoteEntryKind.Unknown, LastWriteTimeUtc = DateTime.UnixEpoch }, e }
+            : twice && dateOnFolderRow ? new[] { e with { Kind = RemoteEntryKind.Unknown, LastWriteTimeUtc = DateTime.UnixEpoch }, e }
+            : twice ? new[] { e with { Kind = RemoteEntryKind.Unknown }, e with { LastWriteTimeUtc = DateTime.UnixEpoch } }
             : [e with { Kind = RemoteEntryKind.Unknown }]).ToList();
         var rig = await CreateAsync(Options() with { FilePattern = "*.img" });
         await Scan(rig);
@@ -1946,6 +1950,28 @@ public sealed class FolderSkipTests : IDisposable
         await Scan(rig);
         Assert.True(rig.Tracker.IsTracked("100003/b.img"));
         Assert.True(_log.Contains("/100001)"), "外すのは、いちばん古い 100001");
+    }
+
+    [Fact]
+    public async Task 一覧に同じ名前が食い違う行で2回出るフォルダは_省かずに読み_片方の行だけの変化も見逃さない()
+    {
+        // 同じ名前を 2 回返す機器で、種別の無い行の日時だけが中の変化で進み、フォルダの行の日時は前のまま。フォルダの行の日時で省くと、
+        // 新しいファイルに、順繰りの読み直しまで気付かなかった (codex2 f6 B)。食い違う行のフォルダは、省かずに毎回読む。
+        _remote.Put("100001/a.img", 100);
+        _remote.Put("100002/a.img", 100);
+        var frozen = _time.GetUtcNow().UtcDateTime;
+        _remote.ListingEntries = entries => entries.SelectMany(e => e.Name != "100001" ? [e]
+            : new[] { e with { Kind = RemoteEntryKind.Unknown }, e with { LastWriteTimeUtc = frozen } }).ToList();
+        var rig = await CreateAsync(Options() with { FilePattern = "*.img" });
+        await Fetch(rig, 2);
+        await Settle(rig);
+        Assert.Equal(1, rig.Monitor.SkippedFolders); // 省くのは 100002 だけ
+
+        _time.Advance(TimeSpan.FromSeconds(5));
+        _remote.Put("100001/b.img", 120);
+        Assert.Equal(1, await ScanCounting(rig, "100001"));
+        await Fetch(rig, 3);
+        AssertFetched("100001/b.img", 120);
     }
 
     [Fact]
