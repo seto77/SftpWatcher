@@ -1311,6 +1311,9 @@ internal sealed partial class RemoteMonitor
         // 始めたまま処理しなかった一覧 (数の上限で打ち切った) が終わるのを待つ (要求を残したまま、接続を次の処理へ渡さない)。
         await EndReadAheadAsync(walk.Ahead, cancel: false).ConfigureAwait(false);
         walk.Ahead = null;
+
+        // 待っている間に走査が取り消されたら、ここで止める (待った一覧の取り消しは、結果に入れたまま捨てるので。codex2 k10 B)。
+        cancellationToken.ThrowIfCancellationRequested();
         if (walk.LinkChecks.Count > 0)
         {
             // 確かめる前に、走査を切り上げた (数の上限・順繰りの読み直しの時間切れ)。その下の取得待ちは、消えたとはみなさない。

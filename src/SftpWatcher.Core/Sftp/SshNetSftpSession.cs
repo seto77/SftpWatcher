@@ -21,6 +21,10 @@ public sealed partial class SshNetSftpSession : ISftpSession
     // 先行発行の一覧取得が最後まで成功したときの深さの最大と、それを超える深さで失敗した回数。
     private int _provenPipelineDepth;
     private int _unprovenPipelineFailures;
+
+    // いま走っている一覧の数と、始めた一覧の通し番号 (サブフォルダを同時に読むとき、ほかの一覧と重なって失敗したかを見分ける)。
+    private int _listingsInFlight;
+    private long _listingStarts;
     private bool _used;
     private bool _disposed;
 
@@ -416,6 +420,11 @@ public sealed partial class SshNetSftpSession : ISftpSession
 
             // yield を含むメソッドでは try/catch で囲めないので、列挙子を手で回して例外だけを変換する。
             var timings = new ListingTimings();
+
+            // ほかの一覧と重なっているか (始めたときに走っていた一覧がある、後から始まった一覧がある、または失敗したときに走っている一覧がある)。
+            // 通し番号を先に取る (別のスレッドから同時に始めたときも、どちらかが重なりに気付くように。codex2 k11 B)。
+            var startMark = Interlocked.Increment(ref _listingStarts);
+            var together = Interlocked.Increment(ref _listingsInFlight) > 1;
             var batches = internals.ReadDirectoryAsync(path, pipelineDepth, cancellationToken, timings).GetAsyncEnumerator(cancellationToken);
             try
             {
@@ -428,10 +437,15 @@ public sealed partial class SshNetSftpSession : ISftpSession
                     }
                     catch (Exception ex) when (Translate(ex, $"一覧取得 {path}") is { } translated)
                     {
-                        // OPENDIR で失敗したときは、先行発行のせいではない (READDIR をまだ 1 件も出していない)。接続の一覧の方式は変えない
-                        // (サブフォルダを同時に開くと、開けるハンドルの数の上限でエラーを返すサーバーがある。それで取得元の一覧まで
-                        // 逐次にしない。codex2 k9 B)。
-                        if (translated is RemoteOperationException && timings.Opened)
+                        if (translated is RemoteOperationException
+                            && (together || Interlocked.Read(ref _listingStarts) != startMark || Volatile.Read(ref _listingsInFlight) > 1))
+                        {
+                            // ほかの一覧と同時に走っていた (サブフォルダを同時に読んでいる)。同時に開けるハンドルや要求の数に上限のあるサーバーかも
+                            // しれないので、接続の一覧の方式は変えない (呼び出し側が、同時に読むのを休み、このフォルダを単独で読み直す。
+                            // 単独でも失敗したら、下で扱う。codex2 k9・k10 B)。
+                            Log.Debug($"SSH: 一覧 {path} が、ほかの一覧と同時に走っていてサーバーのエラーで失敗 (深さ {pipelineDepth}。接続の一覧の方式は変えない): {DiagnosticText.OneLine(translated.Message)}");
+                        }
+                        else if (translated is RemoteOperationException)
                         {
                             // サーバーが先行発行した READDIR を正常に処理できなかった可能性がある。
                             // この接続では以後、公開 API による逐次列挙に戻す (今回の走査は失敗として扱われ、部分結果は全件一覧にならない)。
@@ -492,7 +506,14 @@ public sealed partial class SshNetSftpSession : ISftpSession
             }
             finally
             {
-                await batches.DisposeAsync().ConfigureAwait(false);
+                try
+                {
+                    await batches.DisposeAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _listingsInFlight);
+                }
             }
 
             yield break;

@@ -830,6 +830,19 @@ internal sealed partial class RemoteMonitor
             PublishHeldFolders();
         }
 
+        if (_bigFolders.Count > 0)
+        {
+            // 同時に読むと受けておく量を超えたフォルダのうち、もう無いもの (codex2 k10 C)。親の中を、この走査で読めたものだけで決める
+            // (親を読めなかった・省いた・数の上限で入らなかった回には、子が見えなくても外さない。codex2 k11 B)。
+            var seen = new HashSet<string>(walk.Seen, StringComparer.Ordinal);
+            var listed = new HashSet<string>(walk.Listed.Select(static f => f.Folder), StringComparer.Ordinal);
+            _bigFolders.RemoveWhere(folder =>
+            {
+                var cut = folder.LastIndexOf('/');
+                return !seen.Contains(folder) && (cut < 0 || listed.Contains(folder[..cut]));
+            });
+        }
+
         if (_lstatLinks.Count > 0)
         {
             // LSTAT でリンクと分かった名前のうち、もう候補に出てこないもの (無くなった・フォルダではないと分かった)。

@@ -183,7 +183,6 @@ internal sealed partial class SshNetInternals : IAsyncDisposable
             if (timings is not null)
             {
                 timings.OpenRoundTrip = System.Diagnostics.Stopwatch.GetElapsedTime(startedAt);
-                timings.Opened = true;
             }
         }
         catch (OperationCanceledException)
@@ -326,9 +325,6 @@ internal sealed class ListingTimings
 {
     /// <summary>OPENDIR の往復時間。</summary>
     public TimeSpan OpenRoundTrip;
-
-    /// <summary>OPENDIR が通った (この後の失敗は、READDIR かクローズのもの)。</summary>
-    public bool Opened;
 
     /// <summary>始めてから最初のデータ応答までの時間。</summary>
     public TimeSpan? FirstResponse;
