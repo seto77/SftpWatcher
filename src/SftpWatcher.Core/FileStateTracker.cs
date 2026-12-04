@@ -1560,6 +1560,28 @@ public sealed partial class FileStateTracker
     }
 
     /// <summary>
+    /// 追跡中の名前の入っているサブフォルダ (取得元からの相対パス。上の階層も含む)。前にフォルダだったと分かる名前を引く
+    /// (中の一覧の途中で接続が切れると、中の名前は追跡を始めているが、フォルダと確かめた記録はまだ無い。RemoteMonitor.HadFilesUnder。codex2 m7 A)。
+    /// 追跡中の名前を 1 回なめるだけ (件数に比例)。
+    /// </summary>
+    internal HashSet<string> TrackedFolders()
+    {
+        var folders = new HashSet<string>(StringComparer.Ordinal);
+        lock (_gate)
+        {
+            foreach (var file in _files.Values)
+            {
+                if (file.Name.Contains('/'))
+                {
+                    AddFolders(folders, file.Name);
+                }
+            }
+        }
+
+        return folders;
+    }
+
+    /// <summary>
     /// 中の追跡が落ち着いていないサブフォルダ (取得元からの相対パス。上の階層も含む)。変わっていないフォルダの一覧を省くかどうかの判断に使う:
     /// ここに入っているフォルダは、毎回読む。落ち着いている = 取得済みで、取り直し・照合・変化の記録・内容の読み直し・リンクの確かめ直しの
     /// 途中でなく、この実行で転送したものなら転送から <paramref name="quiet"/> がたっている。先を読めていないリンクのあるフォルダと、
@@ -1597,16 +1619,16 @@ public sealed partial class FileStateTracker
         }
 
         return busy;
+    }
 
-        static void AddFolders(HashSet<string> busy, string name)
+    /// <summary>名前の上のフォルダを、全部の階層について足す (直上のフォルダが既に入っていれば、その上も入っている)。</summary>
+    private static void AddFolders(HashSet<string> folders, string name)
+    {
+        for (var slash = name.LastIndexOf('/'); slash > 0; slash = name.LastIndexOf('/', slash - 1))
         {
-            // 直上のフォルダが既に入っていれば、その上も入っている。
-            for (var slash = name.LastIndexOf('/'); slash > 0; slash = name.LastIndexOf('/', slash - 1))
+            if (!folders.Add(name[..slash]))
             {
-                if (!busy.Add(name[..slash]))
-                {
-                    break;
-                }
+                break;
             }
         }
     }

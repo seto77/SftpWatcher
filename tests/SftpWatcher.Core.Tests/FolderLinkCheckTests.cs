@@ -425,6 +425,141 @@ public sealed class FolderLinkCheckTests : IDisposable
     }
 
     [Fact]
+    public async Task 種別を省くサーバーで_リンクの先の下の項目が上限より多く_走査の間が長くても_後ろの履歴の無いRunに順番が回る()
+    {
+        // 種別の答えの無い項目が 3,000 個あり、走査が 1 分おき (設定より遅い走査など)。確かめ直す時期を一覧の順に回すと、先頭の項目の時期が
+        // 先に来て上限を使い、後ろの Run に順番が回らなかった (codex2 m7 B)。確かめ直しは、まだ確かめていない項目の後に回す。
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+        _remote.Put(Elsewhere + "/run7/sub/a.img", 100);
+        _time.Advance(TimeSpan.FromMinutes(1));
+        for (var i = 0; i < 3000; i++)
+        {
+            var name = $"{Elsewhere}/run7/x{i:D4}.dat";
+            _remote.Put(name, FakeRemote.ContentFor(name, 10), _time.GetUtcNow().UtcDateTime, RemoteEntryKind.Unknown);
+        }
+
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        var rig = await CreateAsync();
+        var scans = 0;
+        while (!rig.Tracker.IsTracked("latest/sub/a.img"))
+        {
+            Assert.True(++scans <= 13, "3,000 個を 256 個ずつ確かめた後で、Run に順番が回る");
+            _time.Advance(TimeSpan.FromSeconds(55));
+            await Scan(rig);
+        }
+
+        Assert.True(scans >= 12, $"まだ確かめていない項目を、一覧の順に確かめる ({scans} 回目)");
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
+    }
+
+    [Fact]
+    public async Task 種別を省くサーバーで_リンクの先の下の新しいRunが一度だけ種別を答えなくても_少し後に確かめ直して取得する()
+    {
+        // リンクの先の下の新しい Run を確かめた LSTAT が、一度だけ種別を答えなかった。中へは入らない。確かめ直すまで長く待つと、
+        // その間、画像の取得が遅れる (10 分。codex2 m7 B)。1 分ほど後に確かめ直して、中へ入る。
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+        _remote.Put(Elsewhere + "/run7/new/a.img", 100);
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        _remote.FolderAttributesUnknown = true;
+        var rig = await CreateAsync();
+        await Scan(rig);
+        Assert.Equal(0, _remote.ListingsOf("latest/new"));
+        Assert.Contains("latest/new", _remote.SelfLookupNames);
+
+        // 確かめ直す時期の前は、確かめ直さない。
+        _remote.FolderAttributesUnknown = false;
+        _remote.SelfLookupNames.Clear();
+        await Scan(rig);
+        Assert.DoesNotContain("latest/new", _remote.SelfLookupNames);
+
+        _time.Advance(TimeSpan.FromMinutes(1));
+        await Fetch(rig, 1);
+        AssertFetchedFrom("latest/new/a.img", Elsewhere + "/run7/new/a.img", 100);
+    }
+
+    [Fact]
+    public async Task 種別を省くサーバーで_確かめ直しは_時期の古いものから回す()
+    {
+        // リンクの先の下に、種別の答えの無い項目が 3,000 個ある。新しい Run を確かめた最初の LSTAT だけ、種別を答えなかった。
+        // 確かめ直しを時期の新しいものから回すと、毎回、少し前に確かめ直した項目で上限を使い、最初に答えなかった Run の確かめ直しに、
+        // いつまでも順番が回らない。時期の古いものから回す (codex2 m7 B)。
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+        for (var i = 0; i < 3000; i++)
+        {
+            var name = $"{Elsewhere}/run7/x{i:D4}.dat";
+            _remote.Put(name, FakeRemote.ContentFor(name, 10), _time.GetUtcNow().UtcDateTime, RemoteEntryKind.Unknown);
+        }
+
+        _time.Advance(TimeSpan.FromMinutes(1));
+        _remote.Put(Elsewhere + "/run7/new/a.img", 100); // Run は、ほかの項目より新しい (最初に確かめる)
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        _remote.FolderAttributesUnknown = true;
+        var rig = await CreateAsync();
+        await Scan(rig);
+        Assert.Contains("latest/new", _remote.SelfLookupNames);
+
+        // 走査は 30 秒おき。まだ確かめていない項目を 12 回の走査で確かめ終えた後、確かめ直しは、時期の古い Run から。
+        _remote.FolderAttributesUnknown = false;
+        var scans = 1;
+        while (!rig.Tracker.IsTracked("latest/new/a.img"))
+        {
+            Assert.True(++scans <= 14, "確かめ直す時期の古い Run に、順番が回る");
+            _time.Advance(TimeSpan.FromSeconds(25));
+            await Scan(rig);
+        }
+    }
+
+    [Fact]
+    public async Task リンクの先の下のRunの中を読む途中で切れた後_種別の答えが無くても_追跡中の画像を消さずに数える()
+    {
+        // リンクの先の下の新しい Run は、一覧ではフォルダと分かり、中を読み始めて画像を 1 件返した直後に接続が切れた。画像の追跡は始まったが、
+        // フォルダと確かめた記録も、取得の履歴もまだ無い。その後、一覧も LSTAT も種別を答えなくなる。確かめ直しを休むと、その下の取得待ちを守らず、
+        // 追跡中の画像を「消えた」とみなしていた (codex2 m7 A)。前にフォルダと分かった項目として数え、画像は追跡したまま残す。
+        _remote.Put(Elsewhere + "/run7/new/a.img", 100);
+        _remote.Put(Elsewhere + "/run7/new/b.img", 100);
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        _remote.ListingEntries = list => DropAfter(list, "a.img");
+        var rig = await CreateAsync();
+        _time.Advance(TimeSpan.FromSeconds(5));
+        await Assert.ThrowsAsync<SftpConnectionLostException>(() => rig.Monitor.ScanOnceAsync(rig.Session, default));
+        Assert.True(rig.Tracker.IsTracked("latest/new/a.img"));
+
+        // その後、一覧も LSTAT も種別を答えなくなる。
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+        _remote.FolderAttributesUnknown = true;
+        for (var i = 0; i < 3; i++)
+        {
+            await Scan(rig);
+            Assert.True(rig.Tracker.IsTracked("latest/new/a.img"), "追跡中の画像を、消えたとみなさない");
+            Assert.Equal((1, "latest/new"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
+        }
+
+        // 種別を答えるようになれば、中を読んで取得し、数から外れる。
+        _remote.FolderAttributesUnknown = false;
+        await Fetch(rig, 2);
+        AssertFetchedFrom("latest/new/a.img", Elsewhere + "/run7/new/a.img", 100);
+        AssertFetchedFrom("latest/new/b.img", Elsewhere + "/run7/new/b.img", 100);
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
+    }
+
+    /// <summary>一覧で、この名前を返した直後に接続が切れる。</summary>
+    private static IEnumerable<RemoteEntry> DropAfter(IEnumerable<RemoteEntry> entries, string name)
+    {
+        foreach (var entry in entries)
+        {
+            yield return entry;
+            if (entry.Name == name)
+            {
+                throw new SftpConnectionLostException("応答がありません");
+            }
+        }
+    }
+
+    [Fact]
     public async Task 種別を省くサーバーで_リンクの先の下の前にフォルダと分かったRunは_中を読めるまで間を空けたままにし_その下を転送しない()
     {
         // リンクの先の下の Run のフォルダで、中を読むと 2 回続けて接続が切れた (間を空け、その下の転送も選ばない)。間を空けた後に確かめると、

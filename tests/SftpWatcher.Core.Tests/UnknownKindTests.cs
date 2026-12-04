@@ -87,6 +87,39 @@ public sealed class UnknownKindTests : IDisposable
     }
 
     [Fact]
+    public async Task ファイルと分かった項目の確かめ直しより_まだ確かめていない新しいRunを先に確かめる()
+    {
+        // 種別を返さない機器で、名前の条件 (*.img) に合わない項目が 300 個ある。ファイルと分かった項目は、確かめ直す時刻にまとめて戻る。
+        // その走査で一覧の順に確かめ直すと、後から現れた Run (まだ確かめていない) に順番が回らず、順番待ちの間は数えないので、
+        // 緑のまま取得が遅れた (codex2 m7 B)。確かめ直しは、まだ確かめていない項目の後に回す。
+        var remote = new FakeRemote { Root = "/data/run1", FolderKind = RemoteEntryKind.Unknown };
+        for (var i = 0; i < 300; i++)
+        {
+            remote.Put($"a{i:D3}.tmp", FakeRemote.ContentFor($"a{i:D3}.tmp", 10), T0, RemoteEntryKind.Unknown);
+        }
+
+        var options = Options();
+        var (tracker, monitor) = Create(options);
+        var session = remote.Create(options.Connection);
+        await session.ConnectAsync(default);
+        await monitor.ScanOnceAsync(session, default);
+        _time.Advance(options.ScanInterval);
+        await monitor.ScanOnceAsync(session, default);
+
+        // 確かめ直す時刻の後に、新しい Run が現れる (一覧では、ファイルより古い日時に見える)。最初の走査で、その中の画像を見つける。
+        _time.Advance(RemoteMonitor.NotFolderRetry);
+        remote.Put("0001/data.img", 100);
+        remote.SetFolderModified("0001", T0.AddDays(-1));
+        remote.SelfLookupNames.Clear();
+        await monitor.ScanOnceAsync(session, default);
+        Assert.True(tracker.IsTracked("0001/data.img"), "まだ確かめていない Run を先に確かめる");
+
+        // 確かめ直しも、残りの数で進む (Run に 1 つ使った残り)。
+        Assert.Equal(RemoteMonitor.MaxFolderProbes - 1, remote.SelfLookupNames.Count(n => n.EndsWith(".tmp", StringComparison.Ordinal)));
+        Assert.Equal(0, monitor.UnreadableFolders);
+    }
+
+    [Fact]
     public async Task 前に確かめられなかった項目は_確かめる順番を待つ間も_読めないフォルダに数え続ける()
     {
         // 種別を返さない機器で、LSTAT が権限で失敗する項目が、1 回の走査で確かめる上限 (256 個) より多い (300 個)。
