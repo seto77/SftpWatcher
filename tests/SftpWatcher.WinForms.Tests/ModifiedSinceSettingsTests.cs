@@ -289,6 +289,13 @@ public sealed class ModifiedSinceSettingsTests : IDisposable
         Assert.Contains($"取得するファイル: すべてのファイル (更新日時が {ModifiedSince.Text(since)} 以降のものだけ)", view.Details);
         Assert.Contains("サーバー側の件数: 123 (指定の日時より前で対象外 123 件)", view.Details);
 
+        // 中を読めないフォルダもあるときは、見出しと知らせの先頭はそれ。日時の知らせも続けて出す。「ほかに、」とは言わない (点検の指摘)。
+        var both = StatusPresenter.Build(Watching(default(TrackerCounts) with { RemoteCountAtLastScan = 123, OlderThanSince = 123 }) with { UnreadableFolders = 1, UnreadableFolderExample = "100006" }, Context(since), Now);
+        Assert.Equal((StatusKind.Waiting, "待機　読めないフォルダ 1 個"), (both.Kind, both.Headline));
+        Assert.StartsWith("サーバー側のフォルダ 1 個 (100006)", both.Notices[0], StringComparison.Ordinal);
+        Assert.StartsWith($"指定の日時 ({ModifiedSince.Text(since)}) より前のファイル 123 件は取得していません。", both.Notices[1], StringComparison.Ordinal);
+        Assert.DoesNotContain(both.Notices, n => n.Contains("ほかに、", StringComparison.Ordinal));
+
         // 指定が無ければ、これまでどおり (日時の文は出ない)。
         var plain = StatusPresenter.Build(Watching(default(TrackerCounts) with { RemoteCountAtLastScan = 0 }), Context(null), Now);
         Assert.Equal(StatusHelp.NothingYet.Shown, plain.Headline);

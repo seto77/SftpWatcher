@@ -359,10 +359,10 @@ public sealed class FolderLinkCheckTests : IDisposable
     }
 
     [Fact]
-    public async Task 種別を省くサーバーで_確かめる数の上限をほかの項目が毎回使い切っても_再開した後_履歴でフォルダと分かる項目は数える()
+    public async Task 種別を省くサーバーで_確かめる数の上限をほかの項目が使い切っても_再開した後_履歴でフォルダと分かる項目は数える()
     {
-        // リンクの先の下に、種別の答えの無い項目 (名前が対象に合わない) が多いと、毎回それを確かめるだけで上限 (256 個) を使い切り、
-        // 後ろの Run のフォルダは、確かめる順番を待ち続ける。再開すると、前にフォルダと確かめた記録は消える。取得の履歴に、その下の
+        // リンクの先の下に、種別の答えの無い項目 (名前が対象に合わない) が多いと、それを確かめるだけで上限 (256 個) を使い切り、
+        // 後ろの Run のフォルダは、確かめる順番を待つ。再開すると、前にフォルダと確かめた記録は消える。取得の履歴に、その下の
         // ファイルがあれば、順番待ちでも数える (緑にしない。codex2 m5 B)。
         _remote.FolderKind = RemoteEntryKind.Unknown;
         _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
@@ -372,7 +372,8 @@ public sealed class FolderLinkCheckTests : IDisposable
         await Fetch(first, 1);
         AssertFetchedFrom("latest/sub/d.img", Elsewhere + "/run7/sub/d.img", 100);
 
-        // リンクの先に、種別の答えの無い項目が 300 個増え (sub より新しい)、監視を始め直す。
+        // sub に画像が増える。リンクの先に、種別の答えの無い項目が 300 個増え (sub より新しい)、監視を始め直す。
+        _remote.Put(Elsewhere + "/run7/sub/e.img", 90);
         _time.Advance(TimeSpan.FromMinutes(1));
         for (var i = 0; i < 300; i++)
         {
@@ -381,22 +382,46 @@ public sealed class FolderLinkCheckTests : IDisposable
         }
 
         var rig = await RestartAsync();
-        for (var i = 0; i < 3; i++)
-        {
-            await Scan(rig);
-            Assert.Equal(0, _remote.ListingsOf("latest/sub"));
-            Assert.Equal((1, "latest/sub"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
-        }
+        await Scan(rig);
+        Assert.Equal(0, _remote.ListingsOf("latest/sub"));
+        Assert.Equal((1, "latest/sub"), (rig.Monitor.UnreadableFolders, rig.Monitor.UnreadableFolderExample));
 
-        // 項目が減れば、順番が回って中へ入り、数から外れる。
+        // 確かめた項目は、しばらく確かめ直さないので、項目が残ったままでも、次の走査で順番が回る。中へ入って取得し、数から外れる (codex2 m6 B)。
+        await Fetch(rig, 2);
+        AssertFetchedFrom("latest/sub/e.img", Elsewhere + "/run7/sub/e.img", 90);
+        Assert.Equal(0, rig.Monitor.UnreadableFolders);
+    }
+
+    [Fact]
+    public async Task 種別を省くサーバーで_リンクの先の下に種別の答えの無い項目が上限より多くても_後ろの履歴の無いRunに順番が回る()
+    {
+        // リンクの先の下に、一覧でも LSTAT でも種別の答えの無い項目 (名前が対象に合わない) が、確かめる数の上限 (256 個) より多く、
+        // Run のフォルダより新しい。毎回それを確かめ直すと、毎回同じ項目で上限を使い切り、後ろの Run に順番が回らない。取得の履歴の無い
+        // Run は、順番待ちの間は数えないので、緑のまま、いつまでも取得しなかった (codex2 m6 B)。
+        _remote.FolderKind = RemoteEntryKind.Unknown;
+        _remote.ListingEntries = list => list.Select(e => e with { Kind = RemoteEntryKind.Unknown });
+        _remote.Put(Elsewhere + "/run7/sub/a.img", 100);
+        _time.Advance(TimeSpan.FromMinutes(1));
         for (var i = 0; i < 300; i++)
         {
-            _remote.Remove($"{Elsewhere}/run7/x{i:D3}.dat");
+            var name = $"{Elsewhere}/run7/x{i:D3}.dat";
+            _remote.Put(name, FakeRemote.ContentFor(name, 10), _time.GetUtcNow().UtcDateTime, RemoteEntryKind.Unknown);
         }
 
+        _remote.PutFolderLink("latest", Elsewhere + "/run7");
+        var rig = await CreateAsync();
         await Scan(rig);
-        await Scan(rig);
+        Assert.Equal(0, _remote.ListingsOf("latest/sub")); // 1 回目は、新しい方の項目で上限を使い切る
+
+        // 項目が残ったままでも、次の走査で順番が回り、中へ入って取得する。
+        await Fetch(rig, 1);
+        AssertFetchedFrom("latest/sub/a.img", Elsewhere + "/run7/sub/a.img", 100);
         Assert.Equal(0, rig.Monitor.UnreadableFolders);
+
+        // 種別の答えの無い項目は、走査のたびには確かめ直さない。
+        _remote.SelfLookupNames.Clear();
+        await Scan(rig);
+        Assert.DoesNotContain(_remote.SelfLookupNames, n => n.EndsWith(".dat", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -492,7 +517,9 @@ public sealed class FolderLinkCheckTests : IDisposable
         AssertFetchedFrom("latest/a.img", Elsewhere + "/run7/a.img", 100);
         Assert.Equal(0, rig.Monitor.UnreadableFolders);
 
+        // 種別の答えの無い項目は、しばらく確かめ直さない (codex2 m6 B)。確かめ直す時刻の後で、確かめると接続が切れるようになる。
         _remote.AttributeFailure = path => path.EndsWith("/latest/notes.txt", StringComparison.Ordinal) ? new SftpConnectionLostException("応答がありません") : null;
+        _time.Advance(RemoteMonitor.NotFolderRetry);
         for (var i = 0; i < 2; i++)
         {
             _time.Advance(TimeSpan.FromSeconds(5));

@@ -475,8 +475,9 @@ internal sealed partial class RemoteMonitor
 
     // 一覧で種別の分からなかった、対象の名前に合わない項目のうち、フォルダとして読めなかったもの (次にフォルダか試す時刻)。
     // 種別を省くサーバーでも、サブフォルダの中へ入るため。ファイルを毎回フォルダとして開こうとしないよう、間隔を空ける。
+    // リンクの先の下で LSTAT でも種別の分からなかった項目 (前にフォルダと分かったものを除く) も、ここで間隔を空ける (ProbeLater。codex2 m6 B)。
     private readonly Dictionary<string, long> _notFolders = new(StringComparer.Ordinal);
-    private static readonly TimeSpan NotFolderRetry = TimeSpan.FromMinutes(10);
+    internal static readonly TimeSpan NotFolderRetry = TimeSpan.FromMinutes(10);
 
     // フォルダかを確かめられなかった (LSTAT が権限などで失敗した) 項目と、確かめ直す時刻。確かめ直すまでの間も、
     // その下の取得待ちは消えたとはみなさない (codex2 s3 A2)。ファイルと分かったもの (_notFolders) とは分けて覚える。
@@ -1155,7 +1156,7 @@ internal sealed partial class RemoteMonitor
                     {
                         // 順番待ち。読めないフォルダには数えない。ただし、前に確かめられなかった項目は、確かめ直せるまで数え続ける (codex2 m3 B)。
                         // 前にフォルダと分かった項目 (確かめた記録か、取得の履歴にその下のファイルがある) も数える: 中を読めていないので、
-                        // 緑にしない (再開した直後の確かめ直しの間と、確かめる数の上限を毎回ほかの項目が使い切るとき。codex2 m5 B)。
+                        // 緑にしない (再開した直後の確かめ直しの間と、確かめる数の上限をほかの項目が使い切って順番を待つ間。codex2 m5 B)。
                         walk.Unsure.Add(item.Folder);
                         if (!_unsureFolders.ContainsKey(item.Folder) && !_knownFolders.Contains(item.Folder) && !HadFilesUnder(item.Folder, walk))
                         {
@@ -1211,6 +1212,12 @@ internal sealed partial class RemoteMonitor
                         // その下の転送も選ばない (読まないまま外すと、その下の転送でまた切れて、ほかの Run の転送まで打ち切る。codex2 m5 B)。
                         FolderDropCleared(item.Folder);
                         walk.Uncounted.Add(item.Folder);
+
+                        // 中へは入らないので、フォルダでない項目と同じく、しばらく確かめ直さない。毎回確かめると、こうした項目が
+                        // MaxFolderProbes 個より多いとき、確かめる数の上限を毎回同じ項目で使い切り、後ろの Run のフォルダに順番が回らない
+                        // (Run は順番待ちのまま数えられず、緑のまま取得しない。codex2 m6 B)。
+                        ProbeLater(item.Folder);
+                        _log.Debug($"リンクの先の下の項目 {PathOf(item.Folder)} は、LSTAT でも種別が分かりません。中へは入らず、しばらく確かめ直しません。");
                     }
 
                     continue;
@@ -1508,9 +1515,15 @@ internal sealed partial class RemoteMonitor
     /// </remarks>
     private void NotFolder(string folder, string why)
     {
+        ProbeLater(folder);
+        _log.Debug($"種別の分からない項目 {PathOf(folder)} は、フォルダではありません ({why})。");
+    }
+
+    /// <summary>種別の分からない項目を、しばらく確かめ直さない (間隔は <see cref="NotFolder"/> と同じ。その間は、中へ入る候補にしない)。</summary>
+    private void ProbeLater(string folder)
+    {
         var retry = _options.ScanInterval * 20 > NotFolderRetry ? _options.ScanInterval * 20 : NotFolderRetry;
         _notFolders[folder] = _time.GetTimestamp() + (long)(retry.TotalSeconds * _time.TimestampFrequency);
-        _log.Debug($"種別の分からない項目 {PathOf(folder)} は、フォルダではありません ({why})。");
     }
 
     // 取得元の中の、このアプリの作業用フォルダと同じ名前のフォルダ (知らせは 1 回だけ)。
