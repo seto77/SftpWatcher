@@ -428,7 +428,10 @@ public sealed partial class SshNetSftpSession : ISftpSession
                     }
                     catch (Exception ex) when (Translate(ex, $"一覧取得 {path}") is { } translated)
                     {
-                        if (translated is RemoteOperationException)
+                        // OPENDIR で失敗したときは、先行発行のせいではない (READDIR をまだ 1 件も出していない)。接続の一覧の方式は変えない
+                        // (サブフォルダを同時に開くと、開けるハンドルの数の上限でエラーを返すサーバーがある。それで取得元の一覧まで
+                        // 逐次にしない。codex2 k9 B)。
+                        if (translated is RemoteOperationException && timings.Opened)
                         {
                             // サーバーが先行発行した READDIR を正常に処理できなかった可能性がある。
                             // この接続では以後、公開 API による逐次列挙に戻す (今回の走査は失敗として扱われ、部分結果は全件一覧にならない)。

@@ -1178,7 +1178,7 @@ internal sealed partial class RemoteMonitor
                 // 項目を見た時刻は、読み始めた時刻 (処理する時刻ではない)。状態管理は、同じ大きさ・日時を見たときの判定に、この時刻を使う。
                 began = read.Began;
                 walk.SeenAt = read.Began;
-                enumerator = new Replay(read);
+                enumerator = new Replay(read, cancellationToken);
             }
             else
             {
@@ -1270,6 +1270,11 @@ internal sealed partial class RemoteMonitor
                 walk.Listed.Add((item.Folder, item.Modified));
                 // 同時に読んだ一覧の計測は、その一覧のものと確かめられたものだけ (RemoteMonitor.ReadAhead.cs)。
                 walk.Note(read is null ? session.LastListing : read.Measurement, listed);
+                if (read is null && _bigFolders.Count > 0 && listed <= ReadAheadEntryLimit)
+                {
+                    // 1 つずつ読んで、同時に読むときの受けておく量に収まった。次からは、また同時に読んでよい。
+                    _bigFolders.Remove(item.Folder);
+                }
                 _notFolders.Remove(item.Folder);
                 _unsureFolders.Remove(item.Folder);
 

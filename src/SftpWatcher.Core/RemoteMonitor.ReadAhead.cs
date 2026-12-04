@@ -20,8 +20,9 @@ namespace SftpWatcher.Core;
 /// <item>読むと決めたフォルダの列 (pending) にあり、その先頭から、条件を満たすものだけが続いている (条件を満たさないものが来たら、
 /// その先は始めない。そのため、条件を満たさないフォルダを読むときは、ほかの一覧は走っていない)。</item>
 /// <item>種別の確かめ (Probe)・リンク・リンクの先の下・順繰りの読み直し・後回し (late) のどれでもない。</item>
-/// <item>走査の始めに、中に落ち着いていないファイル (完成待ち・取得待ち・取り直し・内容の読み直しの途中など。
-/// <see cref="FileStateTracker.BusyFolders"/>) が無かった。</item>
+/// <item>走査の始め (省く仕組みの記録が無い走査では、初めてサブフォルダを読むとき) に、中に落ち着いていないファイル (完成待ち・
+/// 取得待ち・取り直し・内容の読み直しの途中など。<see cref="FileStateTracker.BusyFolders"/>) が無かった。</item>
+/// <item>前に同時に読んだとき、受けておく量 (<see cref="ReadAheadEntryLimit"/>) を超えなかった (<see cref="_bigFolders"/>)。</item>
 /// <item>中を読んでいる途中で接続が切れた記録が無い (<see cref="_folderDrops"/>)。</item>
 /// <item>この接続で、取得元の一覧に先行発行が働いた (逐次の一覧に落ちた接続・逐次へ切り替えている間は使わない。codex2 k8 B)。</item>
 /// <item>同時に読んで失敗した後の、休みの間ではない (下)。</item>
@@ -43,7 +44,15 @@ namespace SftpWatcher.Core;
 /// </para>
 /// <para>
 /// 受けておく量: 1 本の一覧で <see cref="ReadAheadEntryLimit"/> 件まで。それより多いフォルダは、単独で読み直す (大きな一覧を
-/// いくつもメモリに抱えない。単独なら、届いた順に処理する)。
+/// いくつもメモリに抱えない。単独なら、届いた順に処理する)。超えた一覧も最後まで読む (途中でやめると、後始末を待つ期限が 5 秒に
+/// なり、応答の遅い回線では接続を張り直すことになる。codex2 k9 B)。超えたフォルダは覚えて、次からは同時に読まない
+/// (1 つずつ読んで量に収まったら外す)。
+/// </para>
+/// <para>
+/// 弱い点 (codex2 k9): 同時に読んだフォルダは、一覧を読み終えてから処理するので、その中の新しいファイルを見つけるのは、一覧 1 本を
+/// 読む時間だけ遅れる (落ち着いていないファイルのあるフォルダ、つまり書いている途中の Run は、同時に読まないので遅れない)。
+/// 受けておく量を初めて超えたフォルダは、同時に始めたほかの一覧を待ってから読み直すので、さらに遅れる。
+/// 数の上限で打ち切った走査では、始めたまま要らなくなった一覧も、終わるまで待ってから抜ける (取り消すと、後始末の期限が短くなる)。
 /// </para>
 /// </remarks>
 internal sealed partial class RemoteMonitor
@@ -61,13 +70,17 @@ internal sealed partial class RemoteMonitor
     internal static readonly TimeSpan ReadAheadForgive = TimeSpan.FromHours(24);
 
     /// <summary>1 回の走査の中で、同時に読んでいる一覧。</summary>
-    private sealed class ReadAhead(HashSet<string> busy, int limit, CancellationToken scan) : IDisposable
+    private sealed class ReadAhead(Func<HashSet<string>> busy, int limit, CancellationToken scan) : IDisposable
     {
         // 走査が取り消されたら、同時に読んでいる一覧も取り消す。
         private readonly CancellationTokenSource _stop = CancellationTokenSource.CreateLinkedTokenSource(scan);
+        private HashSet<string>? _busy;
 
-        /// <summary>走査の始めに、中に落ち着いていないファイルがあったフォルダ (同時には読まない)。</summary>
-        public HashSet<string> Busy => busy;
+        /// <summary>
+        /// 中に落ち着いていないファイルがあるフォルダ (同時には読まない)。省く仕組みが走査の始めに調べていればそれを、無ければ、
+        /// 初めて要るときに調べる (サブフォルダの無い取得元では調べない。調べるには、追跡している名前を全部なめる。codex2 k9 A)。
+        /// </summary>
+        public HashSet<string> Busy => _busy ??= busy();
 
         /// <summary>同時に走らせる一覧の数の上限 (いま処理するフォルダを含む)。</summary>
         public int Limit => limit;
@@ -106,6 +119,9 @@ internal sealed partial class RemoteMonitor
     private int _readAheadFailures;
     private long _readAheadFailedAt;
 
+    // 同時に読んだら、受けておく量を超えたフォルダ。次からは同時に読まない (1 つずつ読んで、量を超えなかったら外す)。走査の流れの中だけで触る。
+    private readonly HashSet<string> _bigFolders = new(StringComparer.Ordinal);
+
     /// <summary>同時に読む仕組みを使う設定か (設定の「一覧取得を高速化する」を外しているときは使わない)。</summary>
     private bool ReadAheadWanted => _options.FolderReadAhead > 1 && _options.ListPipelineDepth > 1;
 
@@ -122,7 +138,8 @@ internal sealed partial class RemoteMonitor
             return null;
         }
 
-        return new ReadAhead(pass?.Busy ?? _tracker.BusyFolders(FolderSkip.Quiet), _options.FolderReadAhead, cancellationToken);
+        var known = pass is { BusyKnown: true } ? pass.Busy : null;
+        return new ReadAhead(() => known ?? _tracker.BusyFolders(FolderSkip.Quiet), _options.FolderReadAhead, cancellationToken);
     }
 
     /// <summary>このフォルダを、ほかの一覧と同時に読んでよいか。</summary>
@@ -130,7 +147,8 @@ internal sealed partial class RemoteMonitor
         !ahead.Stopped
         && !item.Probe && !item.Link && !item.UnderLink && !item.Rotation
         && !ahead.Busy.Contains(item.Folder)
-        && !_folderDrops.ContainsKey(item.Folder);
+        && !_folderDrops.ContainsKey(item.Folder)
+        && (_bigFolders.Count == 0 || !_bigFolders.Contains(item.Folder));
 
     /// <summary>
     /// いま処理するフォルダ (<paramref name="current"/>。列から取り出し済み) と、列の先頭から続く、同時に読んでよいフォルダの一覧を、
@@ -167,31 +185,40 @@ internal sealed partial class RemoteMonitor
         }
     }
 
-    /// <summary>一覧 1 本を、最後まで (または例外まで、受けておく量まで) 受ける。例外は投げずに、結果に入れて返す。</summary>
+    /// <summary>一覧 1 本を、最後まで (または例外まで) 受ける。例外は投げずに、結果に入れて返す。</summary>
     private async Task<FolderRead> ReadFolderAsync(ISftpSession session, string path, int depth, CancellationToken cancellationToken)
     {
         var began = _time.GetTimestamp();
         var entries = new List<RemoteEntry>();
+        var overflow = false;
         try
         {
             await foreach (var entry in session.ListDirectoryAsync(path, depth, cancellationToken).ConfigureAwait(false))
             {
+                if (overflow)
+                {
+                    continue;
+                }
+
                 if (entries.Count >= ReadAheadEntryLimit)
                 {
-                    // 大きなフォルダ。ここでやめて、番が来たら単独で読み直す。
-                    return new FolderRead(began, [], null, Overflow: true, null);
+                    // 大きなフォルダ。受けた分は手放し、番が来たら単独で読み直す。一覧は最後まで読む (途中でやめると、後始末を待つ期限が
+                    // 短くなり、応答の遅い回線では、接続を張り直すことになる。codex2 k9 B)。
+                    overflow = true;
+                    entries = [];
+                    continue;
                 }
 
                 entries.Add(entry);
             }
 
             // 接続ごとの計測は、最後に終わった一覧のもの。同時に終わったほかの一覧のものかもしれないので、項目の数が合うときだけ使う。
-            var measured = session.LastListing is { } listing && listing.Entries == entries.Count ? listing : null;
-            return new FolderRead(began, entries, null, Overflow: false, measured);
+            var measured = !overflow && session.LastListing is { } listing && listing.Entries == entries.Count ? listing : null;
+            return new FolderRead(began, entries, null, overflow, measured);
         }
         catch (Exception ex)
         {
-            return new FolderRead(began, entries, ExceptionDispatchInfo.Capture(ex), Overflow: false, null);
+            return new FolderRead(began, entries, ExceptionDispatchInfo.Capture(ex), overflow, null);
         }
     }
 
@@ -206,7 +233,8 @@ internal sealed partial class RemoteMonitor
         var read = await task.ConfigureAwait(false);
         if (read.Overflow)
         {
-            return null;
+            // 次からは、同時に読まない (受けておく量を超えるフォルダを、走査のたびに 2 回読まない)。
+            _bigFolders.Add(folder);
         }
 
         switch (read.Error?.SourceException)
@@ -214,8 +242,18 @@ internal sealed partial class RemoteMonitor
             case null:
             case RemoteNotFoundException:
             case RemoteAccessDeniedException:
+                // 最後まで読めた、またはこのフォルダだけの事情 (無くなっていた・権限が無い)。これまでどおりに扱う。
+                // 受けておく量を超えていたら、単独で読み直す。
+                if (read.Overflow)
+                {
+                    return null;
+                }
+
+                walk.Together++;
+                return read;
+
             case OperationCanceledException:
-                // 最後まで読めた、またはこのフォルダだけの事情 (無くなっていた・権限が無い)、または取り消し。これまでどおりに扱う。
+                // 取り消し。これまでどおりに扱う。
                 walk.Together++;
                 return read;
 
@@ -306,8 +344,11 @@ internal sealed partial class RemoteMonitor
         }
     }
 
-    /// <summary>先に受けた一覧を、項目ごとに流す。最後まで流したら、受けたときの例外を、同じ場所で投げる。</summary>
-    private sealed class Replay(FolderRead read) : IAsyncEnumerator<RemoteEntry>
+    /// <summary>
+    /// 先に受けた一覧を、項目ごとに流す。最後まで流したら、受けたときの例外を、同じ場所で投げる。走査が取り消されたら、そこで止める
+    /// (サーバーから読む一覧と同じに。受け終えた一覧の残りで、取り消された走査を最後まで進めない。codex2 k9 B)。
+    /// </summary>
+    private sealed class Replay(FolderRead read, CancellationToken cancellationToken) : IAsyncEnumerator<RemoteEntry>
     {
         private int _next = -1;
 
@@ -315,6 +356,7 @@ internal sealed partial class RemoteMonitor
 
         public ValueTask<bool> MoveNextAsync()
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (_next + 1 < read.Entries.Count)
             {
                 _next++;

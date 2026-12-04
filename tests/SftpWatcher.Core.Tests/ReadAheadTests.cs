@@ -493,7 +493,7 @@ public sealed class ReadAheadTests : IDisposable
     }
 
     [Fact]
-    public async Task 項目の多いフォルダは_受けておかずに_単独で読み直す()
+    public async Task 項目の多いフォルダは_受けておかずに_単独で読み直し_次からは同時に読まない()
     {
         PutRuns(6);
         for (var i = 0; i < RemoteMonitor.ReadAheadEntryLimit + 10; i++)
@@ -502,14 +502,59 @@ public sealed class ReadAheadTests : IDisposable
         }
 
         var rig = await CreateAsync(Options());
-        SlowListings();
+        var seen = new List<(string Path, int Running)>();
+        _remote.ListingHook = async (path, ct) =>
+        {
+            lock (seen)
+            {
+                seen.Add((path, _remote.ListingsInFlight));
+            }
+
+            await Task.Delay(20, ct);
+        };
         _remote.ClearListedPaths();
         await Scan(rig);
         Assert.Equal(12 + RemoteMonitor.ReadAheadEntryLimit + 10, rig.Tracker.GetCounts().Pending);
 
-        // 同時に読み始めた一覧は、上限でやめ、番が来たら単独で読み直した。
+        // 同時に読み始めた一覧は、最後まで読んだが受けておかず、番が来たら単独で読み直した。
         Assert.Equal(2, _remote.ListingsOf("100003"));
         Assert.Equal(1, _remote.ListingsOf("100004"));
+
+        // 取得して落ち着いた後も、100003 は、ほかの一覧と重ねずに読む (走査のたびに 2 回は読まない)。
+        await FetchAndSettle(rig, 12 + RemoteMonitor.ReadAheadEntryLimit + 10);
+        _remote.ClearListedPaths();
+        lock (seen)
+        {
+            seen.Clear();
+        }
+
+        await Scan(rig);
+        Assert.Equal(1, _remote.ListingsOf("100003"));
+        lock (seen)
+        {
+            Assert.Equal(1, seen.Single(s => s.Path == "100003").Running);
+            Assert.True(seen.Max(s => s.Running) > 1, "ほかのフォルダは同時に読む");
+        }
+
+        // 中が減って、受けておく量に収まったら (1 つずつ読んで分かったら)、また同時に読む。
+        for (var i = 0; i < 20; i++)
+        {
+            _remote.Remove($"100003/img_{i:D5}.img");
+        }
+
+        _time.Advance(TimeSpan.FromSeconds(5));
+        await Scan(rig);
+        _time.Advance(rig.Monitor.FolderSkip.Quiet + TimeSpan.FromSeconds(1));
+        lock (seen)
+        {
+            seen.Clear();
+        }
+
+        await Scan(rig);
+        lock (seen)
+        {
+            Assert.True(seen.Single(s => s.Path == "100003").Running > 1);
+        }
     }
 
     [Fact]

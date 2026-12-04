@@ -167,12 +167,17 @@ internal sealed partial class RemoteMonitor
         string Folder, bool Probe, DateTime Modified, long Size, bool Plain, bool Rotation = false, bool Link = false, bool UnderLink = false);
 
     /// <summary>1 回の走査の中での、省く判断の材料と数。</summary>
-    private sealed class FolderPass(long scanId, HashSet<string> busy, TimeSpan rotationBudget)
+    private sealed class FolderPass(long scanId, HashSet<string>? busy, TimeSpan rotationBudget)
     {
+        private static readonly HashSet<string> None = [];
+
         public long ScanId => scanId;
 
-        /// <summary>中の追跡が落ち着いていないフォルダ (走査の始めに調べた)。</summary>
-        public HashSet<string> Busy => busy;
+        /// <summary>中の追跡が落ち着いていないフォルダ (走査の始めに調べた。調べていなければ空)。</summary>
+        public HashSet<string> Busy => busy ?? None;
+
+        /// <summary>走査の始めに、落ち着いていないフォルダを調べたか (記録の無い走査では調べない)。</summary>
+        public bool BusyKnown => busy is not null;
 
         /// <summary>順繰りの読み直しに使ってよい時間 (1 回の走査で)。</summary>
         public TimeSpan RotationBudget => rotationBudget;
@@ -283,9 +288,9 @@ internal sealed partial class RemoteMonitor
         // 一巡が延びすぎないようにするため (1 秒で頭打ちにすると、間隔 60 秒・5,000 個・往復 5 ms で、一巡に 1 時間以上かかる)。
         var budget = Min(_options.ScanInterval / 4, RotationBudgetLimit);
 
-        // 記録の無い走査 (監視を始めた直後) では、どのフォルダも読むので、落ち着いていないフォルダを調べなくてよい。ただし、サブフォルダを
-        // 同時に読むときは、それを使って、同時に読まないフォルダを決める (RemoteMonitor.ReadAhead.cs)。
-        return new FolderPass(scanId, _folderRecords.Count == 0 && !ReadAheadWanted ? [] : _tracker.BusyFolders(FolderSkip.Quiet), budget);
+        // 記録の無い走査 (監視を始めた直後・サブフォルダの無い取得元) では、どのフォルダも読むので、落ち着いていないフォルダを調べなくてよい
+        // (調べるには、追跡している名前を全部なめる)。サブフォルダを同時に読むときは、要るときに調べる (RemoteMonitor.ReadAhead.cs)。
+        return new FolderPass(scanId, _folderRecords.Count == 0 ? null : _tracker.BusyFolders(FolderSkip.Quiet), budget);
     }
 
     /// <summary>
@@ -877,6 +882,7 @@ internal sealed partial class RemoteMonitor
     {
         _folderRecords.Clear();
         _folderDrops.Clear();
+        _bigFolders.Clear();
         _extraDropScan = 0;
         PublishHeldFolders();
     }
