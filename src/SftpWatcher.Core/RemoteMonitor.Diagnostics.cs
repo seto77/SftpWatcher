@@ -54,7 +54,8 @@ internal sealed partial class RemoteMonitor
         int Folders,
         int SkippedFolders,
         int RotatedFolders,
-        TimeSpan OldestIdle);
+        TimeSpan OldestIdle,
+        int TogetherFolders);
 
     private void CountOutcome(ObserveOutcome outcome) => Interlocked.Increment(ref _outcomes[(int)outcome]);
 
@@ -93,7 +94,9 @@ internal sealed partial class RemoteMonitor
             + (note.SkippedLinks > 0 ? $"、取らないリンク {note.SkippedLinks}" : string.Empty)
             + (note.UnknownUntracked + note.UnknownDeferred > 0 ? $"、種類不明 {note.UnknownUntracked} (次へ回した {note.UnknownDeferred})" : string.Empty)
             + (note.Folders + note.SkippedFolders > 0
-                ? $"、フォルダ: 読んだ {DiagnosticText.Count(note.Folders)}{(note.RotatedFolders > 0 ? $" (うち順繰りの読み直し {note.RotatedFolders})" : string.Empty)}・変わらず省いた {DiagnosticText.Count(note.SkippedFolders)}"
+                ? $"、フォルダ: 読んだ {DiagnosticText.Count(note.Folders)}{(note.RotatedFolders > 0 ? $" (うち順繰りの読み直し {note.RotatedFolders})" : string.Empty)}"
+                    + (note.TogetherFolders > 0 ? $" (うち同時に読んだ {DiagnosticText.Count(note.TogetherFolders)})" : string.Empty)
+                    + $"・変わらず省いた {DiagnosticText.Count(note.SkippedFolders)}"
                     + (note.OldestIdle > TimeSpan.Zero ? $" (最後に読んでから最長 {note.OldestIdle.TotalMinutes:0.#} 分)" : string.Empty)
                 : string.Empty);
         var results = $"新規 {outcomes[(int)ObserveOutcome.Discovered]}・完成 {outcomes[(int)ObserveOutcome.Queued]}"

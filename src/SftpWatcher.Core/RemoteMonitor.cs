@@ -375,6 +375,21 @@ internal sealed partial class RemoteMonitor
         /// <summary><see cref="Current"/> を、順繰りの読み直しとして読んでいる。</summary>
         public bool CurrentRotation;
 
+        /// <summary>この走査の番号。</summary>
+        public long ScanId { get; init; }
+
+        /// <summary>サブフォルダの中を同時に読む材料 (使わない走査では null。読み終えたら null に戻す。RemoteMonitor.ReadAhead.cs)。</summary>
+        public ReadAhead? Ahead;
+
+        /// <summary>ほかの一覧と同時に読んだサブフォルダの数。</summary>
+        public int Together;
+
+        /// <summary>
+        /// いま流している項目を、サーバーで読み始めた時刻 (単調時計。同時に読んで先に受けた一覧のときだけ。それ以外は null で、
+        /// 処理する時刻が見た時刻)。状態管理へ渡す (<see cref="FileStateTracker.Observe"/> の seenAt)。
+        /// </summary>
+        public long? SeenAt;
+
         /// <summary>数の上限 (<see cref="RemoteFolders.MaxFolders"/>) のために入らなかったサブフォルダ。その下の名前も、消えたとはみなさない。</summary>
         public List<string> NotEntered { get; } = [];
 
@@ -1013,10 +1028,17 @@ internal sealed partial class RemoteMonitor
         NoteNewestSign(newestFolder, newestTime);
         Enqueue();
 
+        // サブフォルダの中を、同時にいくつも読む (RemoteMonitor.ReadAhead.cs)。途中で例外で抜けたときの後始末は、走査の側 (ScanCoreAsync) が行う。
+        walk.Ahead = BeginReadAhead(session, depth, walk.Skip, cancellationToken);
         while (true)
         {
             walk.Current = null;
-            if (!pending.TryDequeue(out var item) && !late.TryDequeue(out item))
+            var together = false;
+            if (pending.TryDequeue(out var item))
+            {
+                together = walk.Ahead is { } window && CanReadAhead(item, window);
+            }
+            else if (!late.TryDequeue(out item))
             {
                 if (walk.LinkChecks.Count > 0)
                 {
@@ -1139,8 +1161,37 @@ internal sealed partial class RemoteMonitor
             var leaf = true;
             names.Clear();
             List<string>? linkNames = null;
-            var began = _time.GetTimestamp();
-            var enumerator = session.ListDirectoryAsync(PathOf(item.Folder), depth, cancellationToken).GetAsyncEnumerator(cancellationToken);
+            long began;
+            IAsyncEnumerator<RemoteEntry> enumerator;
+            FolderRead? read = null;
+            if (walk.Ahead is { } ahead && (together || ahead.Started.ContainsKey(item.Folder)))
+            {
+                // ほかの一覧と同時に読む。このフォルダと、列の先頭から続く、同時に読んでよいフォルダの一覧を始め、このフォルダの分を受け取る
+                // (受けた項目を順に流し、例外も同じ場所で投げる。RemoteMonitor.ReadAhead.cs)。受けておく量を超えた・サーバーの一般のエラーで
+                // 終わったときは、単独で読み直す (下)。
+                FillReadAhead(session, depth, ahead, item, pending, walk);
+                read = await TakeReadAsync(ahead, item.Folder, walk, walk.ScanId).ConfigureAwait(false);
+            }
+
+            if (read is not null)
+            {
+                // 項目を見た時刻は、読み始めた時刻 (処理する時刻ではない)。状態管理は、同じ大きさ・日時を見たときの判定に、この時刻を使う。
+                began = read.Began;
+                walk.SeenAt = read.Began;
+                enumerator = new Replay(read);
+            }
+            else
+            {
+                if (walk.Ahead is { } waiting)
+                {
+                    // 単独で読む。同時に読んでいる一覧が残っていれば (単独で読み直すときだけ)、終わるのを待ってから読む。
+                    await DrainReadAheadAsync(waiting).ConfigureAwait(false);
+                }
+
+                began = _time.GetTimestamp();
+                enumerator = session.ListDirectoryAsync(PathOf(item.Folder), depth, cancellationToken).GetAsyncEnumerator(cancellationToken);
+            }
+
             try
             {
                 while (true)
@@ -1200,6 +1251,7 @@ internal sealed partial class RemoteMonitor
             }
             finally
             {
+                walk.SeenAt = null;
                 await enumerator.DisposeAsync().ConfigureAwait(false);
             }
 
@@ -1216,7 +1268,8 @@ internal sealed partial class RemoteMonitor
             {
                 walk.Folders++;
                 walk.Listed.Add((item.Folder, item.Modified));
-                walk.Note(session.LastListing, listed);
+                // 同時に読んだ一覧の計測は、その一覧のものと確かめられたものだけ (RemoteMonitor.ReadAhead.cs)。
+                walk.Note(read is null ? session.LastListing : read.Measurement, listed);
                 _notFolders.Remove(item.Folder);
                 _unsureFolders.Remove(item.Folder);
 
@@ -1249,6 +1302,10 @@ internal sealed partial class RemoteMonitor
         }
 
         walk.Current = null;
+
+        // 始めたまま処理しなかった一覧 (数の上限で打ち切った) が終わるのを待つ (要求を残したまま、接続を次の処理へ渡さない)。
+        await EndReadAheadAsync(walk.Ahead, cancel: false).ConfigureAwait(false);
+        walk.Ahead = null;
         if (walk.LinkChecks.Count > 0)
         {
             // 確かめる前に、走査を切り上げた (数の上限・順繰りの読み直しの時間切れ)。その下の取得待ちは、消えたとはみなさない。
@@ -2007,7 +2064,7 @@ internal sealed partial class RemoteMonitor
 
         // 「追跡を外したフォルダ」の印の、いまの通し番号 (この後で付いた印は、この走査の終わりには消さない)。BeginFolderSkip より前に控える。
         var dirtySeq = _tracker.DirtyFolderSeq;
-        var walk = new TreeWalk { Skip = BeginFolderSkip(scanId) };
+        var walk = new TreeWalk { Skip = BeginFolderSkip(scanId), ScanId = scanId };
         _metrics.ScanStarted();
 
         try
@@ -2097,7 +2154,8 @@ internal sealed partial class RemoteMonitor
                 }
 
                 _metrics.ScanProgressed(matched);
-                Report(entry.Name, _tracker.Observe(entry, scanId));
+                // 同時に読んで先に受けた一覧の項目なら、サーバーで読み始めた時刻を添える (RemoteMonitor.ReadAhead.cs)。
+                Report(entry.Name, _tracker.Observe(entry, scanId, seenAt: walk.SeenAt));
             }
 
             listed = true;
@@ -2256,8 +2314,15 @@ internal sealed partial class RemoteMonitor
             ListingDropped(listingDepth);
 
             // サブフォルダの中を読んでいる途中だったなら、どのフォルダで切れたかを覚える (続けて切れるフォルダは、次から後回しにする)。
+            // 同時に読んでいた一覧で切れたときは、どのフォルダのせいか決めない (Current は null。休みの間の、1 つずつの走査で数える)。
             NoteFolderDrop(walk.Current, scanId, walk.CurrentRotation);
             throw;
+        }
+        finally
+        {
+            // 同時に読んでいた一覧が残ったまま抜ける (例外・取り消し) なら、取り消して、終わるのを待つ (RemoteMonitor.ReadAhead.cs)。
+            await EndReadAheadAsync(walk.Ahead, cancel: true).ConfigureAwait(false);
+            walk.Ahead = null;
         }
 
         if (_store?.TakeHistoryProblem() is { } historyProblem)
@@ -2294,7 +2359,7 @@ internal sealed partial class RemoteMonitor
         var measured = walk.Folders + walk.Skipped.Count > 0 ? walk.Largest : session.LastListing;
         _lastScan = new ScanNote(scanId, entries, matched, linkCount, unresolvedLinks, skippedLinks, unknownUntracked, unknownDeferred, gone,
             listingDepth, listingTime, duration, measured, transferring, walk.Folders, walk.Skipped.Count, walk.Skip?.Rotated ?? 0,
-            walk.Skip?.OldestIdle ?? TimeSpan.Zero);
+            walk.Skip?.OldestIdle ?? TimeSpan.Zero, walk.Together);
         _metrics.ScanSucceeded(duration, entries, matched);
         _metrics.PipelinedListing = session.LastListingWasPipelined;
         HadSuccessfulScan = true;

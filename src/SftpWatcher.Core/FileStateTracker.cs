@@ -967,11 +967,17 @@ public sealed partial class FileStateTracker
     /// <param name="scanId">一覧取得による観測ならその走査の番号。</param>
     /// <param name="viaLink">一覧ではシンボリックリンクで、<paramref name="entry"/> はリンクの先を問い合わせた結果か。</param>
     /// <param name="route">詳しいログに残す、見つけた経路 (null なら一覧)。</param>
-    public ObserveOutcome Observe(in RemoteEntry entry, long scanId, bool viaLink = false, string? route = null)
+    /// <param name="seenAt">
+    /// この観測を、サーバーで読み始めた時刻 (単調時計)。先に受けた一覧を後で処理するとき (サブフォルダを同時に読んだとき。
+    /// RemoteMonitor.ReadAhead.cs) に渡す。null なら、いまの時刻。大きさと日時が前と同じだったときの判定 (安定待ちを満たしたか) は、
+    /// この時刻で行う (処理した時刻で測ると、見た時刻が実際より遅くなり、安定待ちを満たしたことになりかねない)。
+    /// 変わったのを見たときは、いまの時刻から測り直す (待つ時間は長くなる側)。
+    /// </param>
+    public ObserveOutcome Observe(in RemoteEntry entry, long scanId, bool viaLink = false, string? route = null, long? seenAt = null)
     {
         try
         {
-            return ObserveCore(entry, scanId, viaLink, route ?? (viaLink ? "一覧 (リンクの先)" : "一覧"));
+            return ObserveCore(entry, scanId, viaLink, route ?? (viaLink ? "一覧 (リンクの先)" : "一覧"), seenAt);
         }
         finally
         {
@@ -979,15 +985,16 @@ public sealed partial class FileStateTracker
         }
     }
 
-    private ObserveOutcome ObserveCore(in RemoteEntry entry, long scanId, bool viaLink, string route)
+    private ObserveOutcome ObserveCore(in RemoteEntry entry, long scanId, bool viaLink, string route, long? seenAt)
     {
         var now = _time.GetTimestamp();
+        var seen = seenAt is { } at && at < now ? at : now;
         lock (_gate)
         {
             _route = route;
             try
             {
-                return ObserveLocked(entry, scanId, viaLink, now);
+                return ObserveLocked(entry, scanId, viaLink, now, seen);
             }
             finally
             {
@@ -996,7 +1003,7 @@ public sealed partial class FileStateTracker
         }
     }
 
-    private ObserveOutcome ObserveLocked(in RemoteEntry entry, long scanId, bool viaLink, long now)
+    private ObserveOutcome ObserveLocked(in RemoteEntry entry, long scanId, bool viaLink, long now, long seen)
     {
         {
             _unresolvedLinks.Remove(entry.Name);
@@ -1039,7 +1046,7 @@ public sealed partial class FileStateTracker
                 return ObserveOutcome.None;
             }
 
-            return ObserveKnown(file, entry, now);
+            return ObserveKnown(file, entry, now, seen);
         }
     }
 
@@ -1753,13 +1760,14 @@ public sealed partial class FileStateTracker
         return true;
     }
 
-    private ObserveOutcome ObserveKnown(TrackedFile file, in RemoteEntry entry, long now)
+    /// <param name="seen">この観測を、サーバーで読み始めた時刻 (<see cref="Observe"/> の seenAt。ふつうは <paramref name="now"/> と同じ)。</param>
+    private ObserveOutcome ObserveKnown(TrackedFile file, in RemoteEntry entry, long now, long seen)
     {
         file.ObservationSeq++;
         switch (file.State)
         {
             case FileState.Stabilizing:
-                return ObserveStabilizing(file, entry, now);
+                return ObserveStabilizing(file, entry, now, seen);
 
             case FileState.Queued:
             case FileState.RetryWait:
@@ -3191,7 +3199,12 @@ public sealed partial class FileStateTracker
     private const string DifferentFileProblem =
         "保存先の同じ名前のファイルがサーバーの画像と同じか確かめられないため、上書きしていません (別の取得元の保存先を指定していないか確認してください)。";
 
-    private ObserveOutcome ObserveStabilizing(TrackedFile file, in RemoteEntry entry, long now)
+    /// <param name="seen">
+    /// この観測を、サーバーで読み始めた時刻 (null なら <paramref name="now"/>)。大きさと日時が前と同じなら、安定待ちを満たしたかを、
+    /// この時刻で判定する (先に受けた一覧を後で処理するとき、見た時刻を実際より遅く数えない。RemoteMonitor.ReadAhead.cs)。
+    /// この時刻より後に、ほかの確認で変わったと分かって測り直した安定待ちは、この観測では満たさない。
+    /// </param>
+    private ObserveOutcome ObserveStabilizing(TrackedFile file, in RemoteEntry entry, long now, long? seen = null)
     {
         file.LastObservedAt = now;
 
@@ -3211,7 +3224,7 @@ public sealed partial class FileStateTracker
             return ObserveOutcome.None;
         }
 
-        return JudgeStable(file, now);
+        return JudgeStable(file, seen is { } at && at < now ? at : now);
     }
 
     /// <summary>変化なしで待つべき時間。自動の取り直しでは、ふつうより長くする。</summary>

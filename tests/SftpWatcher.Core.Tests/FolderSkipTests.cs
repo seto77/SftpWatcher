@@ -964,7 +964,8 @@ public sealed class FolderSkipTests : IDisposable
         _remote.Put("100001/a.img", FakeRemote.ContentFor("100001/a.img", 100), since.AddMinutes(10));
         _remote.Put("100001/old.img", FakeRemote.ContentFor("100001/old.img", 100), since.AddDays(-1));
         _remote.Put("100002/a.img", FakeRemote.ContentFor("100002/a.img", 100), since.AddMinutes(10));
-        var rig = await CreateAsync(Options() with { ModifiedSinceUtc = since });
+        // 1 つずつ読むときの、切れたフォルダの数え方を確かめる (同時に読んでいた一覧の接続断は、どのフォルダにも数えない。ReadAheadTests)。
+        var rig = await CreateAsync(Options() with { ModifiedSinceUtc = since, FolderReadAhead = 1 });
         await Fetch(rig, 2);
         await Settle(rig);
         Assert.Equal(1, rig.Tracker.GetCounts().OlderThanSince);
@@ -994,7 +995,8 @@ public sealed class FolderSkipTests : IDisposable
         _remote.Put("100001/a.img", 100);
         _remote.Put("100001/b.img", 100);
         _remote.Put("100002/a.img", 100);
-        var rig = await CreateAsync();
+        // 1 つずつ読むときの、切れたフォルダの数え方を確かめる (同時に読んでいた一覧の接続断は、どのフォルダにも数えない。ReadAheadTests)。
+        var rig = await CreateAsync(Options() with { FolderReadAhead = 1 });
         await Fetch(rig, 3);
         await Settle(rig);
         Assert.Equal(3, rig.Metrics.LastScanMatched);

@@ -149,21 +149,21 @@ public sealed class UnknownKindTests : IDisposable
         Assert.Equal(PerScan, tracker.GetCounts().Stabilizing);
         Assert.Equal(Total - PerScan, monitor.UnknownEntries);
         Assert.Equal(Total - PerScan, monitor.UnknownDeferred);
-        Assert.Equal(1, LogCount("上限"));
+        Assert.Equal(1, LogCount("個別に確認する上限"));
 
         // 2 回目: 残っていた新着を先に確かめる。確認待ちが枠からあふれているが、同じ知らせは繰り返さない。
         await monitor.ScanOnceAsync(session, default);
         Assert.Equal(Total, tracker.GetCounts().Stabilizing);
         Assert.Equal(0, monitor.UnknownEntries);
         Assert.Equal(Total - PerScan, monitor.UnknownDeferred);
-        Assert.Equal(1, LogCount("上限"));
+        Assert.Equal(1, LogCount("個別に確認する上限"));
 
         // 解消しないまま時間がたったら、もう一度知らせる。
         _time.Advance(TimeSpan.FromMinutes(11));
         await monitor.ScanOnceAsync(session, default);
         Assert.Equal(PerScan, tracker.GetCounts().Queued);
         Assert.Equal(Total - PerScan, monitor.UnknownDeferred);
-        Assert.Equal(2, LogCount("上限"));
+        Assert.Equal(2, LogCount("個別に確認する上限"));
 
         // 順繰りなので、あふれていた分は次の走査で確かめられ、取りこぼさない。
         await monitor.ScanOnceAsync(session, default);

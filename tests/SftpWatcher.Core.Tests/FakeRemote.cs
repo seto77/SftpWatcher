@@ -52,6 +52,41 @@ public sealed class FakeRemote : ISftpSessionFactory
     /// <summary>この数を超える深さの一覧取得を、サーバーのエラーで失敗させる (同時の要求を受け付けきれないサーバーの模擬)。</summary>
     public int? ListingFailsAboveDepth { get; set; }
 
+    /// <summary>
+    /// 一覧を返し始める前に待つ (応答が遅い・返らないフォルダの模擬)。受け取るのは、Root からの相対パス (Root が無ければ、求められたパス)。
+    /// </summary>
+    public Func<string, CancellationToken, Task>? ListingHook { get; set; }
+
+    /// <summary>一覧の先行発行が働かない (逐次の一覧に落ちた) 接続の模擬。<see cref="ISftpSession.LastListingWasPipelined"/> が false になる。</summary>
+    public bool PipelineRefused { get; set; }
+
+    private int _listingsInFlight;
+    private int _mostListingsAtOnce;
+
+    /// <summary>いま走っている一覧の数。</summary>
+    public int ListingsInFlight => Volatile.Read(ref _listingsInFlight);
+
+    /// <summary>同時に走っていた一覧の数の最大 (<see cref="ResetListingsAtOnce"/> から後)。</summary>
+    public int MostListingsAtOnce => Volatile.Read(ref _mostListingsAtOnce);
+
+    public void ResetListingsAtOnce() => Volatile.Write(ref _mostListingsAtOnce, 0);
+
+    private ListingRun BeginListing()
+    {
+        var running = Interlocked.Increment(ref _listingsInFlight);
+        int most;
+        while (running > (most = Volatile.Read(ref _mostListingsAtOnce)) && Interlocked.CompareExchange(ref _mostListingsAtOnce, running, most) != most)
+        {
+        }
+
+        return new ListingRun(this);
+    }
+
+    private sealed class ListingRun(FakeRemote remote) : IDisposable
+    {
+        public void Dispose() => Interlocked.Decrement(ref remote._listingsInFlight);
+    }
+
     /// <summary>範囲の読み出し (取得した後の内容の読み直し) を行った名前。</summary>
     public List<string> RangeReadNames { get; } = [];
 
@@ -533,7 +568,10 @@ public sealed class FakeRemote : ISftpSessionFactory
 
         public HostKeyInfo? HostKey { get; private set; }
 
-        public bool LastListingWasPipelined => remote.ListingMeasurement is not null;
+        // 深さ 2 以上で求められた一覧は、先行発行が働いたとみなす (サブフォルダを同時に読むかの判断に使われる)。
+        public bool LastListingWasPipelined => remote.ListingMeasurement is not null || _pipelined;
+
+        private volatile bool _pipelined;
 
         public ListingMeasurement? LastListing { get; private set; }
 
@@ -575,6 +613,15 @@ public sealed class FakeRemote : ISftpSessionFactory
             if (!remote.DirectoryExists)
             {
                 throw new RemoteNotFoundException("no such directory");
+            }
+
+            // 同時に走っている一覧の数を数える (サブフォルダを同時に読んでいるかを、試験で確かめる)。
+            using var running = remote.BeginListing();
+            _pipelined = pipelineDepth > 1 && !remote.PipelineRefused;
+            if (remote.ListingHook is { } hook)
+            {
+                await hook(remote.Root is null ? path : remote.KeyOf(path), cancellationToken);
+                EnsureOnline();
             }
 
             List<RemoteEntry> snapshot;

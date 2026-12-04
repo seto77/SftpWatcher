@@ -311,7 +311,8 @@ public sealed class EarlyScanTests : IDisposable
         _remote.Put("100001/a.img", 100);
         _time.Advance(TimeSpan.FromSeconds(1));
         _remote.Put("100003/first.img", 100);
-        var rig = await CreateAsync();
+        // 1 つずつ読む (同時に読んでいた一覧の接続断は、どのフォルダにも数えないので、2 回では間を空けない。ReadAheadTests)。
+        var rig = await CreateAsync(Options() with { FolderReadAhead = 1 });
 
         // 100003 の中を読むと、接続が切れる。2 回続けて切れて、間を空ける。
         _remote.ListingEntries = entries => entries.Any(e => e.Name == "first.img") ? throw new SftpConnectionLostException("応答がありません") : entries;

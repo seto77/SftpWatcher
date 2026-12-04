@@ -434,7 +434,8 @@ public sealed partial class SshNetSftpSession : ISftpSession
                             // この接続では以後、公開 API による逐次列挙に戻す (今回の走査は失敗として扱われ、部分結果は全件一覧にならない)。
                             // ただし、これまで成功していた深さより深くして初めて失敗したときは、先行発行そのものは止めない —
                             // 呼び出し側が、成功していた深さへ戻す。戻さずにもう一度失敗したら、逐次へ戻す。
-                            if (_provenPipelineDepth <= 1 || pipelineDepth <= _provenPipelineDepth || ++_unprovenPipelineFailures > 1)
+                            // (サブフォルダの一覧は、同時にいくつも走ることがある。数え落とさないよう、足すのは Interlocked で。)
+                            if (_provenPipelineDepth <= 1 || pipelineDepth <= _provenPipelineDepth || Interlocked.Increment(ref _unprovenPipelineFailures) > 1)
                             {
                                 _pipelineDisabled = true;
                                 Log.DetailInfo($"SSH: 先に出しておく一覧 (深さ {pipelineDepth}、これまで通った深さ {_provenPipelineDepth}) がサーバーのエラーで失敗したので、この接続では 1 件ずつの一覧に戻します: {DiagnosticText.OneLine(translated.Message)}");
@@ -453,7 +454,7 @@ public sealed partial class SshNetSftpSession : ISftpSession
                         if (timings.Completed)
                         {
                             _provenPipelineDepth = Math.Max(_provenPipelineDepth, pipelineDepth);
-                            _unprovenPipelineFailures = 0;
+                            Interlocked.Exchange(ref _unprovenPipelineFailures, 0);
                             LastListing = new ListingMeasurement
                             {
                                 Responses = timings.Responses,

@@ -438,6 +438,12 @@ public sealed record WatchOptions
     /// </summary>
     public bool EarlyScanOnChange { get; init; } = true;
 
+    /// <summary>
+    /// サブフォルダの中を、同時にいくつまで読むか (RemoteMonitor.ReadAhead.cs)。1 以下なら、これまでどおり 1 つずつ読む。既定 8。
+    /// 画面の設定には出していない (設定の「一覧取得を高速化する」を外すと、使わない)。1 は、比較の計測と試験用。
+    /// </summary>
+    public int FolderReadAhead { get; init; } = 8;
+
     /// <summary>上の仕組みの、時間と数 (試験で差し替える。null なら既定)。</summary>
     internal RemoteMonitor.FolderSkipTuning? FolderSkip { get; init; }
 

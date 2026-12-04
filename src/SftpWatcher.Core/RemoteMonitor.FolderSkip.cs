@@ -282,7 +282,10 @@ internal sealed partial class RemoteMonitor
         // 新しい画像の発見は遅れない。走査が間隔に収まるよう、間隔の 1/4 までにする。間隔に比例させるのは、間隔を長くした設定でも
         // 一巡が延びすぎないようにするため (1 秒で頭打ちにすると、間隔 60 秒・5,000 個・往復 5 ms で、一巡に 1 時間以上かかる)。
         var budget = Min(_options.ScanInterval / 4, RotationBudgetLimit);
-        return new FolderPass(scanId, _folderRecords.Count == 0 ? [] : _tracker.BusyFolders(FolderSkip.Quiet), budget);
+
+        // 記録の無い走査 (監視を始めた直後) では、どのフォルダも読むので、落ち着いていないフォルダを調べなくてよい。ただし、サブフォルダを
+        // 同時に読むときは、それを使って、同時に読まないフォルダを決める (RemoteMonitor.ReadAhead.cs)。
+        return new FolderPass(scanId, _folderRecords.Count == 0 && !ReadAheadWanted ? [] : _tracker.BusyFolders(FolderSkip.Quiet), budget);
     }
 
     /// <summary>
@@ -633,7 +636,10 @@ internal sealed partial class RemoteMonitor
                 }
 
                 record.MissingNames = missing;
-                if (_time.GetElapsedTime(record.MissingSince, now) < tuning.MissingHold)
+
+                // 満了は、この読み取りを始めた時刻で判定する (待ちの起点は、気付いて処理した時刻)。サブフォルダを同時に読むと、先に受けた
+                // 一覧を後で処理するので、処理した時刻で測ると、待った時間を長く数えてしまう (codex2 k8 B。RemoteMonitor.ReadAhead.cs)。
+                if (_time.GetElapsedTime(record.MissingSince, startedAt) < tuning.MissingHold)
                 {
                     return;
                 }
@@ -662,8 +668,9 @@ internal sealed partial class RemoteMonitor
                 {
                     record.GrownSince = now;
                 }
-                else if (_time.GetElapsedTime(record.GrownSince, now) >= tuning.LagLimit)
+                else if (_time.GetElapsedTime(record.GrownSince, startedAt) >= tuning.LagLimit)
                 {
+                    // 満了は、この読み取りを始めた時刻で判定する (上の MissingHold と同じ)。
                     StopFolderSkip(item.Folder);
                 }
 
